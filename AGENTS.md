@@ -1,0 +1,46 @@
+# Sagad Engineering Invariants (AGENTS.md)
+
+These rules apply to every task in the Sagad repository.
+
+## Language & Stack
+- **Core:** Go 1.24+ (`sagad` daemon, `sagactl` CLI, drivers, FSM, ledger).
+- **Preferred Dependencies (keep minimal):** `jackc/pgx/v5`, `modernc.org/sqlite` (CGO-free), `santhosh-tekuri/jsonschema/v6`, `gopkg.in/yaml.v3`, `spf13/cobra`, standard library `net/http` and `log/slog`.
+- **Client SDKs:** Thin Python (`sdks/python/`) and TypeScript (`sdks/typescript/`) wrappers.
+
+## Open-Core Boundary (NON-NEGOTIABLE)
+- `cmd/` and `packages/core/` are strictly **Apache-2.0**.
+- `cmd/` and `packages/core/` must **NEVER** import anything from `packages/ee/`.
+- Avoid GPL/AGPL dependencies inside `packages/core/` and `cmd/`.
+
+## Exact Component Names
+Use these canonical names consistently across code, docs, logs, and errors:
+- `sagad` (daemon)
+- `sagactl` (CLI)
+- `sagad-gateway`
+- `policy-engine`
+- `saga-coord`
+- `comp-runner`
+- `outbox-worker`
+- `gate-svc`
+- `run-ledger`
+
+## Transactional Integrity
+- Every step state transition and its HMAC-SHA256 `audit_events` row must commit inside a **single SQL transaction** (`SERIALIZABLE` in PostgreSQL, `BEGIN IMMEDIATE` with `MaxOpenConns(1)` and `busy_timeout=5000` in SQLite WAL). Zero dual-writes.
+- Derive idempotency keys deterministically from immutable identifiers (`run_id`, `step_seq`, `phase`).
+
+## Fail-Closed Security
+- Unbound mutating tools, ledger outages, or invalid OCS manifests must fail closed (`DENY` / JSON-RPC `-32001 LEDGER_UNAVAILABLE`, `-32002 POLICY_DENIED`, `-32003 AWAITING_GATE`).
+- Agents never receive raw target database or SaaS credentials.
+- All SQL driver queries must be strictly parameterized (`$1, $2, ...`); reject raw `{{` template interpolation in SQL manifests.
+- HTTP driver must block RFC 1918, loopback, and link-local SSRF targets by default (configurable allowlist for local dev/testing only).
+- Separate Agent listener (port `8080`) from Admin gRPC listener (port `9090` / Unix socket).
+
+## Drift Safety
+- Never blindly overwrite external state on rollback.
+- Default to `strict_cas` compare-and-swap checks; route conflicts to `dlq_entries` (`COMPENSATION_FAILED_DLQ`).
+
+## Testing & Git Discipline
+- Every package requires table-driven tests passing `go test -race ./...`.
+- Use Conventional Commits (`<type>(<scope>): <description>`).
+- Keep PRs small and atomic (300-600 lines). Never mix unrelated phases in one PR.
+- No emojis in code, docs, or logs.
