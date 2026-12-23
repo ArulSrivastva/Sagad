@@ -162,5 +162,40 @@ func TestAddPlanAndFuzzCommands(t *testing.T) {
 		if !strings.Contains(stdout.String(), `"grade": "A"`) {
 			t.Fatalf("expected grade A in JSON scorecard, got %q", stdout.String())
 		}
+		if !strings.Contains(stdout.String(), `"audit_chain_valid": true`) {
+			t.Fatalf("expected audit_chain_valid true in JSON scorecard, got %q", stdout.String())
+		}
+	}
+
+	// End-to-end plan -> audit verify -> audit export using SAGAD_AUDIT_KEY
+	t.Setenv("SAGAD_AUDIT_KEY", "sagad-cli-test-signing-key-32byte")
+	dbPath := filepath.Join(t.TempDir(), "audit_cli.db")
+	{
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"plan", "--trace", tracePath, "--manifests", installDir, "--db", dbPath}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("plan --db exit=%d stderr=%q", code, stderr.String())
+		}
+	}
+	{
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"audit", "verify", "shadow_plan", "--db", dbPath}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("audit verify exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "OK:") {
+			t.Fatalf("expected OK output, got %q", stdout.String())
+		}
+	}
+	{
+		receiptPath := filepath.Join(t.TempDir(), "receipt.json")
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"audit", "export", "shadow_plan", "--db", dbPath, "--out", receiptPath}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("audit export exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if _, err := os.Stat(receiptPath); err != nil {
+			t.Fatalf("exported receipt missing: %v", err)
+		}
 	}
 }

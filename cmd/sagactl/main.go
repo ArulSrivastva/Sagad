@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,8 +12,10 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/sagad-io/sagad/packages/core/audit"
 	"github.com/sagad-io/sagad/packages/core/ledger"
 	"github.com/sagad-io/sagad/packages/core/ocs"
+	"github.com/sagad-io/sagad/packages/core/policy"
 	"github.com/sagad-io/sagad/packages/core/registry"
 	"github.com/sagad-io/sagad/packages/core/sim"
 	"github.com/spf13/cobra"
@@ -53,6 +56,7 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 	root.AddCommand(newAddCmd())
 	root.AddCommand(newPlanCmd())
 	root.AddCommand(newFuzzCmd())
+	root.AddCommand(newAuditCmd())
 	return root
 }
 
@@ -114,8 +118,7 @@ func newValidateCmd() *cobra.Command {
 }
 
 func newAddCmd() *cobra.Command {
-	var regSource string
-	var outDir string
+	var regSource, outDir string
 	cmd := &cobra.Command{
 		Use:   "add <pack>",
 		Short: "Install a SHA-256 and OCS v0.1 verified compensator pack",
@@ -139,7 +142,7 @@ func newAddCmd() *cobra.Command {
 }
 
 func newPlanCmd() *cobra.Command {
-	var tracePath, manifestsDir, seedPath, dbPath string
+	var tracePath, manifestsDir, seedPath, dbPath, policyPath, keyEnv, keyFile string
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "plan",
@@ -161,7 +164,26 @@ func newPlanCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			store, cleanup, err := openSimStore(ctx, dbPath)
+			cfg := policy.DefaultFailClosedPolicy()
+			if policyPath != "" {
+				cfg, err = policy.LoadFile(policyPath)
+				if err != nil {
+					return err
+				}
+			}
+			pe, err := policy.NewEngine(cfg, manifests)
+			if err != nil {
+				return err
+			}
+			signingKey, err := resolveSigningKey(keyEnv, keyFile, true, cmd.ErrOrStderr())
+			if err != nil {
+				return err
+			}
+			rec, err := audit.NewChainRecorder(signingKey)
+			if err != nil {
+				return err
+			}
+			store, cleanup, err := openLedgerStore(ctx, dbPath)
 			if err != nil {
 				return err
 			}
@@ -177,6 +199,8 @@ func newPlanCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			eng.WithPolicyEngine(pe).WithAuditRecorder(rec)
+
 			report, err := eng.RunPlan(ctx, "shadow_plan", trace)
 			if err != nil {
 				return err
@@ -193,7 +217,10 @@ func newPlanCmd() *cobra.Command {
 	cmd.Flags().StringVar(&tracePath, "trace", "", "Path to JSONL tool-call trace file")
 	cmd.Flags().StringVar(&manifestsDir, "manifests", "", "Directory containing validated OCS v0.1 manifests")
 	cmd.Flags().StringVar(&seedPath, "seed", "", "Optional JSON file seeding initial overlay state")
-	cmd.Flags().StringVar(&dbPath, "db", "", "Optional SQLite ledger path (defaults to temp DB)")
+	cmd.Flags().StringVar(&dbPath, "db", "", "Optional SQLite ledger path or postgres:// DSN")
+	cmd.Flags().StringVar(&policyPath, "policy", "", "Optional sagad.policy.yaml file")
+	cmd.Flags().StringVar(&keyEnv, "signing-key-env", "SAGAD_AUDIT_KEY", "Environment variable containing the >=32-byte HMAC signing key")
+	cmd.Flags().StringVar(&keyFile, "signing-key-file", "", "File containing the >=32-byte HMAC signing key")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON plan report")
 	_ = cmd.MarkFlagRequired("trace")
 	_ = cmd.MarkFlagRequired("manifests")
@@ -201,7 +228,7 @@ func newPlanCmd() *cobra.Command {
 }
 
 func newFuzzCmd() *cobra.Command {
-	var tracePath, manifestsDir, seedPath string
+	var tracePath, manifestsDir, seedPath, keyEnv, keyFile string
 	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "fuzz",
@@ -223,13 +250,17 @@ func newFuzzCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			store, cleanup, err := openSimStore(ctx, "")
+			signingKey, err := resolveSigningKey(keyEnv, keyFile, true, cmd.ErrOrStderr())
+			if err != nil {
+				return err
+			}
+			store, cleanup, err := openLedgerStore(ctx, "")
 			if err != nil {
 				return err
 			}
 			defer cleanup()
 
-			fuzzer := sim.NewFuzzer(store, manifests)
+			fuzzer := sim.NewFuzzer(store, manifests).WithAuditSigningKey(signingKey)
 			card, err := fuzzer.Run(ctx, trace, seed)
 			if err != nil {
 				return err
@@ -250,13 +281,182 @@ func newFuzzCmd() *cobra.Command {
 	cmd.Flags().StringVar(&tracePath, "trace", "", "Path to JSONL tool-call trace file")
 	cmd.Flags().StringVar(&manifestsDir, "manifests", "", "Directory containing validated OCS v0.1 manifests")
 	cmd.Flags().StringVar(&seedPath, "seed", "", "Optional JSON file seeding initial overlay state")
+	cmd.Flags().StringVar(&keyEnv, "signing-key-env", "SAGAD_AUDIT_KEY", "Environment variable containing the >=32-byte HMAC signing key")
+	cmd.Flags().StringVar(&keyFile, "signing-key-file", "", "File containing the >=32-byte HMAC signing key")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON scorecard")
 	_ = cmd.MarkFlagRequired("trace")
 	_ = cmd.MarkFlagRequired("manifests")
 	return cmd
 }
 
-func openSimStore(ctx context.Context, dbPath string) (ledger.LedgerStore, func(), error) {
+func newAuditCmd() *cobra.Command {
+	auditCmd := &cobra.Command{
+		Use:   "audit",
+		Short: "Verify tamper-evident audit chains and export signed accountability receipts",
+	}
+	auditCmd.AddCommand(newAuditVerifyCmd())
+	auditCmd.AddCommand(newAuditExportCmd())
+	return auditCmd
+}
+
+func newAuditVerifyCmd() *cobra.Command {
+	var dbPath, keyEnv, keyFile string
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "verify <run_id>",
+		Short: "Verify HMAC-SHA256 audit hash chain integrity offline",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			key, err := resolveSigningKey(keyEnv, keyFile, false, cmd.ErrOrStderr())
+			if err != nil {
+				return err
+			}
+			store, cleanup, err := openLedgerStore(ctx, dbPath)
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+
+			vr, err := audit.VerifyRun(ctx, store, key, args[0])
+			if asJSON && vr != nil {
+				enc := json.NewEncoder(cmd.OutOrStdout())
+				enc.SetIndent("", "  ")
+				_ = enc.Encode(vr)
+			}
+			if err != nil {
+				return err
+			}
+			if !asJSON {
+				if vr.Valid {
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "OK: %d audit_events verified for %s (head=%s)\n", vr.EventCount, vr.RunID, vr.HeadHash)
+				} else {
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "FAIL: %s broken at seq %d (%s)\n", vr.RunID, vr.FirstBrokenSeq, vr.FailureReason)
+				}
+			}
+			if !vr.Valid {
+				return fmt.Errorf("audit verification failed at seq %d", vr.FirstBrokenSeq)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&dbPath, "db", "", "SQLite ledger path or postgres:// DSN")
+	cmd.Flags().StringVar(&keyEnv, "signing-key-env", "SAGAD_AUDIT_KEY", "Environment variable containing the >=32-byte HMAC signing key")
+	cmd.Flags().StringVar(&keyFile, "signing-key-file", "", "File containing the >=32-byte HMAC signing key")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON verification result")
+	_ = cmd.MarkFlagRequired("db")
+	return cmd
+}
+
+func newAuditExportCmd() *cobra.Command {
+	var dbPath, keyEnv, keyFile, outPath string
+	cmd := &cobra.Command{
+		Use:   "export <run_id>",
+		Short: "Export a portable HMAC-SHA256 signed accountability receipt",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			key, err := resolveSigningKey(keyEnv, keyFile, false, cmd.ErrOrStderr())
+			if err != nil {
+				return err
+			}
+			store, cleanup, err := openLedgerStore(ctx, dbPath)
+			if err != nil {
+				return err
+			}
+			defer cleanup()
+
+			receipt, err := audit.ExportReceipt(ctx, store, key, args[0])
+			if err != nil {
+				return err
+			}
+			b, err := json.MarshalIndent(receipt, "", "  ")
+			if err != nil {
+				return err
+			}
+			if outPath == "" {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), string(b))
+				return err
+			}
+			clean := filepath.Clean(outPath)
+			root, err := os.OpenRoot(filepath.Dir(clean))
+			if err != nil {
+				return err
+			}
+			defer func() { _ = root.Close() }()
+			if err := root.WriteFile(filepath.Base(clean), append(b, '\n'), 0o600); err != nil {
+				return err
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "EXPORTED %s -> %s\n", receipt.RunID, clean)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&dbPath, "db", "", "SQLite ledger path or postgres:// DSN")
+	cmd.Flags().StringVar(&keyEnv, "signing-key-env", "SAGAD_AUDIT_KEY", "Environment variable containing the >=32-byte HMAC signing key")
+	cmd.Flags().StringVar(&keyFile, "signing-key-file", "", "File containing the >=32-byte HMAC signing key")
+	cmd.Flags().StringVar(&outPath, "out", "", "Output JSON path for signed receipt (stdout if empty)")
+	_ = cmd.MarkFlagRequired("db")
+	return cmd
+}
+
+// resolveSigningKey reads the HMAC key strictly from a file or environment variable
+// (never a raw CLI flag so secrets cannot leak into shell history or process args).
+func resolveSigningKey(envName, keyFile string, allowEphemeral bool, stderr io.Writer) ([]byte, error) {
+	if keyFile != "" {
+		clean := filepath.Clean(keyFile)
+		root, err := os.OpenRoot(filepath.Dir(clean))
+		if err != nil {
+			return nil, fmt.Errorf("open signing key dir: %w", err)
+		}
+		defer func() { _ = root.Close() }()
+		data, err := root.ReadFile(filepath.Base(clean))
+		if err != nil {
+			return nil, fmt.Errorf("read signing key file: %w", err)
+		}
+		key := []byte(strings.TrimSpace(string(data)))
+		if len(key) < audit.MinSigningKeyBytes {
+			return nil, audit.ErrInvalidSigningKey
+		}
+		return key, nil
+	}
+	if envName != "" {
+		if v := os.Getenv(envName); v != "" {
+			key := []byte(v)
+			if len(key) < audit.MinSigningKeyBytes {
+				return nil, audit.ErrInvalidSigningKey
+			}
+			return key, nil
+		}
+	}
+	if allowEphemeral {
+		key := make([]byte, audit.MinSigningKeyBytes)
+		if _, err := rand.Read(key); err != nil {
+			return nil, err
+		}
+		_, _ = fmt.Fprintln(stderr, "using ephemeral signing key; set SAGAD_AUDIT_KEY for persistent verification")
+		return key, nil
+	}
+	return nil, fmt.Errorf("audit signing key required: set %s or pass --signing-key-file", envName)
+}
+
+func openLedgerStore(ctx context.Context, dbPath string) (ledger.LedgerStore, func(), error) {
+	if strings.HasPrefix(dbPath, "postgres://") || strings.HasPrefix(dbPath, "postgresql://") {
+		pg, err := ledger.NewPostgresStore(ctx, dbPath)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := pg.MigrateUp(ctx); err != nil {
+			_ = pg.Close()
+			return nil, nil, err
+		}
+		return pg, func() { _ = pg.Close() }, nil
+	}
 	cleanupTemp := false
 	if dbPath == "" {
 		dir, err := os.MkdirTemp("", "sagactl-sim-*")
