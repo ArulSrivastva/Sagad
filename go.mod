@@ -1,4 +1,4 @@
-module github.com/sagad-io/sagad
+module github.com/ArulSrivastva/Sagad
 
 go 1.26.0
 

@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/sagad-io/sagad/packages/core/audit"
-	"github.com/sagad-io/sagad/packages/core/ledger"
-	"github.com/sagad-io/sagad/packages/core/ocs"
-	"github.com/sagad-io/sagad/packages/core/saga"
+	"github.com/ArulSrivastva/Sagad/packages/core/audit"
+	"github.com/ArulSrivastva/Sagad/packages/core/ledger"
+	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
+	"github.com/ArulSrivastva/Sagad/packages/core/saga"
 )
 
 // ScenarioResult reports the outcome of one deterministic adversarial fuzz scenario.

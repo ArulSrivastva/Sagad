@@ -17,8 +17,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/sagad-io/sagad/packages/core/ocs"
-	"github.com/sagad-io/sagad/packages/core/runner"
+	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
+	"github.com/ArulSrivastva/Sagad/packages/core/runner"
 )
 
 func TestStarterManifestsValidate(t *testing.T) {

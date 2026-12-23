@@ -7,7 +7,7 @@ import (
 	"path"
 	"strings"
 
-	"github.com/sagad-io/sagad/packages/core/ocs"
+	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 

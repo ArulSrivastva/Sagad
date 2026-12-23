@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sagad-io/sagad/packages/core/audit"
-	"github.com/sagad-io/sagad/packages/core/ocs"
+	"github.com/ArulSrivastva/Sagad/packages/core/audit"
+	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
 )
 
 var (

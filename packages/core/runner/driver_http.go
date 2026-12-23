@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/sagad-io/sagad/packages/core/ocs"
+	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
 )
 
 const maxHTTPResponseBytes = 4 << 20 // 4 MiB cap.

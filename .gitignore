@@ -21,10 +21,12 @@ dist/
 coverage.out
 *.test
 
-# Python caches
+# Python caches & build artifacts
 __pycache__/
 *.pyc
 .pytest_cache/
+*.egg-info/
+sdks/python/dist/
 
 # Local agent configuration
 .agents/

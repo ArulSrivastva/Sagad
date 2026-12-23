@@ -9,7 +9,7 @@ import (
 	"sync"
 	"text/template/parse"
 
-	"github.com/sagad-io/sagad/schemas"
+	"github.com/ArulSrivastva/Sagad/schemas"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
