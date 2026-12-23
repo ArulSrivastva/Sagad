@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package sagad.admin.v1;
 
-option go_package = "github.com/sagad-io/sagad/packages/core/gateway;gateway";
+option go_package = "github.com/ArulSrivastva/Sagad/packages/core/gateway;gateway";
 
 // AdminService exposes operator-only control-plane RPCs on port 9090 (or Unix socket).
 // Runtime wire encoding uses application/grpc+json (CodecV2) so zero protoc binary is required.

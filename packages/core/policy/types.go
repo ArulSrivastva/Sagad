@@ -1,7 +1,7 @@
 // Package policy implements the deterministic fail-closed policy-engine evaluator.
 package policy
 
-import "github.com/sagad-io/sagad/packages/core/ocs"
+import "github.com/ArulSrivastva/Sagad/packages/core/ocs"
 
 // Action is the deterministic decision emitted by policy-engine before external I/O.
 type Action string

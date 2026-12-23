@@ -3,8 +3,8 @@ package policy_test
 import (
 	"testing"
 
-	"github.com/sagad-io/sagad/packages/core/ocs"
-	"github.com/sagad-io/sagad/packages/core/policy"
+	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
+	"github.com/ArulSrivastva/Sagad/packages/core/policy"
 )
 
 func testManifests() map[string]*ocs.Manifest {

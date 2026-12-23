@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sagad-io/sagad/packages/core/gateway"
+	"github.com/ArulSrivastva/Sagad/packages/core/gateway"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"

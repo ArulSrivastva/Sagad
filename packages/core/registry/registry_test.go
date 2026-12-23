@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sagad-io/sagad/packages/core/registry"
+	"github.com/ArulSrivastva/Sagad/packages/core/registry"
 )
 
 func TestInstallPackFromLocalDirectory(t *testing.T) {

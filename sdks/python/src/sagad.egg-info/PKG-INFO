@@ -1,0 +1,6 @@
+Metadata-Version: 2.4
+Name: sagad
+Version: 0.1.0
+Summary: Zero-dependency Python client SDK for Sagad MCP 2026-07-28 gateway
+License: Apache-2.0
+Requires-Python: >=3.10

@@ -10,7 +10,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/sagad-io/sagad/packages/core/ocs"
+	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
 )
 
 const (
