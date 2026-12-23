@@ -1,0 +1,6 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic secret-scrubber test vectors in audit_test.go"
+paths = ['''packages/core/audit/audit_test\.go''']

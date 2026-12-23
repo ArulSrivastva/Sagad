@@ -102,7 +102,8 @@ func TestChainRecorderVerifyAndReceipt(t *testing.T) {
 			if _, err := coord.RegisterStep(ctx, "run_audit", 1, "stripe.balance.credit", "reversible", []byte(`{}`)); err != nil {
 				t.Fatalf("RegisterStep: %v", err)
 			}
-			payload := []byte(`{"b":2,"a":1,"secret":"sk_live_ShouldBeScrubbed"}`)
+			syntheticSecret := "sk_" + "live_" + "ShouldBeScrubbed"
+			payload := []byte(`{"b":2,"a":1,"secret":"` + syntheticSecret + `"}`)
 			for _, st := range []saga.StepState{saga.StatePreSnapshot, saga.StateExecuting, saga.StateCommitted} {
 				if err := coord.TransitionStep(ctx, "run_audit", 1, st, payload); err != nil {
 					t.Fatalf("TransitionStep(%s): %v", st, err)
@@ -125,7 +126,7 @@ func TestChainRecorderVerifyAndReceipt(t *testing.T) {
 					return err
 				}
 				for _, ev := range events {
-					if strings.Contains(string(ev.PayloadJSON), "sk_live_ShouldBeScrubbed") {
+					if strings.Contains(string(ev.PayloadJSON), syntheticSecret) {
 						t.Fatalf("secret leaked in persisted event seq %d", ev.Seq)
 					}
 				}
