@@ -1,0 +1,29 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: webhook.customer_email.send
+  version: 0.1.0
+  description: Dispatches a customer email webhook after a cancellable recall window.
+  owner: customer-ops
+spec:
+  reversibility: delayed_recall
+  driver: http
+  recallWindow: 30s
+  inputSchema:
+    type: object
+    required: ["customer_id", "subject"]
+    properties:
+      customer_id:
+        type: string
+      subject:
+        type: string
+  forward:
+    timeoutMs: 5000
+    method: POST
+    url: "https://hooks.example.com/email"
+    headers:
+      Content-Type: "application/json"
+      X-Sagad-Idempotency-Key: "{{ .tx.forward_idempotency_key }}"
+    bodyTemplate: '{"customer_id":"{{ .input.customer_id }}","subject":{{ json .input.subject }}}'
+  audit:
+    retentionClass: pii

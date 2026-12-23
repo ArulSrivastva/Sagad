@@ -1,6 +1,10 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -10,4 +14,104 @@ func TestVersionString(t *testing.T) {
 	if !strings.HasPrefix(got, "sagactl ") {
 		t.Fatalf("versionString() = %q, want prefix %q", got, "sagactl ")
 	}
+}
+
+func TestVersionCommand(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"version"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, stderr = %q", code, stderr.String())
+	}
+	if !strings.HasPrefix(strings.TrimSpace(stdout.String()), "sagactl ") {
+		t.Fatalf("stdout = %q, want prefix %q", stdout.String(), "sagactl ")
+	}
+}
+
+func TestValidateCommand(t *testing.T) {
+	validDir := filepath.Join("..", "..", "packages", "core", "ocs", "testdata", "valid")
+
+	t.Run("valid directory exits 0", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"validate", validDir}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "OK ") {
+			t.Fatalf("expected OK output, got %q", stdout.String())
+		}
+	})
+
+	t.Run("invalid file exits 1", func(t *testing.T) {
+		badFile := filepath.Join(t.TempDir(), "bad.yaml")
+		content := `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: pg.bad
+  version: 0.1.0
+spec:
+  reversibility: read_only
+  driver: postgres
+  inputSchema: { type: object }
+  forward:
+    timeoutMs: 1000
+    sql: "UPDATE orders SET status = '{{ .input.status }}' WHERE id = $1"
+`
+		if err := os.WriteFile(badFile, []byte(content), 0o600); err != nil {
+			t.Fatalf("write bad.yaml: %v", err)
+		}
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"validate", badFile}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if !strings.Contains(stdout.String(), "SQL_TEMPLATE_INTERPOLATION") {
+			t.Fatalf("expected SQL_TEMPLATE_INTERPOLATION in output, got %q", stdout.String())
+		}
+	})
+
+	t.Run("json output on invalid file", func(t *testing.T) {
+		badFile := filepath.Join(t.TempDir(), "bad.yaml")
+		content := `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: http.bad
+  version: 0.1.0
+spec:
+  reversibility: read_only
+  driver: http
+  inputSchema: { type: object }
+  forward:
+    timeoutMs: 1000
+    method: GET
+    url: "file:///etc/passwd"
+`
+		if err := os.WriteFile(badFile, []byte(content), 0o600); err != nil {
+			t.Fatalf("write bad.yaml: %v", err)
+		}
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"validate", "--json", badFile}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		var report validateReport
+		if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			t.Fatalf("invalid JSON output %q: %v", stdout.String(), err)
+		}
+		if report.Valid || report.FilesChecked != 1 || len(report.Errors) == 0 {
+			t.Fatalf("unexpected report: %+v", report)
+		}
+		if report.Errors[0].Code != "HTTP_URL_SCHEME" {
+			t.Fatalf("error code = %q, want HTTP_URL_SCHEME", report.Errors[0].Code)
+		}
+	})
+
+	t.Run("empty directory exits 1", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"validate", t.TempDir()}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+	})
 }

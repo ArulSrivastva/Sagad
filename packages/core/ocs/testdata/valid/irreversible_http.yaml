@@ -1,0 +1,35 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: stripe.refund.create
+  version: 0.1.0
+  description: Issues an irreversible Stripe card refund gated by human approval.
+  owner: payments-platform
+spec:
+  reversibility: irreversible
+  driver: http
+  credentialRef: secret://stripe/api_key_restricted_refunds
+  gatePolicy:
+    requireApproval: true
+    timeout: 15m
+    onTimeout: reject
+  inputSchema:
+    type: object
+    required: ["charge_id", "amount_cents"]
+    properties:
+      charge_id:
+        type: string
+      amount_cents:
+        type: integer
+        minimum: 1
+  forward:
+    timeoutMs: 5000
+    method: POST
+    url: "https://api.stripe.com/v1/refunds"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Idempotency-Key: "{{ .tx.forward_idempotency_key }}"
+    bodyTemplate: "charge={{ .input.charge_id }}&amount={{ .input.amount_cents }}"
+  audit:
+    redactFields: ["$.headers.authorization"]
+    retentionClass: financial
