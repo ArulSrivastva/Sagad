@@ -1,0 +1,540 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/sagad-io/sagad/packages/core/gateway"
+	"github.com/spf13/cobra"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+)
+
+// exitCodeError carries a non-default process exit code without calling os.Exit inside Cobra handlers.
+type exitCodeError struct {
+	code int
+	err  error
+}
+
+func (e *exitCodeError) Error() string { return e.err.Error() }
+func (e *exitCodeError) Unwrap() error { return e.err }
+
+type adminConnFlags struct {
+	addr      string
+	tokenEnv  string
+	tokenFile string
+	timeout   time.Duration
+	asJSON    bool
+}
+
+func (f *adminConnFlags) bind(cmd *cobra.Command) {
+	defaultAddr := os.Getenv("SAGAD_ADMIN_ADDR")
+	if defaultAddr == "" {
+		defaultAddr = "127.0.0.1:9090"
+	}
+	cmd.PersistentFlags().StringVar(&f.addr, "admin-addr", defaultAddr, "Admin gRPC address (host:port or unix:///path)")
+	cmd.PersistentFlags().StringVar(&f.tokenEnv, "operator-token-env", "SAGAD_OPERATOR_TOKEN", "Env var containing operator bearer token")
+	cmd.PersistentFlags().StringVar(&f.tokenFile, "operator-token-file", "", "File containing operator bearer token")
+	cmd.PersistentFlags().DurationVar(&f.timeout, "timeout", 15*time.Second, "RPC timeout duration")
+	cmd.PersistentFlags().BoolVar(&f.asJSON, "json", false, "Emit machine-readable JSON output")
+}
+
+func (f *adminConnFlags) resolveToken() (string, error) {
+	if f.tokenFile != "" {
+		clean := filepath.Clean(f.tokenFile)
+		root, err := os.OpenRoot(filepath.Dir(clean))
+		if err != nil {
+			return "", fmt.Errorf("open operator token dir: %w", err)
+		}
+		defer func() { _ = root.Close() }()
+		data, err := root.ReadFile(filepath.Base(clean))
+		if err != nil {
+			return "", fmt.Errorf("read operator token file: %w", err)
+		}
+		tok := strings.TrimSpace(string(data))
+		if tok == "" {
+			return "", errors.New("operator token file is empty")
+		}
+		return tok, nil
+	}
+	if f.tokenEnv != "" {
+		if tok := strings.TrimSpace(os.Getenv(f.tokenEnv)); tok != "" {
+			return tok, nil
+		}
+	}
+	return "", fmt.Errorf("operator token required: set %s or pass --operator-token-file", f.tokenEnv)
+}
+
+func (f *adminConnFlags) dial(parent context.Context) (context.Context, context.CancelFunc, *grpc.ClientConn, *gateway.AdminClient, error) {
+	tok, err := f.resolveToken()
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	target := f.addr
+	if strings.HasPrefix(target, "unix://") {
+		target = "unix:" + strings.TrimPrefix(target, "unix://")
+	}
+	cc, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("dial admin %s: %w", f.addr, err)
+	}
+	baseCtx := parent
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	timeout := f.timeout
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, timeout)
+	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+tok))
+	return ctx, cancel, cc, gateway.NewAdminClient(cc), nil
+}
+
+func writeJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func newRunsCmd() *cobra.Command {
+	var flags adminConnFlags
+	var limit int32
+	runsCmd := &cobra.Command{
+		Use:   "runs",
+		Short: "Inspect saga runs via sagad Admin API",
+	}
+	flags.bind(runsCmd)
+
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List recent saga runs",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx, cancel, cc, client, err := flags.dial(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer cancel()
+			defer func() { _ = cc.Close() }()
+
+			if limit < 1 {
+				limit = 1
+			}
+			if limit > 1000 {
+				limit = 1000
+			}
+			resp, err := client.ListRuns(ctx, &gateway.ListRunsRequest{Limit: limit})
+			if err != nil {
+				return err
+			}
+			if flags.asJSON {
+				return writeJSON(cmd.OutOrStdout(), resp)
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%-20s %-8s %-22s %-10s\n", "RUN ID", "MODE", "STATUS", "POLICY")
+			for _, r := range resp.Runs {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%-20s %-8s %-22s %-10s\n", r.RunID, r.Mode, r.Status, r.PolicyVersion)
+			}
+			return nil
+		},
+	}
+	listCmd.Flags().Int32Var(&limit, "limit", 20, "Maximum number of runs to return")
+	runsCmd.AddCommand(listCmd)
+	return runsCmd
+}
+
+func newDiffCmd() *cobra.Command {
+	var flags adminConnFlags
+	cmd := &cobra.Command{
+		Use:   "diff <run_id>",
+		Short: "Render a unified diff of all steps, snapshots, and gated payloads for a run",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, cancel, cc, client, err := flags.dial(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer cancel()
+			defer func() { _ = cc.Close() }()
+
+			resp, err := client.GetRunDiff(ctx, &gateway.GetRunDiffRequest{RunID: args[0]})
+			if err != nil {
+				return err
+			}
+			if flags.asJSON {
+				return writeJSON(cmd.OutOrStdout(), resp)
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Run: %s (status=%s)\n", resp.RunID, resp.Status)
+			for _, s := range resp.Steps {
+				symbol := "~"
+				switch s.State {
+				case "AWAITING_GATE":
+					symbol = "!"
+				case "DENIED", "REJECTED", "COMPENSATION_FAILED_DLQ":
+					symbol = "x"
+				case "OUTBOX_HELD":
+					symbol = "?"
+				}
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  %s [step %02d] %-32s %-16s %s\n", symbol, s.StepSeq, s.ToolName, s.State, s.Reversibility)
+				if s.PreSnapshotJSON != "" {
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "      pre:  %s\n", s.PreSnapshotJSON)
+				}
+				if s.InputJSON != "" {
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "      in:   %s\n", s.InputJSON)
+				}
+				if s.OutputJSON != "" {
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "      out:  %s\n", s.OutputJSON)
+				}
+			}
+			return nil
+		},
+	}
+	flags.bind(cmd)
+	return cmd
+}
+
+func newApproveCmd() *cobra.Command {
+	var flags adminConnFlags
+	var operatorID, reason string
+	cmd := &cobra.Command{
+		Use:   "approve <run_id> <step_seq>",
+		Short: "Approve a step paused in AWAITING_GATE",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			stepSeq, err := parseStepSeq(args[1])
+			if err != nil {
+				return err
+			}
+			ctx, cancel, cc, client, err := flags.dial(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer cancel()
+			defer func() { _ = cc.Close() }()
+
+			resp, err := client.ApproveStep(ctx, &gateway.StepDecisionRequest{
+				RunID:      args[0],
+				StepSeq:    stepSeq,
+				OperatorID: operatorID,
+				Reason:     reason,
+			})
+			if err != nil {
+				return err
+			}
+			if flags.asJSON {
+				return writeJSON(cmd.OutOrStdout(), resp)
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "APPROVED %s step %d (%s)\n", args[0], stepSeq, resp.Message)
+			return nil
+		},
+	}
+	flags.bind(cmd)
+	cmd.Flags().StringVar(&operatorID, "operator", "cli-operator", "Operator identity recorded in audit trail")
+	cmd.Flags().StringVar(&reason, "reason", "", "Approval justification")
+	return cmd
+}
+
+func newRejectCmd() *cobra.Command {
+	var flags adminConnFlags
+	var operatorID, reason string
+	cmd := &cobra.Command{
+		Use:   "reject <run_id> <step_seq>",
+		Short: "Reject a step paused in AWAITING_GATE (triggers auto_rollback if configured)",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			stepSeq, err := parseStepSeq(args[1])
+			if err != nil {
+				return err
+			}
+			ctx, cancel, cc, client, err := flags.dial(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer cancel()
+			defer func() { _ = cc.Close() }()
+
+			resp, err := client.RejectStep(ctx, &gateway.StepDecisionRequest{
+				RunID:      args[0],
+				StepSeq:    stepSeq,
+				OperatorID: operatorID,
+				Reason:     reason,
+			})
+			if err != nil {
+				return err
+			}
+			if flags.asJSON {
+				return writeJSON(cmd.OutOrStdout(), resp)
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "REJECTED %s step %d (%s)\n", args[0], stepSeq, resp.Message)
+			return nil
+		},
+	}
+	flags.bind(cmd)
+	cmd.Flags().StringVar(&operatorID, "operator", "cli-operator", "Operator identity recorded in audit trail")
+	cmd.Flags().StringVar(&reason, "reason", "", "Rejection justification")
+	return cmd
+}
+
+func newRollbackCmd() *cobra.Command {
+	var flags adminConnFlags
+	cmd := &cobra.Command{
+		Use:   "rollback <run_id>",
+		Short: "Unwind a run in reverse step order (exit 0=COMPENSATED, 2=PARTIALLY_COMPENSATED)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, cancel, cc, client, err := flags.dial(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer cancel()
+			defer func() { _ = cc.Close() }()
+
+			resp, err := client.RollbackRun(ctx, &gateway.RollbackRunRequest{RunID: args[0]})
+			if err != nil {
+				return err
+			}
+			if flags.asJSON {
+				if err := writeJSON(cmd.OutOrStdout(), resp); err != nil {
+					return err
+				}
+			} else {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Run %s status: %s (dlq_count=%d)\n", resp.RunID, resp.Status, resp.DlqCount)
+				for _, w := range resp.Warnings {
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "WARN: %s\n", w)
+				}
+			}
+			if resp.Status == "PARTIALLY_COMPENSATED" {
+				return &exitCodeError{
+					code: 2,
+					err:  fmt.Errorf("run %s partially compensated (dlq_count=%d)", resp.RunID, resp.DlqCount),
+				}
+			}
+			return nil
+		},
+	}
+	flags.bind(cmd)
+	return cmd
+}
+
+func newDLQCmd() *cobra.Command {
+	var flags adminConnFlags
+	dlqCmd := &cobra.Command{
+		Use:   "dlq",
+		Short: "Inspect, retry, and resolve dead-letter rollback entries",
+	}
+	flags.bind(dlqCmd)
+
+	var showAll bool
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List dead-letter entries (unresolved by default)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx, cancel, cc, client, err := flags.dial(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer cancel()
+			defer func() { _ = cc.Close() }()
+
+			resp, err := client.ListDLQ(ctx, &gateway.ListDLQRequest{UnresolvedOnly: !showAll})
+			if err != nil {
+				return err
+			}
+			if flags.asJSON {
+				return writeJSON(cmd.OutOrStdout(), resp)
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%-24s %-16s %-5s %-18s %s\n", "DLQ ID", "RUN ID", "SEQ", "REASON", "ERROR")
+			for _, e := range resp.Entries {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%-24s %-16s %-5d %-18s %s\n", e.ID, e.RunID, e.StepSeq, e.Reason, e.ErrorDetail)
+			}
+			return nil
+		},
+	}
+	listCmd.Flags().BoolVar(&showAll, "all", false, "Include resolved DLQ entries")
+
+	inspectCmd := &cobra.Command{
+		Use:   "inspect <dlq_id>",
+		Short: "Print details for a single DLQ entry",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, cancel, cc, client, err := flags.dial(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer cancel()
+			defer func() { _ = cc.Close() }()
+
+			resp, err := client.ListDLQ(ctx, &gateway.ListDLQRequest{UnresolvedOnly: false})
+			if err != nil {
+				return err
+			}
+			for _, e := range resp.Entries {
+				if e.ID != args[0] {
+					continue
+				}
+				if flags.asJSON {
+					return writeJSON(cmd.OutOrStdout(), e)
+				}
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "DLQ ID:  %s\nRun ID:  %s\nStep:    %d\nReason:  %s\nError:   %s\n",
+					e.ID, e.RunID, e.StepSeq, e.Reason, e.ErrorDetail)
+				return nil
+			}
+			return fmt.Errorf("dlq entry %q not found", args[0])
+		},
+	}
+
+	var ignoreDrift bool
+	var operatorID string
+	retryCmd := &cobra.Command{
+		Use:   "retry <dlq_id>",
+		Short: "Request retry for a DLQ compensation entry",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, cancel, cc, client, err := flags.dial(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer cancel()
+			defer func() { _ = cc.Close() }()
+
+			resp, err := client.RetryDLQStep(ctx, &gateway.RetryDLQStepRequest{
+				DLQID:       args[0],
+				IgnoreDrift: ignoreDrift,
+				OperatorID:  operatorID,
+			})
+			if err != nil {
+				return err
+			}
+			if flags.asJSON {
+				return writeJSON(cmd.OutOrStdout(), resp)
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "RETRY %s state=%s\n", args[0], resp.State)
+			return nil
+		},
+	}
+	retryCmd.Flags().BoolVar(&ignoreDrift, "ignore-drift", false, "Override strict_cas drift protection")
+	retryCmd.Flags().StringVar(&operatorID, "operator", "cli-operator", "Operator identity")
+
+	var note string
+	resolveCmd := &cobra.Command{
+		Use:   "resolve <dlq_id>",
+		Short: "Mark a DLQ entry manually resolved with an audit note",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.TrimSpace(note) == "" {
+				return errors.New("non-empty --note is required")
+			}
+			ctx, cancel, cc, client, err := flags.dial(cmd.Context())
+			if err != nil {
+				return err
+			}
+			defer cancel()
+			defer func() { _ = cc.Close() }()
+
+			resp, err := client.ResolveDLQEntry(ctx, &gateway.ResolveDLQEntryRequest{
+				DLQID: args[0],
+				Note:  note,
+			})
+			if err != nil {
+				return err
+			}
+			if flags.asJSON {
+				return writeJSON(cmd.OutOrStdout(), resp)
+			}
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "RESOLVED %s (%s)\n", args[0], note)
+			return nil
+		},
+	}
+	resolveCmd.Flags().StringVar(&note, "note", "", "Manual reconciliation note (required)")
+	_ = resolveCmd.MarkFlagRequired("note")
+
+	dlqCmd.AddCommand(listCmd, inspectCmd, retryCmd, resolveCmd)
+	return dlqCmd
+}
+
+func newWatchCmd() *cobra.Command {
+	var flags adminConnFlags
+	var interval time.Duration
+	cmd := &cobra.Command{
+		Use:   "watch <run_id>",
+		Short: "Stream step state transitions until run reaches a terminal status",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if interval <= 0 {
+				interval = 500 * time.Millisecond
+			}
+			seen := make(map[int32]string)
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+
+			poll := func() (bool, error) {
+				ctx, cancel, cc, client, err := flags.dial(cmd.Context())
+				if err != nil {
+					return false, err
+				}
+				defer cancel()
+				defer func() { _ = cc.Close() }()
+
+				resp, err := client.GetRunDiff(ctx, &gateway.GetRunDiffRequest{RunID: args[0]})
+				if err != nil {
+					return false, err
+				}
+				for _, s := range resp.Steps {
+					if prev, ok := seen[s.StepSeq]; !ok || prev != s.State {
+						seen[s.StepSeq] = s.State
+						_, _ = fmt.Fprintf(cmd.OutOrStdout(), "[step %02d] %-32s -> %s\n", s.StepSeq, s.ToolName, s.State)
+					}
+				}
+				return isTerminalRunStatus(resp.Status), nil
+			}
+
+			done, err := poll()
+			if err != nil || done {
+				return err
+			}
+			baseCtx := cmd.Context()
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			for {
+				select {
+				case <-baseCtx.Done():
+					return nil
+				case <-ticker.C:
+					done, err := poll()
+					if err != nil || done {
+						return err
+					}
+				}
+			}
+		},
+	}
+	flags.bind(cmd)
+	cmd.Flags().DurationVar(&interval, "interval", 500*time.Millisecond, "Polling interval")
+	return cmd
+}
+
+func isTerminalRunStatus(status string) bool {
+	switch status {
+	case "COMPLETED", "COMPENSATED", "PARTIALLY_COMPENSATED", "ABORTED", "FAILED":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseStepSeq(raw string) (int32, error) {
+	n, err := strconv.ParseInt(raw, 10, 32)
+	if err != nil || n < 1 || n > 1_000_000 {
+		return 0, fmt.Errorf("invalid step_seq %q: expected positive integer", raw)
+	}
+	return int32(n), nil
+}

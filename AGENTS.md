@@ -41,7 +41,7 @@ Use these canonical names consistently across code, docs, logs, and errors:
 
 ## Testing & Git Discipline
 - Every package requires table-driven tests passing `go test -race ./...`.
-- Use Conventional Commits (`<type>(<scope>): <description>`).
+- Use Conventional Commits (`<type>(<scope>): <summary>`), imperative mood, lowercase, no trailing period, and 50 characters or fewer (hard max 60). Put component lists and details in the PR body, never in the commit subject.
 - Keep PRs small and atomic (300-600 lines). Never mix unrelated phases in one PR.
 - No emojis in code, docs, or logs.
 

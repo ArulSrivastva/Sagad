@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -13,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/sagad-io/sagad/packages/core/audit"
+	"github.com/sagad-io/sagad/packages/core/gateway"
 	"github.com/sagad-io/sagad/packages/core/ledger"
 	"github.com/sagad-io/sagad/packages/core/ocs"
 	"github.com/sagad-io/sagad/packages/core/policy"
@@ -57,6 +59,13 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 	root.AddCommand(newPlanCmd())
 	root.AddCommand(newFuzzCmd())
 	root.AddCommand(newAuditCmd())
+	root.AddCommand(newRunsCmd())
+	root.AddCommand(newDiffCmd())
+	root.AddCommand(newApproveCmd())
+	root.AddCommand(newRejectCmd())
+	root.AddCommand(newRollbackCmd())
+	root.AddCommand(newDLQCmd())
+	root.AddCommand(newWatchCmd())
 	return root
 }
 
@@ -301,16 +310,45 @@ func newAuditCmd() *cobra.Command {
 
 func newAuditVerifyCmd() *cobra.Command {
 	var dbPath, keyEnv, keyFile string
-	var asJSON bool
+	var flags adminConnFlags
 	cmd := &cobra.Command{
 		Use:   "verify <run_id>",
-		Short: "Verify HMAC-SHA256 audit hash chain integrity offline",
+		Short: "Verify HMAC-SHA256 audit hash chain integrity (offline --db or remote --admin-addr)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			if ctx == nil {
 				ctx = context.Background()
 			}
+			// Remote mode when --db is omitted and --admin-addr is set.
+			if dbPath == "" && cmd.Flags().Changed("admin-addr") {
+				rCtx, cancel, cc, client, err := flags.dial(ctx)
+				if err != nil {
+					return err
+				}
+				defer cancel()
+				defer func() { _ = cc.Close() }()
+
+				resp, err := client.VerifyAudit(rCtx, &gateway.VerifyAuditRequest{RunID: args[0]})
+				if err != nil {
+					return err
+				}
+				if flags.asJSON {
+					_ = writeJSON(cmd.OutOrStdout(), resp)
+				} else if resp.Valid {
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "OK: %d audit_events verified for %s (head=%s)\n", resp.EventCount, resp.RunID, resp.HeadHash)
+				} else {
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "FAIL: %s broken at seq %d (%s)\n", resp.RunID, resp.FirstBrokenSeq, resp.FailureReason)
+				}
+				if !resp.Valid {
+					return fmt.Errorf("audit verification failed at seq %d", resp.FirstBrokenSeq)
+				}
+				return nil
+			}
+			if dbPath == "" {
+				return errors.New("specify either --db <path-or-dsn> (offline) or --admin-addr <addr> (remote)")
+			}
+
 			key, err := resolveSigningKey(keyEnv, keyFile, false, cmd.ErrOrStderr())
 			if err != nil {
 				return err
@@ -322,15 +360,13 @@ func newAuditVerifyCmd() *cobra.Command {
 			defer cleanup()
 
 			vr, err := audit.VerifyRun(ctx, store, key, args[0])
-			if asJSON && vr != nil {
-				enc := json.NewEncoder(cmd.OutOrStdout())
-				enc.SetIndent("", "  ")
-				_ = enc.Encode(vr)
+			if flags.asJSON && vr != nil {
+				_ = writeJSON(cmd.OutOrStdout(), vr)
 			}
 			if err != nil {
 				return err
 			}
-			if !asJSON {
+			if !flags.asJSON {
 				if vr.Valid {
 					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "OK: %d audit_events verified for %s (head=%s)\n", vr.EventCount, vr.RunID, vr.HeadHash)
 				} else {
@@ -343,11 +379,10 @@ func newAuditVerifyCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&dbPath, "db", "", "SQLite ledger path or postgres:// DSN")
+	cmd.Flags().StringVar(&dbPath, "db", "", "SQLite ledger path or postgres:// DSN (offline mode)")
 	cmd.Flags().StringVar(&keyEnv, "signing-key-env", "SAGAD_AUDIT_KEY", "Environment variable containing the >=32-byte HMAC signing key")
 	cmd.Flags().StringVar(&keyFile, "signing-key-file", "", "File containing the >=32-byte HMAC signing key")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON verification result")
-	_ = cmd.MarkFlagRequired("db")
+	flags.bind(cmd)
 	return cmd
 }
 
@@ -542,10 +577,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	cmd := newRootCmd(stdout, stderr)
 	cmd.SetArgs(args)
 	if err := cmd.Execute(); err != nil {
+		var exitErr *exitCodeError
+		code := 1
+		if errors.As(err, &exitErr) {
+			code = exitErr.code
+		}
 		if _, hasJSON := hasJSONFlag(args); !hasJSON {
 			_, _ = fmt.Fprintln(stderr, err)
 		}
-		return 1
+		return code
 	}
 	return 0
 }

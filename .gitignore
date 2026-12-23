@@ -21,6 +21,11 @@ dist/
 coverage.out
 *.test
 
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+
 # Local agent configuration
 .agents/
 
