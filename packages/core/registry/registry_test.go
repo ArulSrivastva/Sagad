@@ -92,7 +92,12 @@ func TestInstallPackSecurityRejections(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(regDir, "pg.yaml"), srcYAML, 0o600); err != nil {
+		root, err := os.OpenRoot(regDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = root.Close() }()
+		if err := root.WriteFile("pg.yaml", srcYAML, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		idx := registry.Index{
