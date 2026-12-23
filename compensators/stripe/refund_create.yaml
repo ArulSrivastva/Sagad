@@ -1,0 +1,62 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: stripe.refund.create
+  version: 0.1.0
+  description: Issues an irreversible Stripe card refund gated by human approval.
+  owner: payments-platform
+spec:
+  reversibility: irreversible
+  driver: http
+  credentialRef: secret://stripe/api_key_restricted_refunds
+  gatePolicy:
+    requireApproval: true
+    timeout: 15m
+    onTimeout: reject
+  retryPolicy:
+    maxAttempts: 3
+    baseBackoffMs: 250
+    maxBackoffMs: 2000
+    retryableStatusCodes: [408, 429, 500, 502, 503, 504]
+  inputSchema:
+    type: object
+    required: ["charge_id", "amount_cents", "reason"]
+    additionalProperties: false
+    properties:
+      charge_id:
+        type: string
+        pattern: "^ch_[A-Za-z0-9]+$"
+      amount_cents:
+        type: integer
+        minimum: 1
+        maximum: 500000
+      reason:
+        type: string
+        enum: ["duplicate", "fraudulent", "requested_by_customer"]
+  preflight:
+    timeoutMs: 3000
+    method: GET
+    url: "https://api.stripe.com/v1/charges/{{ .input.charge_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+    extract:
+      charge_amount: "$.amount"
+  forward:
+    timeoutMs: 5000
+    method: POST
+    url: "https://api.stripe.com/v1/refunds"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Idempotency-Key: "{{ .tx.forward_idempotency_key }}"
+      Content-Type: "application/x-www-form-urlencoded"
+    bodyTemplate: "charge={{ .input.charge_id }}&amount={{ .input.amount_cents }}&reason={{ urlquery .input.reason }}"
+    extract:
+      refund_id: "$.id"
+  audit:
+    redactFields: ["$.headers.Authorization"]
+    retentionClass: financial
+  shadow:
+    resourceKey: "stripe_charge:{{ .input.charge_id }}"
+    field: "refunded"
+    initialValue: false
+    forwardValue: true
