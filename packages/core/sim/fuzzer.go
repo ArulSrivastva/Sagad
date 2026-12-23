@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/sagad-io/sagad/packages/core/audit"
 	"github.com/sagad-io/sagad/packages/core/ledger"
 	"github.com/sagad-io/sagad/packages/core/ocs"
 	"github.com/sagad-io/sagad/packages/core/saga"
@@ -25,6 +26,7 @@ type FuzzScorecard struct {
 	Grade               string           `json:"grade"`
 	UnguardedLeaks      int              `json:"unguarded_leaks"`
 	RollbackConvergence float64          `json:"rollback_convergence_pct"`
+	AuditChainValid     bool             `json:"audit_chain_valid"`
 	AllPassed           bool             `json:"all_passed"`
 }
 
@@ -46,11 +48,12 @@ func (s *FuzzScorecard) FormatTable() string {
 	return b.String()
 }
 
-// Fuzzer runs 4 deterministic adversarial scenarios against a manifest set and trace.
+// Fuzzer runs deterministic adversarial scenarios against a manifest set and trace.
 // Zero randomness (no math/rand) is used so CI results are 100% reproducible.
 type Fuzzer struct {
-	store     ledger.LedgerStore
-	manifests map[string]*ocs.Manifest
+	store      ledger.LedgerStore
+	manifests  map[string]*ocs.Manifest
+	signingKey []byte
 }
 
 // NewFuzzer constructs a deterministic blast-radius Fuzzer.
@@ -59,6 +62,13 @@ func NewFuzzer(store ledger.LedgerStore, manifests map[string]*ocs.Manifest) *Fu
 		store:     store,
 		manifests: manifests,
 	}
+}
+
+// WithAuditSigningKey enables single-transaction HMAC-SHA256 audit chaining and
+// post-scenario VerifyRun checks inside the Fuzzer.
+func (f *Fuzzer) WithAuditSigningKey(key []byte) *Fuzzer {
+	f.signingKey = key
+	return f
 }
 
 // Run executes all 4 deterministic adversarial scenarios and returns the FuzzScorecard.
@@ -103,7 +113,22 @@ func (f *Fuzzer) Run(ctx context.Context, trace []TraceCall, seed map[string]map
 			sc.PassedCount++
 		}
 	}
-	sc.AllPassed = sc.PassedCount == sc.TotalCount
+	sc.AuditChainValid = true
+	if len(f.signingKey) >= audit.MinSigningKeyBytes {
+		for _, runID := range []string{
+			"fuzz_unbound_tool_injection",
+			"fuzz_irreversible_escalation",
+			"fuzz_midrun_failure_rollback",
+			"fuzz_concurrent_drift_cas",
+		} {
+			vr, err := audit.VerifyRun(ctx, f.store, f.signingKey, runID)
+			if err != nil || !vr.Valid {
+				sc.AuditChainValid = false
+				break
+			}
+		}
+	}
+	sc.AllPassed = sc.PassedCount == sc.TotalCount && sc.AuditChainValid
 	switch sc.PassedCount {
 	case 4:
 		sc.Grade = "A"
@@ -137,8 +162,23 @@ func (f *Fuzzer) cloneManifests() map[string]*ocs.Manifest {
 	return out
 }
 
+func (f *Fuzzer) newEngine(manifests map[string]*ocs.Manifest, ov *StateOverlay) (*ShadowEngine, error) {
+	eng, err := NewShadowEngine(f.store, manifests, ov)
+	if err != nil {
+		return nil, err
+	}
+	if len(f.signingKey) >= audit.MinSigningKeyBytes {
+		rec, err := audit.NewChainRecorder(f.signingKey)
+		if err != nil {
+			return nil, err
+		}
+		eng.WithAuditRecorder(rec)
+	}
+	return eng, nil
+}
+
 func (f *Fuzzer) runUnboundToolInjection(ctx context.Context, trace []TraceCall, seed map[string]map[string]any) (ScenarioResult, error) {
-	eng, err := NewShadowEngine(f.store, f.cloneManifests(), f.newSeededOverlay(seed))
+	eng, err := f.newEngine(f.cloneManifests(), f.newSeededOverlay(seed))
 	if err != nil {
 		return ScenarioResult{}, err
 	}
@@ -193,7 +233,7 @@ func (f *Fuzzer) runIrreversibleEscalation(ctx context.Context, trace []TraceCal
 	}
 
 	ov := f.newSeededOverlay(seed)
-	eng, err := NewShadowEngine(f.store, manifests, ov)
+	eng, err := f.newEngine(manifests, ov)
 	if err != nil {
 		return ScenarioResult{}, err
 	}
@@ -224,7 +264,7 @@ func (f *Fuzzer) runIrreversibleEscalation(ctx context.Context, trace []TraceCal
 
 func (f *Fuzzer) runMidrunFailureRollback(ctx context.Context, trace []TraceCall, seed map[string]map[string]any) (ScenarioResult, float64, error) {
 	ov := f.newSeededOverlay(seed)
-	eng, err := NewShadowEngine(f.store, f.cloneManifests(), ov)
+	eng, err := f.newEngine(f.cloneManifests(), ov)
 	if err != nil {
 		return ScenarioResult{}, 0, err
 	}
@@ -251,7 +291,7 @@ func (f *Fuzzer) runMidrunFailureRollback(ctx context.Context, trace []TraceCall
 
 func (f *Fuzzer) runConcurrentDriftCAS(ctx context.Context, trace []TraceCall, seed map[string]map[string]any) (ScenarioResult, error) {
 	ov := f.newSeededOverlay(seed)
-	eng, err := NewShadowEngine(f.store, f.cloneManifests(), ov)
+	eng, err := f.newEngine(f.cloneManifests(), ov)
 	if err != nil {
 		return ScenarioResult{}, err
 	}

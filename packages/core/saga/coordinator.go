@@ -11,12 +11,13 @@ import (
 // TransitionEvent carries the metadata passed to AuditRecorder inside the same
 // database transaction that mutates steps.state.
 type TransitionEvent struct {
-	RunID     string
-	StepSeq   int
-	StateFrom StepState
-	StateTo   StepState
-	Payload   []byte
-	At        time.Time
+	RunID        string
+	StepSeq      int
+	StateFrom    StepState
+	StateTo      StepState
+	Payload      []byte
+	RedactFields []string
+	At           time.Time
 }
 
 // AuditRecorder persists an audit record inside the caller's active ledger.Tx.

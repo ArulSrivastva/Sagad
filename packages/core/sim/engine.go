@@ -15,6 +15,7 @@ import (
 
 	"github.com/sagad-io/sagad/packages/core/ledger"
 	"github.com/sagad-io/sagad/packages/core/ocs"
+	"github.com/sagad-io/sagad/packages/core/policy"
 	"github.com/sagad-io/sagad/packages/core/saga"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
@@ -98,16 +99,36 @@ type shadowMeta struct {
 type ShadowEngine struct {
 	store     ledger.LedgerStore
 	coord     *saga.Coordinator
+	policyEng *policy.Engine
 	manifests map[string]*ocs.Manifest
 	schemas   map[string]*jsonschema.Schema
 	overlay   *StateOverlay
 	nowFn     func() time.Time
 }
 
+// WithAuditRecorder attaches an audit recorder (e.g., audit.ChainRecorder) to the
+// underlying saga.Coordinator so every transition chains atomically in run-ledger.
+func (e *ShadowEngine) WithAuditRecorder(rec saga.AuditRecorder) *ShadowEngine {
+	e.coord = saga.NewCoordinator(e.store, rec)
+	return e
+}
+
+// WithPolicyEngine attaches a custom deterministic policy.Engine to the ShadowEngine.
+func (e *ShadowEngine) WithPolicyEngine(pe *policy.Engine) *ShadowEngine {
+	if pe != nil {
+		e.policyEng = pe
+	}
+	return e
+}
+
 // NewShadowEngine constructs a ShadowEngine over the given store, manifests, and overlay.
 func NewShadowEngine(store ledger.LedgerStore, manifests map[string]*ocs.Manifest, overlay *StateOverlay) (*ShadowEngine, error) {
 	if overlay == nil {
 		overlay = NewStateOverlay()
+	}
+	pe, err := policy.NewEngine(policy.DefaultFailClosedPolicy(), manifests)
+	if err != nil {
+		return nil, fmt.Errorf("sim: init default policy engine: %w", err)
 	}
 	compiled := make(map[string]*jsonschema.Schema, len(manifests))
 	for name, m := range manifests {
@@ -123,6 +144,7 @@ func NewShadowEngine(store ledger.LedgerStore, manifests map[string]*ocs.Manifes
 	return &ShadowEngine{
 		store:     store,
 		coord:     saga.NewCoordinator(store, nil),
+		policyEng: pe,
 		manifests: manifests,
 		schemas:   compiled,
 		overlay:   overlay,
@@ -175,44 +197,40 @@ func (e *ShadowEngine) RunPlan(ctx context.Context, runID string, trace []TraceC
 			return nil, fmt.Errorf("sim: marshal input step %d: %w", seq, err)
 		}
 
-		manifest, ok := e.manifests[call.Tool]
-		if !ok {
-			if _, err := e.coord.RegisterStep(ctx, runID, seq, call.Tool, "unknown", inputBytes); err != nil {
+		dec := e.policyEng.Evaluate(policy.EvalRequest{
+			ToolName: call.Tool,
+			Mode:     "shadow",
+			Input:    call.Input,
+		})
+		if dec.Action == policy.ActionDeny {
+			rev := dec.Reversibility
+			if rev == "" {
+				rev = "unknown"
+			}
+			if _, err := e.coord.RegisterStep(ctx, runID, seq, call.Tool, rev, inputBytes); err != nil {
 				return nil, err
 			}
 			if err := e.coord.TransitionStep(ctx, runID, seq, saga.StateDenied, nil); err != nil {
 				return nil, err
 			}
+			reason := dec.RuleID
+			if dec.Reason != "" {
+				reason = dec.RuleID + ": " + dec.Reason
+			}
 			report.Steps = append(report.Steps, PlanStep{
 				StepSeq:       seq,
 				Tool:          call.Tool,
-				Reversibility: "unknown",
+				Reversibility: rev,
 				State:         saga.StateDenied,
-				Reason:        "unbound_tool",
+				Reason:        reason,
 			})
 			continue
 		}
 
-		rev := string(manifest.Spec.Reversibility)
+		manifest := dec.Manifest
+		rev := dec.Reversibility
 		if _, err := e.coord.RegisterStep(ctx, runID, seq, call.Tool, rev, inputBytes); err != nil {
 			return nil, err
-		}
-
-		// Validate input against compiled spec.inputSchema.
-		if sch := e.schemas[call.Tool]; sch != nil {
-			if err := sch.Validate(call.Input); err != nil {
-				if err := e.coord.TransitionStep(ctx, runID, seq, saga.StateDenied, nil); err != nil {
-					return nil, err
-				}
-				report.Steps = append(report.Steps, PlanStep{
-					StepSeq:       seq,
-					Tool:          call.Tool,
-					Reversibility: rev,
-					State:         saga.StateDenied,
-					Reason:        "invalid_input_schema: " + err.Error(),
-				})
-				continue
-			}
 		}
 
 		// Resolve shadow resource key and pre-flight snapshot.
@@ -250,10 +268,9 @@ func (e *ShadowEngine) RunPlan(ctx context.Context, runID string, trace []TraceC
 			return nil, err
 		}
 
-		// Classify by reversibility & gatePolicy.
-		requireApproval := manifest.Spec.GatePolicy != nil && manifest.Spec.GatePolicy.RequireApproval
-		switch {
-		case manifest.Spec.Reversibility == ocs.ReversibilityIrreversible || requireApproval:
+		// Route by policy decision (policy engine already enforces non-downgrade invariants).
+		switch dec.Action {
+		case policy.ActionGateApproval:
 			if err := e.coord.TransitionStep(ctx, runID, seq, saga.StateAwaitingGate, nil); err != nil {
 				return nil, err
 			}
@@ -269,7 +286,7 @@ func (e *ShadowEngine) RunPlan(ctx context.Context, runID string, trace []TraceC
 				Reason:        "commit_gate_required",
 			})
 
-		case manifest.Spec.Reversibility == ocs.ReversibilityDelayedRecall:
+		case policy.ActionDelayOutbox:
 			if err := e.coord.TransitionStep(ctx, runID, seq, saga.StateOutboxHeld, nil); err != nil {
 				return nil, err
 			}
@@ -298,7 +315,27 @@ func (e *ShadowEngine) RunPlan(ctx context.Context, runID string, trace []TraceC
 				Reason:        "delayed_recall_window",
 			})
 
-		case manifest.Spec.Reversibility == ocs.ReversibilityReversible:
+		case policy.ActionAllow:
+			if manifest.Spec.Reversibility == ocs.ReversibilityReadOnly {
+				if err := e.coord.TransitionStep(ctx, runID, seq, saga.StateExecuting, nil); err != nil {
+					return nil, err
+				}
+				outBytes, _ := json.Marshal(meta)
+				if err := e.coord.TransitionStep(ctx, runID, seq, saga.StateCommitted, outBytes); err != nil {
+					return nil, err
+				}
+				report.Steps = append(report.Steps, PlanStep{
+					StepSeq:       seq,
+					Tool:          call.Tool,
+					Reversibility: rev,
+					State:         saga.StateCommitted,
+					ResourceKey:   meta.ResourceKey,
+					Field:         meta.Field,
+					Before:        meta.PreFlight,
+					After:         meta.PreFlight,
+				})
+				break
+			}
 			if err := e.coord.TransitionStep(ctx, runID, seq, saga.StatePreSnapshot, nil); err != nil {
 				return nil, err
 			}
@@ -326,25 +363,6 @@ func (e *ShadowEngine) RunPlan(ctx context.Context, runID string, trace []TraceC
 				Field:         meta.Field,
 				Before:        meta.PreFlight,
 				After:         meta.ForwardValue,
-			})
-
-		case manifest.Spec.Reversibility == ocs.ReversibilityReadOnly:
-			if err := e.coord.TransitionStep(ctx, runID, seq, saga.StateExecuting, nil); err != nil {
-				return nil, err
-			}
-			outBytes, _ := json.Marshal(meta)
-			if err := e.coord.TransitionStep(ctx, runID, seq, saga.StateCommitted, outBytes); err != nil {
-				return nil, err
-			}
-			report.Steps = append(report.Steps, PlanStep{
-				StepSeq:       seq,
-				Tool:          call.Tool,
-				Reversibility: rev,
-				State:         saga.StateCommitted,
-				ResourceKey:   meta.ResourceKey,
-				Field:         meta.Field,
-				Before:        meta.PreFlight,
-				After:         meta.PreFlight,
 			})
 		}
 	}
