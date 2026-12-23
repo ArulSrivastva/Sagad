@@ -1,6 +1,30 @@
 package main
 
-import "fmt"
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/sagad-io/sagad/packages/core/audit"
+	"github.com/sagad-io/sagad/packages/core/gate"
+	"github.com/sagad-io/sagad/packages/core/gateway"
+	"github.com/sagad-io/sagad/packages/core/ledger"
+	"github.com/sagad-io/sagad/packages/core/ocs"
+	"github.com/sagad-io/sagad/packages/core/outbox"
+	"github.com/sagad-io/sagad/packages/core/policy"
+	"github.com/sagad-io/sagad/packages/core/runner"
+	"github.com/sagad-io/sagad/packages/core/saga"
+	"github.com/sagad-io/sagad/packages/core/sim"
+	"google.golang.org/grpc"
+)
 
 // Version is overridden at link time via -ldflags "-X main.Version=...".
 var Version = "v0.1.0-alpha"
@@ -9,6 +33,177 @@ func versionString() string {
 	return fmt.Sprintf("sagad %s", Version)
 }
 
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
 func main() {
-	fmt.Println(versionString())
+	showVersion := flag.Bool("version", false, "Print version and exit")
+	dbDriver := flag.String("db-driver", envOr("SAGAD_DB_DRIVER", "sqlite"), "Ledger driver: sqlite or postgres")
+	dbDSN := flag.String("db-dsn", envOr("SAGAD_DB_DSN", "sagad.db"), "SQLite file path or PostgreSQL DSN")
+	manifestsDir := flag.String("manifests", envOr("SAGAD_MANIFESTS_DIR", "compensators"), "Directory containing OCS v0.1 manifests")
+	policyPath := flag.String("policy", envOr("SAGAD_POLICY_FILE", ""), "Optional sagad.policy.yaml path")
+	agentAddr := flag.String("agent-addr", envOr("SAGAD_AGENT_ADDR", "127.0.0.1:8080"), "Agent MCP HTTP listen address")
+	adminAddr := flag.String("admin-addr", envOr("SAGAD_ADMIN_ADDR", "127.0.0.1:9090"), "Admin gRPC listen address (or unix:///path)")
+	signingKeyEnv := flag.String("signing-key-env", "SAGAD_AUDIT_KEY", "Env var containing >=32-byte HMAC audit signing key")
+	agentTokenEnv := flag.String("agent-token-env", "SAGAD_AGENT_TOKEN", "Env var containing agent bearer token")
+	operatorTokenEnv := flag.String("operator-token-env", "SAGAD_OPERATOR_TOKEN", "Env var containing operator bearer token")
+	devInsecure := flag.Bool("dev-insecure-no-auth", false, "Disable bearer auth for local development only")
+	allowPrivate := flag.Bool("allow-private-network", false, "Allow private/loopback HTTP targets (local dev/tests only)")
+	allowedOrigins := flag.String("allowed-origins", envOr("SAGAD_ALLOWED_ORIGINS", ""), "Comma-separated browser Origin allowlist")
+	webhookURL := flag.String("gate-webhook-url", envOr("SAGAD_GATE_WEBHOOK_URL", ""), "Optional approval gate webhook URL")
+	webhookSecretEnv := flag.String("gate-webhook-secret-env", "SAGAD_GATE_WEBHOOK_SECRET", "Env var containing gate webhook HMAC secret")
+	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(versionString())
+		return
+	}
+
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
+
+	authCfg := gateway.AuthConfig{
+		AgentToken:        os.Getenv(*agentTokenEnv),
+		OperatorToken:     os.Getenv(*operatorTokenEnv),
+		DevInsecureNoAuth: *devInsecure,
+	}
+	if err := authCfg.Validate(); err != nil {
+		logger.Error("auth configuration rejected", "error", err)
+		os.Exit(1)
+	}
+
+	signingKey := []byte(os.Getenv(*signingKeyEnv))
+	rec, err := audit.NewChainRecorder(signingKey)
+	if err != nil {
+		logger.Error("invalid audit signing key", "env", *signingKeyEnv, "error", err)
+		os.Exit(1)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var store ledger.LedgerStore
+	switch strings.ToLower(*dbDriver) {
+	case "sqlite":
+		store, err = ledger.NewSQLiteStore(ctx, *dbDSN)
+	case "postgres":
+		store, err = ledger.NewPostgresStore(ctx, *dbDSN)
+	default:
+		logger.Error("unsupported db driver", "driver", *dbDriver)
+		os.Exit(1)
+	}
+	if err != nil {
+		logger.Error("failed to open run-ledger", "driver", *dbDriver, "error", err)
+		os.Exit(1)
+	}
+	defer func() { _ = store.Close() }()
+
+	if err := store.MigrateUp(ctx); err != nil {
+		logger.Error("failed to apply ledger migrations", "error", err)
+		os.Exit(1)
+	}
+
+	manifests, err := sim.LoadManifestDir(*manifestsDir)
+	if err != nil {
+		logger.Error("failed to load OCS manifests", "dir", *manifestsDir, "error", err)
+		os.Exit(1)
+	}
+
+	polCfg := policy.DefaultFailClosedPolicy()
+	if *policyPath != "" {
+		polCfg, err = policy.LoadFile(*policyPath)
+		if err != nil {
+			logger.Error("failed to load policy file", "path", *policyPath, "error", err)
+			os.Exit(1)
+		}
+	}
+	pe, err := policy.NewEngine(polCfg, manifests)
+	if err != nil {
+		logger.Error("failed to compile policy engine", "error", err)
+		os.Exit(1)
+	}
+
+	coord := saga.NewCoordinator(store, rec)
+	compRunner := runner.NewRunner(runner.EnvSecretProvider{})
+	compRunner.RegisterDriver(ocs.DriverHTTP, runner.NewHTTPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: *allowPrivate}))
+
+	gateSvc := gate.NewService(gate.Config{
+		WebhookURL:          *webhookURL,
+		WebhookSecret:       []byte(os.Getenv(*webhookSecretEnv)),
+		AllowPrivateNetwork: *allowPrivate,
+	}, store, coord)
+
+	exec := gateway.NewExecutor(store, coord, pe, compRunner, gateSvc, manifests)
+	worker := outbox.NewWorker(outbox.Config{WorkerID: "sagad-outbox-1", Logger: logger}, store, coord, compRunner, manifests)
+
+	var origins []string
+	if *allowedOrigins != "" {
+		for _, o := range strings.Split(*allowedOrigins, ",") {
+			if trimmed := strings.TrimSpace(o); trimmed != "" {
+				origins = append(origins, trimmed)
+			}
+		}
+	}
+	mcpHandler := gateway.NewMCPHandler(exec, manifests, origins)
+	agentSrv := &http.Server{
+		Addr:              *agentAddr,
+		Handler:           authCfg.AgentAuthMiddleware(mcpHandler),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	grpcSrv := grpc.NewServer(grpc.UnaryInterceptor(authCfg.AdminUnaryInterceptor()))
+	gateway.RegisterAdminServer(grpcSrv, gateway.NewAdminServer(store, exec, gateSvc, signingKey))
+
+	network, listenAddr := "tcp", *adminAddr
+	if strings.HasPrefix(*adminAddr, "unix://") {
+		network = "unix"
+		listenAddr = strings.TrimPrefix(*adminAddr, "unix://")
+	}
+	adminLis, err := net.Listen(network, listenAddr)
+	if err != nil {
+		logger.Error("failed to listen on admin addr", "addr", *adminAddr, "error", err)
+		os.Exit(1)
+	}
+
+	go worker.Run(ctx)
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := exec.ReapExpiredLeases(ctx); err != nil && ctx.Err() == nil {
+					logger.Error("lease reaper failed", "error", err)
+				}
+			}
+		}
+	}()
+	go func() {
+		logger.Info("sagad agent HTTP listening", "addr", *agentAddr, "mcp_version", gateway.MCPProtocolVersion)
+		if err := agentSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logger.Error("agent HTTP server failed", "error", err)
+		}
+	}()
+	go func() {
+		logger.Info("sagad admin gRPC listening", "addr", *adminAddr)
+		if err := grpcSrv.Serve(adminLis); err != nil {
+			logger.Error("admin gRPC server failed", "error", err)
+		}
+	}()
+
+	<-ctx.Done()
+	logger.Info("shutting down sagad gracefully")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = agentSrv.Shutdown(shutdownCtx)
+	grpcSrv.GracefulStop()
 }

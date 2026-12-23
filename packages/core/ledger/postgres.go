@@ -207,6 +207,33 @@ func (t *postgresTx) UpdateRunStatus(ctx context.Context, runID, status string, 
 	return nil
 }
 
+func (t *postgresTx) ListRuns(ctx context.Context, limit int) ([]*Run, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := t.tx.Query(
+		ctx,
+		`SELECT run_id, status, mode, policy_version, on_failure, created_at, updated_at
+		 FROM runs ORDER BY created_at DESC LIMIT $1`,
+		limit,
+	)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	defer rows.Close()
+	var out []*Run
+	for rows.Next() {
+		var r Run
+		if err := rows.Scan(&r.RunID, &r.Status, &r.Mode, &r.PolicyVersion, &r.OnFailure, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			return nil, mapPGError(err)
+		}
+		r.CreatedAt = r.CreatedAt.UTC()
+		r.UpdatedAt = r.UpdatedAt.UTC()
+		out = append(out, &r)
+	}
+	return out, mapPGError(rows.Err())
+}
+
 func (t *postgresTx) CreateStep(ctx context.Context, s *Step) error {
 	_, err := t.tx.Exec(
 		ctx,
@@ -396,6 +423,62 @@ func (t *postgresTx) EnqueueOutbox(ctx context.Context, entry *OutboxEntry) erro
 		entry.CreatedAt.UTC(), entry.UpdatedAt.UTC(),
 	)
 	return mapPGError(err)
+}
+
+func (t *postgresTx) GetOutboxByStep(ctx context.Context, runID string, stepSeq int) (*OutboxEntry, error) {
+	var e OutboxEntry
+	var leaseOwner *string
+	err := t.tx.QueryRow(
+		ctx,
+		`SELECT id, run_id, step_seq, status, dispatch_after,
+		        lease_owner, lease_expires_at, created_at, updated_at
+		 FROM outbox_queue WHERE run_id = $1 AND step_seq = $2 ORDER BY created_at DESC LIMIT 1`,
+		runID, stepSeq,
+	).Scan(&e.ID, &e.RunID, &e.StepSeq, &e.Status, &e.DispatchAfter, &leaseOwner, &e.LeaseExpiresAt, &e.CreatedAt, &e.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	if leaseOwner != nil {
+		e.LeaseOwner = *leaseOwner
+	}
+	e.DispatchAfter = e.DispatchAfter.UTC()
+	if e.LeaseExpiresAt != nil {
+		u := e.LeaseExpiresAt.UTC()
+		e.LeaseExpiresAt = &u
+	}
+	e.CreatedAt = e.CreatedAt.UTC()
+	e.UpdatedAt = e.UpdatedAt.UTC()
+	return &e, nil
+}
+
+func (t *postgresTx) GetDLQEntry(ctx context.Context, id string) (*DLQEntry, error) {
+	var e DLQEntry
+	var note *string
+	err := t.tx.QueryRow(
+		ctx,
+		`SELECT id, run_id, step_seq, reason, expected_state_json,
+		        observed_state_json, error_detail, resolved_at, resolution_note, created_at
+		 FROM dlq_entries WHERE id = $1`,
+		id,
+	).Scan(&e.ID, &e.RunID, &e.StepSeq, &e.Reason, &e.ExpectedStateJSON, &e.ObservedStateJSON, &e.ErrorDetail, &e.ResolvedAt, &note, &e.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	if note != nil {
+		e.ResolutionNote = *note
+	}
+	if e.ResolvedAt != nil {
+		u := e.ResolvedAt.UTC()
+		e.ResolvedAt = &u
+	}
+	e.CreatedAt = e.CreatedAt.UTC()
+	return &e, nil
 }
 
 // ClaimOutboxBatch atomically claims both due HELD entries and expired DISPATCHING
