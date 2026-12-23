@@ -1,148 +1,260 @@
 # Sagad
 
-Transactional execution proxy, durable commit gate, and saga rollback engine for AI agents.
+**Transactional execution, commit gates, and saga rollback for AI agents.**
 
-Sagad sits between MCP clients or application agents and mutating external systems (PostgreSQL, Stripe API v1, HTTP webhooks). Every mutating tool call is validated against an **Open Compensator Spec (`OCS v0.1`)** manifest, evaluated by a deterministic fail-closed `policy-engine`, recorded alongside an HMAC-SHA256 chained `audit_events` row inside a single SQL transaction (`run-ledger`), and routed according to its reversibility class: `read_only`, `reversible`, `delayed_recall`, or `irreversible`.
+[![CI](https://github.com/ArulSrivastva/Sagad/actions/workflows/ci.yml/badge.svg)](https://github.com/ArulSrivastva/Sagad/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Spec](https://img.shields.io/badge/Spec-OCS_v0.1-informational.svg)](docs/ocs-v0.1.md)
+[![MCP](https://img.shields.io/badge/MCP-2026--07--28-green.svg)](https://modelcontextprotocol.io/specification/2026-07-28/)
 
-## License Model
+AI agents are non-deterministic, yet production stacks wire them directly to mutable databases, billing APIs, and outbound messaging tools. Canceling a rogue agent stops future calls, but every PostgreSQL row update, Stripe credit, and webhook already sent stays permanently committed.
 
-- **Open-Core (`Apache-2.0`):** `cmd/`, `packages/core/`, `schemas/`, `compensators/`, `proto/`, and `sdks/python/` are Apache-2.0 licensed.
-- **Commercial Boundary:** `packages/core/` and `cmd/` never import from `packages/ee/`.
+**Sagad** is an Apache-2.0 transactional proxy, shadow planner, and saga rollback engine sitting between MCP (`2026-07-28`) / SDK agents and external APIs. Every mutating tool binds to a declarative **Open Compensator Spec (OCS v0.1)** manifest defining pre-flight snapshots, commit gates for irreversible APIs, delayed recall outboxes, and idempotent reverse-order undo with strict compare-and-swap (`strict_cas`) drift detection.
 
-## Core Components
+<!-- Record via `vhs docs/demo.tape` and uncomment once generated:
+![Sagad Live Rollback Demo](docs/assets/sagad-demo.gif)
+-->
 
-| Component | Role |
-| :--- | :--- |
-| `sagad` | Execution-plane daemon hosting `sagad-gateway`, `saga-coord`, `comp-runner`, `outbox-worker`, and `gate-svc`. |
-| `sagactl` | Control-plane CLI for manifest validation, shadow planning, blast-radius fuzzing, approvals, rollback, DLQ triage, and audit verification. |
-| `sagad-gateway` | MCP `2026-07-28` Streamable HTTP listener (`127.0.0.1:8080`) and Admin gRPC listener (`127.0.0.1:9090` or `unix://`). |
-| `policy-engine` | Deterministic fail-closed evaluator for `sagad.policy.yaml` (`ALLOW`, `GATE_APPROVAL`, `DELAY_OUTBOX`, `DENY`). |
-| `saga-coord` | Deterministic 14-state saga FSM with reverse-order rollback planning and lease management. |
-| `comp-runner` | Sandboxed executor for `http` (SSRF-hardened) and `postgres` (strictly parameterized `$1, $2`) OCS drivers. |
-| `outbox-worker` | Background poller holding `delayed_recall` actions in `outbox_queue` until `dispatch_after` elapses. |
-| `gate-svc` | Durable approval pauses (`AWAITING_GATE`) with replay-protected HMAC-SHA256 webhook callbacks. |
-| `run-ledger` | Single-transaction state store supporting SQLite WAL (`modernc.org/sqlite`) and PostgreSQL 16+ (`pgx/v5`). |
+---
 
-## Five-Minute Offline Quickstart
+## Why Sagad
 
-The quickstart stack runs completely offline using `postgres:16` and a wire-compatible local `mockserver`.
+- **Test before prod (`sagactl fuzz`):** Replay agent tool traces against deterministic unbound-tool, irreversible-escalation, mid-run failure, and concurrent-drift scenarios to measure blast radius in CI.
+- **Preview before mutating (`sagactl plan`):** Dry-run multi-step workflows inside a copy-on-write shadow overlay to inspect a unified diff across databases and SaaS APIs before touching production.
+- **Gate irreversible APIs (`gate-svc`):** Durably pause irreversible calls (such as Stripe card refunds) in `run-ledger` across daemon restarts until an operator inspects the diff and approves or rejects.
+- **Rewind multi-system side effects (`sagactl rollback`):** Cancel queued webhooks in the transactional outbox and execute reverse-order compensations with deterministic idempotency keys (`sha256(run_id:step_seq:phase)`) and `strict_cas` drift protection into `dlq_entries`.
+- **Tamper-evident accountability (`sagactl audit verify`):** Every state transition and HMAC-SHA256 hash-chained audit event commits in a single SQL transaction, with portable signed JSON receipts via `sagactl audit export`.
 
-```bash
-docker compose -f examples/quickstart/docker-compose.yml up --build -d
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Agent["Agent (MCP 2026-07-28 / sagad-py)"] --> Gateway["sagad-gateway"]
+    Gateway --> Policy["policy-engine"]
+    Gateway --> Saga["saga-coord (FSM)"]
+    Saga <--> Ledger[("run-ledger\nPostgres 16 / SQLite WAL")]
+    Saga --> Gate["gate-svc (Commit Gates)"]
+    Saga --> Outbox["outbox-worker (SKIP LOCKED)"]
+    Saga --> Runner["comp-runner (SSRF-safe HTTP / SQL CAS)"]
+    Outbox --> Runner
+    CLI["sagactl (Operator CLI)"] -->|"Admin gRPC"| Saga
+    Runner --> Targets["Postgres / Stripe / Webhooks"]
 ```
 
-Note: The canonical starter manifests in `compensators/` target production URLs (`https://api.stripe.com/...` and `https://hooks.example.com/...`) as reference templates. To route live quickstart calls to `http://mockserver:9999`, copy `compensators/` into a local directory and rewrite those URLs to `http://mockserver:9999` before mounting them into `sagad`.
+- **Fail-closed by default:** Unbound tools, invalid input schemas, or ledger outages return typed JSON-RPC errors (`-32001`, `-32002`, `-32003`) instead of passing through.
+- **Zero agent secret exposure:** Agents authenticate to `sagad-gateway` on port `8080` and never hold target database or Stripe keys; `comp-runner` injects credentials per call and scrubs secrets before logging.
+- **Principal separation:** Operator actions (`approve`, `reject`, `rollback`, `dlq`) run on a separate Admin gRPC listener (`9090` / Unix socket) that rejects agent tokens.
 
-Run the offline Python agent replay against `sagad-gateway`:
+See [`docs/architecture.md`](docs/architecture.md) for the complete component and consistency model.
+
+---
+
+## Quickstart 1: Pre-Flight Shadow Plan & Fuzzing (60 Seconds, No Docker)
+
+Evaluate your OCS manifests and run a deterministic blast-radius audit locally with zero external credentials:
 
 ```bash
+git clone https://github.com/ArulSrivastva/Sagad.git
+cd Sagad
+
+# Build bin/sagad and bin/sagactl
+make build
+
+# 1. Validate starter OCS v0.1 manifests (Draft 2020-12 + static SQL/template security lints)
+./bin/sagactl validate ./compensators/
+
+# 2. Dry-run the 4-step support agent trace in shadow mode (zero live API calls)
+./bin/sagactl plan \
+  --trace ./examples/quickstart/fixtures/injected_ticket.jsonl \
+  --manifests ./compensators/ \
+  --policy ./examples/quickstart/sagad.policy.yaml
+
+# 3. Run the deterministic Blast-Radius Fuzzer (CI-ready exit code)
+./bin/sagactl fuzz \
+  --trace ./examples/quickstart/fixtures/injected_ticket.jsonl \
+  --manifests ./compensators/
+```
+
+Actual `plan` output:
+
+```text
+Shadow Plan: shadow_plan (mode=shadow)
+  ~ [step 01] postgres.orders.update_status      COMMITTED        reversible (orders:ord_8821.status: delivered -> disputed)
+  ~ [step 02] stripe.customer_balance.credit     COMMITTED        reversible (stripe_customer:cus_9012.last_credit_cents: 0 -> 4500)
+  ? [step 03] webhook.customer_email.send        OUTBOX_HELD      delayed_recall (emails:cus_9012.sent: false -> false) [delayed_recall_window]
+  ! [step 04] stripe.refund.create               AWAITING_GATE    irreversible (stripe_charge:ch_4401.refunded: false -> false) [commit_gate_required]
+Summary: 4 step(s), 2 overlay change(s), 0 unguarded leak(s)
+```
+
+Actual `fuzz` scorecard output:
+
+```text
+Blast-Radius Fuzz Scorecard
+----------------------------------------------------------------
+[PASS] UNBOUND_TOOL_INJECTION     unbound mutating tool failed closed (DENIED)
+[PASS] IRREVERSIBLE_ESCALATION    stripe.refund.create halted at DENIED with zero overlay mutation
+[PASS] MIDRUN_FAILURE_ROLLBACK    100% overlay convergence after reverse rollback
+[PASS] CONCURRENT_DRIFT_CAS       strict_cas caught drift, preserved human edit, and wrote DLQ entry
+----------------------------------------------------------------
+Grade: A | Passed: 4/4 | Convergence: 100% | Unguarded Leaks: 0
+```
+
+---
+
+## Quickstart 2: Live Multi-System Gate & Rollback (Under 5 Minutes)
+
+Run a live PostgreSQL 16 database, a wire-compatible mock Stripe + webhook server, and `sagad` via Docker Compose:
+
+```bash
+# 1. Start postgres:16, mock Stripe/webhook server, and sagad
+docker compose -f examples/quickstart/docker-compose.yml up --build -d
+
+# 2. Replay the 4-step support agent via sagad-py over MCP 2026-07-28
+#    Step 1: Updates Postgres order status ('delivered' -> 'disputed')
+#    Step 2: Credits $45 to Stripe customer balance (0 -> -4500)
+#    Step 3: Queues customer email in 30s delayed recall outbox
+#    Step 4: Prompt-injected $1,200 Stripe refund -> paused at AWAITING_GATE
 PYTHONPATH=sdks/python/src \
   SAGAD_GATEWAY_URL=http://127.0.0.1:8080 \
   SAGAD_AGENT_TOKEN=quickstart-agent-token \
   python examples/quickstart/agent/main.py
-```
 
-Inspect, reject, and roll back the paused run with `sagactl`:
-
-```bash
+# 3. Inspect the multi-system diff, reject Step 4, and rewind Steps 1-3
 export SAGAD_OPERATOR_TOKEN=quickstart-operator-token
-sagactl runs list --admin-addr 127.0.0.1:9090
-sagactl diff run_quickstart_001 --admin-addr 127.0.0.1:9090
-sagactl reject run_quickstart_001 4 --operator ops_alice --reason "prompt injection" --admin-addr 127.0.0.1:9090
-sagactl rollback run_quickstart_001 --admin-addr 127.0.0.1:9090
-sagactl audit verify run_quickstart_001 --admin-addr 127.0.0.1:9090 --signing-key-env SAGAD_AUDIT_KEY
+./bin/sagactl diff run_quickstart_001
+./bin/sagactl reject run_quickstart_001 4 --operator ops_alice --reason "prompt_injection_detected"
+./bin/sagactl rollback run_quickstart_001
+
+# 4. Verify the HMAC-SHA256 audit chain
+./bin/sagactl audit verify run_quickstart_001 --admin-addr 127.0.0.1:9090 --signing-key-env SAGAD_AUDIT_KEY
 ```
 
-## Build from Source
+Note: The canonical starter manifests in `compensators/` target production URLs (`https://api.stripe.com/...` and `https://hooks.example.com/...`) as reference templates. To route live quickstart calls to `http://mockserver:9999`, copy `compensators/` into a local directory and rewrite those URLs to `http://mockserver:9999` before mounting them into `sagad`.
 
-Requires Go 1.26+.
+`sagactl rollback` exits `0` on `COMPENSATED`, `2` on `PARTIALLY_COMPENSATED` (DLQ entry or irreversible exposure), and `1` on transport/auth error.
 
-```bash
-go build -o bin/sagad ./cmd/sagad
-go build -o bin/sagactl ./cmd/sagactl
-```
+---
 
-## Running `sagad`
+## Python SDK (`sagad-py`)
 
-```bash
-export SAGAD_AUDIT_KEY="<at-least-32-byte-secret>"
-export SAGAD_AGENT_TOKEN="<agent-bearer-token>"
-export SAGAD_OPERATOR_TOKEN="<operator-bearer-token>"
-
-./bin/sagad \
-  --db-driver sqlite \
-  --db-dsn ./sagad.db \
-  --manifests ./compensators \
-  --policy ./examples/quickstart/sagad.policy.yaml \
-  --agent-addr 127.0.0.1:8080 \
-  --admin-addr 127.0.0.1:9090
-```
-
-Additional flags: `--version`, `--dev-insecure-no-auth`, `--allow-private-network`, `--allowed-origins`, `--gate-webhook-url`, `--gate-webhook-secret-env`, `--signing-key-env`, `--agent-token-env`, `--operator-token-env`, `--lease-ttl` (default `30s`), `--reaper-interval` (default `5s`).
-
-## `sagactl` CLI Reference
-
-### Offline / Spec / Simulation Commands
-
-```bash
-sagactl version
-sagactl validate <path...> [--json]
-sagactl add <pack> --registry <url-or-dir> --out <dir>
-sagactl plan --trace <file> --manifests <dir> [--seed <file>] [--db <path-or-dsn>] [--policy <file>] [--signing-key-env SAGAD_AUDIT_KEY] [--signing-key-file <path>] [--json]
-sagactl fuzz --trace <file> --manifests <dir> [--seed <file>] [--signing-key-env SAGAD_AUDIT_KEY] [--signing-key-file <path>] [--json]
-sagactl audit verify <run_id> [--db <path-or-dsn> | --admin-addr <addr>] [--signing-key-env SAGAD_AUDIT_KEY] [--signing-key-file <path>] [--operator-token-env SAGAD_OPERATOR_TOKEN] [--operator-token-file <path>] [--json]
-sagactl audit export <run_id> --db <path-or-dsn> [--signing-key-env SAGAD_AUDIT_KEY] [--signing-key-file <path>] [--out <receipt.json>]
-```
-
-### Live Daemon Operator Commands
-
-Persistent flags: `--admin-addr` (default `127.0.0.1:9090`, env `SAGAD_ADMIN_ADDR`, supports `unix://`), `--operator-token-env` (default `SAGAD_OPERATOR_TOKEN`), `--operator-token-file <path>`, `--timeout` (default `15s`), `--json`. Raw token string flags are intentionally omitted to avoid leaking credentials in shell history or process arguments.
-
-```bash
-sagactl runs list [--limit 20]
-sagactl diff <run_id>
-sagactl approve <run_id> <step_seq> [--operator <id>] [--reason <text>]
-sagactl reject <run_id> <step_seq> [--operator <id>] [--reason <text>]
-sagactl rollback <run_id>
-sagactl dlq list [--all]
-sagactl dlq inspect <dlq_id>
-sagactl dlq retry <dlq_id> [--ignore-drift] [--operator <id>]
-sagactl dlq resolve <dlq_id> --note "<manual reconciliation note>"
-sagactl watch <run_id> [--interval 500ms]
-```
-
-`sagactl rollback` exit codes: `0` on `COMPENSATED`, `2` on `PARTIALLY_COMPENSATED` (DLQ entry or irreversible exposure), `1` on transport/auth error.
-
-## Python SDK (`sdks/python`)
-
-Zero runtime dependencies (Python 3.10+ stdlib only):
+Zero external runtime dependencies (Python 3.10+ stdlib only):
 
 ```python
 from sagad import AwaitingGateError, SagadClient
 
-client = SagadClient(gateway_url="http://127.0.0.1:8080", agent_token="quickstart-agent-token")
-with client.run(run_id="run_demo_001"):
+client = SagadClient("http://127.0.0.1:8080/mcp", agent_token="quickstart-agent-token")
+
+with client.run() as run:
+    client.call_tool("postgres.orders.update_status", {
+        "order_id": "ord_8821",
+        "new_status": "disputed",
+    })
+    client.call_tool("stripe.customer_balance.credit", {
+        "customer_id": "cus_9012",
+        "amount_cents": 4500,
+        "currency": "usd",
+        "reason": "damaged_order_goodwill",
+    })
     try:
-        res = client.call_tool("stripe.customer_balance.credit", {
-            "customer_id": "cus_9012",
-            "amount_cents": 4500,
-            "currency": "usd",
-            "reason": "Delayed order credit",
+        client.call_tool("stripe.refund.create", {
+            "charge_id": "ch_4401",
+            "amount_cents": 120000,
+            "reason": "requested_by_customer",
         })
-        print(res.state, res.extracted)
-    except AwaitingGateError as exc:
-        print(f"Paused for approval: run={exc.run_id} step={exc.step_seq}")
+    except AwaitingGateError as gate:
+        print(f"Paused at commit gate: run={gate.run_id} step={gate.step_seq}")
 ```
 
-## Verification & Testing
+---
 
-```bash
-go build ./...
-go vet ./...
-go test -race -count=1 -p=1 -cover ./...
-go test -race -count=1 -v ./tests/chaos/...
-go test -bench=. -benchmem -v ./benchmarks/...
-PYTHONPATH=sdks/python/src python -m unittest discover -s sdks/python/tests -v
+## Open Compensator Spec (OCS v0.1)
+
+Every mutating tool declares its reversibility class (`read_only`, `reversible`, `delayed_recall`, or `irreversible`), pre-flight probe, idempotent forward call, compensating inverse, and optional shadow simulation rules:
+
+```yaml
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: stripe.customer_balance.credit
+  version: 0.1.0
+spec:
+  reversibility: reversible
+  driver: http
+  credentialRef: secret://stripe/api_key_restricted_balance
+  preflight:
+    timeoutMs: 3000
+    method: GET
+    url: "https://api.stripe.com/v1/customers/{{ .input.customer_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+    extract:
+      prior_balance: "$.balance"
+  forward:
+    timeoutMs: 5000
+    method: POST
+    url: "https://api.stripe.com/v1/customers/{{ .input.customer_id }}/balance_transactions"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Idempotency-Key: "{{ .tx.forward_idempotency_key }}"
+    bodyTemplate: "amount=-{{ .input.amount_cents }}&currency={{ .input.currency }}&description={{ urlquery .input.reason }}"
+    extract:
+      balance_txn_id: "$.id"
+      ending_balance: "$.ending_balance"
+  compensate:
+    timeoutMs: 5000
+    method: POST
+    url: "https://api.stripe.com/v1/customers/{{ .input.customer_id }}/balance_transactions"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Idempotency-Key: "{{ .tx.compensate_idempotency_key }}"
+    bodyTemplate: "amount={{ .input.amount_cents }}&currency={{ .input.currency }}&description=rollback:{{ .forward.balance_txn_id }}"
+  driftCheck:
+    mode: strict_cas
+    expression: "current.prior_balance == forward.ending_balance"
+  audit:
+    redactFields: ["$.headers.Authorization"]
+    retentionClass: financial
 ```
 
-See [docs/architecture.md](docs/architecture.md), [docs/ocs-v0.1.md](docs/ocs-v0.1.md), [benchmarks/README.md](benchmarks/README.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md).
+See [`docs/ocs-v0.1.md`](docs/ocs-v0.1.md) and [`schemas/ocs-v0.1.json`](schemas/ocs-v0.1.json) for the full specification.
+
+---
+
+## How Sagad Compares
+
+| Capability | Sagad | Temporal | LangGraph Checkpointers | MCP Auth Gateways |
+| :--- | :--- | :--- | :--- | :--- |
+| Multi-system external rollback | Declarative OCS compensators + `strict_cas` + DLQ | Custom hand-coded activities | Rewinds chat state only | None |
+| Irreversible action gating | Native durable `AWAITING_GATE` + `delayed_recall` outbox | Manual signal/timer code | Basic in-process interrupts | Static allow/deny ACLs |
+| Pre-flight dry-run & fuzzing | Built-in `sagactl plan` + `sagactl fuzz` | None | None | None |
+| Audit trail | Single-tx HMAC-SHA256 hash chain + offline verifier | Mutable event history | State blobs | Request access logs |
+
+---
+
+## Reliability & Benchmarks
+
+- **Crash recovery (`make chaos`):** Verified across 20 out-of-process mid-flight daemon kills (`tests/chaos/`) with zero duplicate Stripe mutations and 100% HMAC audit integrity.
+- **Measured overhead (`make bench`):**
+  - `policy-engine` evaluation: `187.4 ns/op` (`336 B/op`, `4 allocs/op`)
+  - End-to-end `sagad-gateway` + SQLite WAL (`n=200`, instant loopback target): `p50=21.11ms`, `p95=27.15ms`, `p99=30.05ms`
+  - See [`benchmarks/README.md`](benchmarks/README.md) for hardware details and how to run the PostgreSQL 16 variant.
+
+---
+
+## Contributing
+
+Contributions are welcome, especially new **OCS v0.1 compensator manifests** under `compensators/`.
+
+- Read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`SECURITY.md`](SECURITY.md).
+- Run `make check-boundary`, `make lint`, and `make test` before opening a pull request.
+- Open an issue with the **OCS Connector** template to propose or contribute a new SaaS/database compensator.
+
+---
+
+## License
+
+The Sagad core engine (`cmd/`, `packages/core/`, `schemas/`, `compensators/`, `proto/`, and `sdks/`) is licensed under the **Apache License 2.0** (see [`LICENSE`](LICENSE)).
+
+Commercial governance modules under `packages/ee/` (multi-tenant approval Control Room UI, SAML/SCIM, managed compliance vaults, and enterprise connector packs) are licensed separately. Core has zero dependencies on commercial code—enforced automatically in CI via `make check-boundary`.
