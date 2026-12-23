@@ -100,6 +100,14 @@ func NewExecutor(
 	return e
 }
 
+// WithLeaseTTL overrides the step execution lease duration (default 30s).
+func (e *Executor) WithLeaseTTL(ttl time.Duration) *Executor {
+	if ttl > 0 {
+		e.leaseTTL = ttl
+	}
+	return e
+}
+
 // ExecuteToolCall runs one agent tool call through policy, preflight, and routing.
 func (e *Executor) ExecuteToolCall(ctx context.Context, req CallRequest) (*CallResult, error) {
 	if req.RunID == "" {
@@ -275,8 +283,10 @@ func (e *Executor) executeForwardWithLease(ctx context.Context, manifest *ocs.Ma
 	}
 	defer func() { _ = e.coord.ReleaseLease(context.WithoutCancel(ctx), step.RunID, step.StepSeq, e.workerID) }()
 
-	if err := e.coord.TransitionStep(ctx, step.RunID, step.StepSeq, saga.StateExecuting, nil); err != nil {
-		return nil, err
+	if saga.StepState(step.State) != saga.StateExecuting {
+		if err := e.coord.TransitionStep(ctx, step.RunID, step.StepSeq, saga.StateExecuting, nil); err != nil {
+			return nil, err
+		}
 	}
 	res, err := e.runner.RunForward(ctx, manifest, tc)
 	if err != nil {
@@ -422,10 +432,19 @@ func (e *Executor) ReapExpiredLeases(ctx context.Context) error {
 		if !ok {
 			continue
 		}
-		var input map[string]any
+		var input, pre map[string]any
 		_ = json.Unmarshal(s.InputJSON, &input)
+		var snap *ledger.PreSnapshot
+		_ = e.store.WithTx(ctx, func(tx ledger.Tx) error {
+			snap, _ = tx.GetPreSnapshot(ctx, s.RunID, s.StepSeq)
+			return nil
+		})
+		if snap != nil {
+			_ = json.Unmarshal(snap.PayloadJSON, &pre)
+		}
 		tc := runner.TemplateContext{
-			Input: input,
+			Input:     input,
+			Preflight: pre,
 			Tx: runner.TxMeta{
 				RunID:                    s.RunID,
 				StepID:                   s.ID,

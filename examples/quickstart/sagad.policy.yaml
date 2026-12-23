@@ -1,0 +1,25 @@
+apiVersion: policy.sagad.io/v1alpha1
+version: "0.1.0"
+defaultAction: deny
+rules:
+  - id: require-gate-on-refunds
+    tool: "stripe.refund.create"
+    action: GATE_APPROVAL
+    reason: "Irreversible card refunds require explicit operator approval"
+  - id: gate-high-value-credit
+    tool: "stripe.customer_balance.credit"
+    when:
+      - field: "$.amount_cents"
+        op: gt
+        value: 10000
+    action: GATE_APPROVAL
+    reason: "Credits above $100 require explicit operator approval"
+  - id: allow-order-status
+    tool: "postgres.orders.update_status"
+    action: ALLOW
+  - id: allow-balance-credit
+    tool: "stripe.customer_balance.credit"
+    action: ALLOW
+  - id: delay-customer-email
+    tool: "webhook.customer_email.send"
+    action: DELAY_OUTBOX

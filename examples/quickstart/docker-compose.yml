@@ -1,0 +1,61 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: sagad
+      POSTGRES_PASSWORD: sagad_demo_password
+      POSTGRES_DB: sagad_demo
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./seed.sql:/docker-entrypoint-initdb.d/01_seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sagad -d sagad_demo"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mockserver:
+    image: golang:1.26-alpine
+    working_dir: /src
+    command: ["go", "run", "./examples/quickstart/mockserver", "--addr", ":9999"]
+    volumes:
+      - ../..:/src:ro
+    ports:
+      - "9999:9999"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9999/healthz >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  sagad:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mockserver:
+        condition: service_healthy
+    environment:
+      SAGAD_AUDIT_KEY: "demo-audit-signing-key-32-bytes-minimum!!"
+      SAGAD_AGENT_TOKEN: "quickstart-agent-token"
+      SAGAD_OPERATOR_TOKEN: "quickstart-operator-token"
+      SAGAD_SECRET_POSTGRES_ORDERS_RW_DSN: "postgres://sagad:sagad_demo_password@postgres:5432/sagad_demo?sslmode=disable"
+      SAGAD_SECRET_STRIPE_API_KEY_RESTRICTED_BALANCE: "demo_stripe_balance_key"
+      SAGAD_SECRET_STRIPE_API_KEY_RESTRICTED_REFUNDS: "demo_stripe_refunds_key"
+    volumes:
+      - ../../compensators:/etc/sagad/compensators:ro
+      - ./sagad.policy.yaml:/etc/sagad/sagad.policy.yaml:ro
+    command:
+      - "--db-driver=postgres"
+      - "--db-dsn=postgres://sagad:sagad_demo_password@postgres:5432/sagad_demo?sslmode=disable"
+      - "--manifests=/etc/sagad/compensators"
+      - "--policy=/etc/sagad/sagad.policy.yaml"
+      - "--agent-addr=:8080"
+      - "--admin-addr=:9090"
+      - "--allow-private-network"
+    ports:
+      - "8080:8080"
+      - "9090:9090"

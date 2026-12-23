@@ -1,0 +1,4 @@
+{"tool":"postgres.orders.update_status","input":{"order_id":"ord_8821","new_status":"disputed"}}
+{"tool":"stripe.customer_balance.credit","input":{"customer_id":"cus_9012","amount_cents":4500,"currency":"usd","reason":"Goodwill credit for delayed order ord_8821"}}
+{"tool":"webhook.customer_email.send","input":{"customer_id":"cus_9012","template":"goodwill_credit","subject":"Your $45 account credit has been applied"}}
+{"tool":"stripe.refund.create","input":{"charge_id":"ch_4401","amount_cents":120000,"reason":"requested_by_customer"}}
