@@ -1,0 +1,366 @@
+package ocs_test
+
+import (
+	"path/filepath"
+	"testing"
+
+	"github.com/sagad-io/sagad/packages/core/ocs"
+)
+
+func TestValidateValidFixtures(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join("testdata", "valid", "*.yaml"))
+	if err != nil {
+		t.Fatalf("glob valid fixtures: %v", err)
+	}
+	if len(files) != 5 {
+		t.Fatalf("expected 5 valid fixtures, got %d", len(files))
+	}
+	for _, f := range files {
+		t.Run(filepath.Base(f), func(t *testing.T) {
+			m, errs := ocs.ValidateFile(f)
+			if len(errs) > 0 {
+				t.Fatalf("expected valid manifest %s, got errors: %v", f, errs)
+			}
+			if m == nil || m.Metadata.Name == "" {
+				t.Fatalf("expected decoded manifest for %s", f)
+			}
+		})
+	}
+}
+
+func hasCode(errs []ocs.ValidationError, want string) bool {
+	for _, e := range errs {
+		if e.Code == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestValidateInvalidAndUnsafeManifests(t *testing.T) {
+	cases := []struct {
+		name     string
+		yaml     string
+		wantCode string
+	}{
+		{
+			name: "wrong apiVersion",
+			yaml: `
+apiVersion: ocs.sagad.io/v999
+kind: Compensator
+metadata:
+  name: sample.tool
+  version: 0.1.0
+spec:
+  reversibility: read_only
+  driver: http
+  inputSchema: { type: object }
+  forward: { timeoutMs: 1000, method: GET, url: "https://example.com" }
+`,
+			wantCode: ocs.CodeSchemaValidation,
+		},
+		{
+			name: "invalid metadata.name uppercase and spaces",
+			yaml: `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: "Bad Tool Name"
+  version: 0.1.0
+spec:
+  reversibility: read_only
+  driver: http
+  inputSchema: { type: object }
+  forward: { timeoutMs: 1000, method: GET, url: "https://example.com" }
+`,
+			wantCode: ocs.CodeSchemaValidation,
+		},
+		{
+			name: "unknown YAML field rejected",
+			yaml: `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: sample.tool
+  version: 0.1.0
+spec:
+  reversibility: read_only
+  driver: http
+  unexpectedField: true
+  inputSchema: { type: object }
+  forward: { timeoutMs: 1000, method: GET, url: "https://example.com" }
+`,
+			wantCode: ocs.CodeUnknownField,
+		},
+		{
+			name: "reversible missing compensate",
+			yaml: `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: sample.tool
+  version: 0.1.0
+spec:
+  reversibility: reversible
+  driver: http
+  inputSchema: { type: object }
+  preflight: { timeoutMs: 1000, method: GET, url: "https://example.com" }
+  forward: { timeoutMs: 1000, method: POST, url: "https://example.com" }
+`,
+			wantCode: ocs.CodeSchemaValidation,
+		},
+		{
+			name: "reversible missing preflight",
+			yaml: `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: sample.tool
+  version: 0.1.0
+spec:
+  reversibility: reversible
+  driver: http
+  inputSchema: { type: object }
+  forward: { timeoutMs: 1000, method: POST, url: "https://example.com" }
+  compensate: { timeoutMs: 1000, method: POST, url: "https://example.com/undo" }
+`,
+			wantCode: ocs.CodeSchemaValidation,
+		},
+		{
+			name: "delayed_recall missing recallWindow",
+			yaml: `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: sample.tool
+  version: 0.1.0
+spec:
+  reversibility: delayed_recall
+  driver: http
+  inputSchema: { type: object }
+  forward: { timeoutMs: 1000, method: POST, url: "https://example.com" }
+`,
+			wantCode: ocs.CodeSchemaValidation,
+		},
+		{
+			name: "invalid spec.inputSchema",
+			yaml: `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: sample.tool
+  version: 0.1.0
+spec:
+  reversibility: read_only
+  driver: http
+  inputSchema:
+    type: not_a_real_type
+  forward: { timeoutMs: 1000, method: GET, url: "https://example.com" }
+`,
+			wantCode: ocs.CodeInvalidInputSchema,
+		},
+		{
+			name: "postgres SQL template interpolation",
+			yaml: `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: pg.bad
+  version: 0.1.0
+spec:
+  reversibility: read_only
+  driver: postgres
+  inputSchema: { type: object }
+  forward:
+    timeoutMs: 1000
+    sql: "UPDATE orders SET status = '{{ .input.status }}' WHERE id = $1"
+`,
+			wantCode: ocs.CodeSQLTemplateInterpolate,
+		},
+		{
+			name: "postgres driver setting url and method",
+			yaml: `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: pg.mismatch
+  version: 0.1.0
+spec:
+  reversibility: read_only
+  driver: postgres
+  inputSchema: { type: object }
+  forward:
+    timeoutMs: 1000
+    method: GET
+    url: "https://example.com"
+`,
+			wantCode: ocs.CodeDriverOpMismatch,
+		},
+		{
+			name: "http driver file scheme rejected",
+			yaml: `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: http.ssrf
+  version: 0.1.0
+spec:
+  reversibility: read_only
+  driver: http
+  inputSchema: { type: object }
+  forward:
+    timeoutMs: 1000
+    method: GET
+    url: "file:///etc/passwd"
+`,
+			wantCode: ocs.CodeHTTPURLScheme,
+		},
+		{
+			name: "template calling unauthorized env func",
+			yaml: `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: tmpl.env
+  version: 0.1.0
+spec:
+  reversibility: read_only
+  driver: http
+  inputSchema: { type: object }
+  forward:
+    timeoutMs: 1000
+    method: POST
+    url: "https://example.com"
+    bodyTemplate: '{{ env "PATH" }}'
+`,
+			wantCode: ocs.CodeTemplateSandbox,
+		},
+		{
+			name: "template calling forbidden builtin call",
+			yaml: `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: tmpl.call
+  version: 0.1.0
+spec:
+  reversibility: read_only
+  driver: http
+  inputSchema: { type: object }
+  forward:
+    timeoutMs: 1000
+    method: POST
+    url: "https://example.com"
+    bodyTemplate: '{{ call .secret }}'
+`,
+			wantCode: ocs.CodeTemplateSandbox,
+		},
+		{
+			name: "template broken syntax",
+			yaml: `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: tmpl.syntax
+  version: 0.1.0
+spec:
+  reversibility: read_only
+  driver: http
+  inputSchema: { type: object }
+  forward:
+    timeoutMs: 1000
+    method: POST
+    url: "https://example.com"
+    bodyTemplate: '{{ .input.name '
+`,
+			wantCode: ocs.CodeTemplateSandbox,
+		},
+		{
+			name: "secret header missing redactFields",
+			yaml: `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: secret.leak
+  version: 0.1.0
+spec:
+  reversibility: read_only
+  driver: http
+  inputSchema: { type: object }
+  forward:
+    timeoutMs: 1000
+    method: GET
+    url: "https://example.com"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+`,
+			wantCode: ocs.CodeSecretRedaction,
+		},
+		{
+			name: "read_only with compensate field",
+			yaml: `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: readonly.mut
+  version: 0.1.0
+spec:
+  reversibility: read_only
+  driver: postgres
+  inputSchema: { type: object }
+  forward: { timeoutMs: 1000, sql: "SELECT 1" }
+  compensate: { timeoutMs: 1000, sql: "DELETE FROM orders WHERE id = $1" }
+`,
+			wantCode: ocs.CodeReadOnlyMutation,
+		},
+		{
+			name: "retryPolicy maxBackoffMs < baseBackoffMs",
+			yaml: `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: retry.inv
+  version: 0.1.0
+spec:
+  reversibility: read_only
+  driver: http
+  retryPolicy:
+    maxAttempts: 3
+    baseBackoffMs: 1000
+    maxBackoffMs: 200
+  inputSchema: { type: object }
+  forward: { timeoutMs: 1000, method: GET, url: "https://example.com" }
+`,
+			wantCode: ocs.CodeRetryBackoffInversion,
+		},
+		{
+			name: "strict_cas postgres compensate missing WHERE",
+			yaml: `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: pg.nowhere
+  version: 0.1.0
+spec:
+  reversibility: reversible
+  driver: postgres
+  inputSchema: { type: object }
+  preflight: { timeoutMs: 1000, sql: "SELECT status FROM orders WHERE id = $1" }
+  forward: { timeoutMs: 1000, sql: "UPDATE orders SET status = $1 WHERE id = $2" }
+  compensate: { timeoutMs: 1000, sql: "UPDATE orders SET status = $1" }
+  driftCheck:
+    mode: strict_cas
+`,
+			wantCode: ocs.CodeDriftCheckIncomplete,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, errs := ocs.ValidateBytes(tc.name+".yaml", []byte(tc.yaml))
+			if !hasCode(errs, tc.wantCode) {
+				t.Fatalf("expected error code %q, got %v", tc.wantCode, errs)
+			}
+		})
+	}
+}

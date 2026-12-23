@@ -1,0 +1,133 @@
+// Package ocs loads and validates Open Compensator Spec (OCS v0.1) manifests.
+package ocs
+
+import "fmt"
+
+const (
+	// APIVersion is the canonical apiVersion for OCS v0.1 manifests.
+	APIVersion = "ocs.sagad.io/v1alpha1"
+	// Kind is the canonical kind for OCS v0.1 manifests.
+	Kind = "Compensator"
+)
+
+// Reversibility classifies how an external tool mutation can be undone.
+type Reversibility string
+
+const (
+	ReversibilityReadOnly      Reversibility = "read_only"
+	ReversibilityReversible    Reversibility = "reversible"
+	ReversibilityDelayedRecall Reversibility = "delayed_recall"
+	ReversibilityIrreversible  Reversibility = "irreversible"
+)
+
+// Driver identifies the compensator execution backend.
+type Driver string
+
+const (
+	DriverHTTP     Driver = "http"
+	DriverPostgres Driver = "postgres"
+	DriverPlugin   Driver = "plugin"
+)
+
+// Manifest represents a complete OCS v0.1 Compensator document.
+type Manifest struct {
+	APIVersion string   `json:"apiVersion" yaml:"apiVersion"`
+	Kind       string   `json:"kind" yaml:"kind"`
+	Metadata   Metadata `json:"metadata" yaml:"metadata"`
+	Spec       Spec     `json:"spec" yaml:"spec"`
+}
+
+// Metadata identifies a compensator manifest.
+type Metadata struct {
+	Name        string `json:"name" yaml:"name"`
+	Version     string `json:"version" yaml:"version"`
+	Description string `json:"description,omitempty" yaml:"description,omitempty"`
+	Owner       string `json:"owner,omitempty" yaml:"owner,omitempty"`
+}
+
+// Spec describes the reversibility, driver, schema, and lifecycle operations.
+type Spec struct {
+	Reversibility Reversibility  `json:"reversibility" yaml:"reversibility"`
+	Driver        Driver         `json:"driver" yaml:"driver"`
+	CredentialRef string         `json:"credentialRef,omitempty" yaml:"credentialRef,omitempty"`
+	RecallWindow  string         `json:"recallWindow,omitempty" yaml:"recallWindow,omitempty"`
+	GatePolicy    *GatePolicy    `json:"gatePolicy,omitempty" yaml:"gatePolicy,omitempty"`
+	RetryPolicy   *RetryPolicy   `json:"retryPolicy,omitempty" yaml:"retryPolicy,omitempty"`
+	InputSchema   map[string]any `json:"inputSchema" yaml:"inputSchema"`
+	Preflight     *Operation     `json:"preflight,omitempty" yaml:"preflight,omitempty"`
+	Forward       *Operation     `json:"forward" yaml:"forward"`
+	Compensate    *Operation     `json:"compensate,omitempty" yaml:"compensate,omitempty"`
+	DriftCheck    *DriftCheck    `json:"driftCheck,omitempty" yaml:"driftCheck,omitempty"`
+	Audit         *AuditConfig   `json:"audit,omitempty" yaml:"audit,omitempty"`
+}
+
+// GatePolicy configures human commit-gate requirements.
+type GatePolicy struct {
+	RequireApproval bool   `json:"requireApproval" yaml:"requireApproval"`
+	Timeout         string `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	OnTimeout       string `json:"onTimeout,omitempty" yaml:"onTimeout,omitempty"`
+}
+
+// RetryPolicy configures exponential backoff retry behavior.
+type RetryPolicy struct {
+	MaxAttempts          int   `json:"maxAttempts" yaml:"maxAttempts"`
+	BaseBackoffMs        int   `json:"baseBackoffMs,omitempty" yaml:"baseBackoffMs,omitempty"`
+	MaxBackoffMs         int   `json:"maxBackoffMs,omitempty" yaml:"maxBackoffMs,omitempty"`
+	RetryableStatusCodes []int `json:"retryableStatusCodes,omitempty" yaml:"retryableStatusCodes,omitempty"`
+}
+
+// Operation defines a single preflight, forward, or compensate action.
+type Operation struct {
+	TimeoutMs    int               `json:"timeoutMs" yaml:"timeoutMs"`
+	Method       string            `json:"method,omitempty" yaml:"method,omitempty"`
+	URL          string            `json:"url,omitempty" yaml:"url,omitempty"`
+	Headers      map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
+	BodyTemplate string            `json:"bodyTemplate,omitempty" yaml:"bodyTemplate,omitempty"`
+	SQL          string            `json:"sql,omitempty" yaml:"sql,omitempty"`
+	Params       []string          `json:"params,omitempty" yaml:"params,omitempty"`
+	Extract      map[string]string `json:"extract,omitempty" yaml:"extract,omitempty"`
+}
+
+// DriftCheck configures post-forward drift detection during rollback.
+type DriftCheck struct {
+	Mode       string `json:"mode" yaml:"mode"`
+	Expression string `json:"expression,omitempty" yaml:"expression,omitempty"`
+}
+
+// AuditConfig configures secret redaction and retention metadata.
+type AuditConfig struct {
+	RedactFields   []string `json:"redactFields,omitempty" yaml:"redactFields,omitempty"`
+	RetentionClass string   `json:"retentionClass,omitempty" yaml:"retentionClass,omitempty"`
+}
+
+// ValidationError describes a single schema, decoding, or static security finding.
+type ValidationError struct {
+	File    string `json:"file"`
+	Code    string `json:"code"`
+	Field   string `json:"field,omitempty"`
+	Message string `json:"message"`
+}
+
+// Error implements the error interface.
+func (e ValidationError) Error() string {
+	if e.Field != "" {
+		return fmt.Sprintf("%s [%s] %s: %s", e.File, e.Code, e.Field, e.Message)
+	}
+	return fmt.Sprintf("%s [%s]: %s", e.File, e.Code, e.Message)
+}
+
+// Canonical rule codes emitted by the validator.
+const (
+	CodeYAMLParse              = "YAML_PARSE"
+	CodeUnknownField           = "UNKNOWN_FIELD"
+	CodeSchemaValidation       = "SCHEMA_VALIDATION"
+	CodeInvalidInputSchema     = "INVALID_INPUT_SCHEMA"
+	CodeSQLTemplateInterpolate = "SQL_TEMPLATE_INTERPOLATION"
+	CodeDriverOpMismatch       = "DRIVER_OPERATION_MISMATCH"
+	CodeHTTPURLScheme          = "HTTP_URL_SCHEME"
+	CodeTemplateSandbox        = "TEMPLATE_SANDBOX_VIOLATION"
+	CodeSecretRedaction        = "SECRET_REDACTION_REQUIRED"
+	CodeReadOnlyMutation       = "READ_ONLY_MUTATION_FIELDS"
+	CodeRetryBackoffInversion  = "RETRY_BACKOFF_INVERSION"
+	CodeDriftCheckIncomplete   = "DRIFT_CHECK_INCOMPLETE"
+)

@@ -1,0 +1,67 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: stripe.customer_balance.credit
+  version: 0.1.0
+  description: Issues a Stripe customer balance credit and reverses it via an offsetting debit.
+  owner: payments-platform
+spec:
+  reversibility: reversible
+  driver: http
+  credentialRef: secret://stripe/api_key_restricted_balance
+  retryPolicy:
+    maxAttempts: 4
+    baseBackoffMs: 250
+    maxBackoffMs: 4000
+    retryableStatusCodes: [408, 429, 500, 502, 503, 504]
+  inputSchema:
+    type: object
+    required: ["customer_id", "amount_cents", "currency", "reason"]
+    additionalProperties: false
+    properties:
+      customer_id:
+        type: string
+        pattern: "^cus_[A-Za-z0-9]+$"
+      amount_cents:
+        type: integer
+        minimum: 1
+        maximum: 50000
+      currency:
+        type: string
+        enum: ["usd", "eur", "gbp"]
+      reason:
+        type: string
+        maxLength: 200
+  preflight:
+    timeoutMs: 3000
+    method: GET
+    url: "https://api.stripe.com/v1/customers/{{ .input.customer_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+    extract:
+      prior_balance: "$.balance"
+  forward:
+    timeoutMs: 5000
+    method: POST
+    url: "https://api.stripe.com/v1/customers/{{ .input.customer_id }}/balance_transactions"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Idempotency-Key: "{{ .tx.forward_idempotency_key }}"
+    bodyTemplate: "amount=-{{ .input.amount_cents }}&currency={{ .input.currency }}&description={{ urlquery .input.reason }}"
+    extract:
+      balance_txn_id: "$.id"
+      ending_balance: "$.ending_balance"
+  compensate:
+    timeoutMs: 5000
+    method: POST
+    url: "https://api.stripe.com/v1/customers/{{ .input.customer_id }}/balance_transactions"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Idempotency-Key: "{{ .tx.compensate_idempotency_key }}"
+    bodyTemplate: "amount={{ .input.amount_cents }}&currency={{ .input.currency }}&description={{ printf \"rollback:%s\" .forward.balance_txn_id }}"
+  driftCheck:
+    mode: strict_cas
+    expression: "current_customer_balance == forward.ending_balance"
+  audit:
+    redactFields: ["$.headers.Authorization"]
+    retentionClass: financial

@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sagad.io/schemas/ocs-v0.1.json",
+  "title": "Open Compensator Spec v0.1",
+  "type": "object",
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "additionalProperties": false,
+  "properties": {
+    "apiVersion": { "const": "ocs.sagad.io/v1alpha1" },
+    "kind": { "const": "Compensator" },
+    "metadata": {
+      "type": "object",
+      "required": ["name", "version"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z0-9_.-]+$" },
+        "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+        "description": { "type": "string" },
+        "owner": { "type": "string" }
+      }
+    },
+    "spec": {
+      "type": "object",
+      "required": ["reversibility", "driver", "inputSchema", "forward"],
+      "additionalProperties": false,
+      "properties": {
+        "reversibility": {
+          "enum": ["read_only", "reversible", "delayed_recall", "irreversible"]
+        },
+        "driver": { "enum": ["http", "postgres", "plugin"] },
+        "credentialRef": { "type": "string" },
+        "recallWindow": { "type": "string", "pattern": "^[0-9]+(s|m)$" },
+        "gatePolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requireApproval": { "type": "boolean" },
+            "timeout": { "type": "string", "pattern": "^[0-9]+(s|m|h)$" },
+            "onTimeout": { "enum": ["reject", "fail"] }
+          }
+        },
+        "retryPolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "maxAttempts": { "type": "integer", "minimum": 1, "maximum": 10 },
+            "baseBackoffMs": { "type": "integer", "minimum": 50 },
+            "maxBackoffMs": { "type": "integer", "minimum": 100 },
+            "retryableStatusCodes": {
+              "type": "array",
+              "items": { "type": "integer" }
+            }
+          }
+        },
+        "inputSchema": { "type": "object" },
+        "preflight": { "$ref": "#/$defs/Operation" },
+        "forward": { "$ref": "#/$defs/Operation" },
+        "compensate": { "$ref": "#/$defs/Operation" },
+        "driftCheck": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": { "enum": ["strict_cas", "warn_only", "none"] },
+            "expression": { "type": "string" }
+          }
+        },
+        "audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "redactFields": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "retentionClass": { "enum": ["standard", "financial", "pii"] }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "reversibility": { "const": "reversible" } } },
+          "then": { "required": ["preflight", "compensate"] }
+        },
+        {
+          "if": { "properties": { "reversibility": { "const": "delayed_recall" } } },
+          "then": { "required": ["recallWindow"] }
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "Operation": {
+      "type": "object",
+      "required": ["timeoutMs"],
+      "additionalProperties": false,
+      "properties": {
+        "timeoutMs": { "type": "integer", "minimum": 100, "maximum": 60000 },
+        "method": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
+        "url": { "type": "string" },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+        "bodyTemplate": { "type": "string" },
+        "sql": { "type": "string" },
+        "params": { "type": "array", "items": { "type": "string" } },
+        "extract": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    }
+  }
+}
