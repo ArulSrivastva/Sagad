@@ -115,6 +115,7 @@ type LedgerStore interface {
 type Tx interface {
 	CreateRun(ctx context.Context, r *Run) error
 	GetRun(ctx context.Context, runID string) (*Run, error)
+	ListRuns(ctx context.Context, limit int) ([]*Run, error)
 	UpdateRunStatus(ctx context.Context, runID, status string, updatedAt time.Time) error
 
 	CreateStep(ctx context.Context, s *Step) error
@@ -129,11 +130,13 @@ type Tx interface {
 	GetPreSnapshot(ctx context.Context, runID string, stepSeq int) (*PreSnapshot, error)
 
 	EnqueueOutbox(ctx context.Context, entry *OutboxEntry) error
+	GetOutboxByStep(ctx context.Context, runID string, stepSeq int) (*OutboxEntry, error)
 	ClaimOutboxBatch(ctx context.Context, workerID string, now, leaseUntil time.Time, limit int) ([]*OutboxEntry, error)
 	UpdateOutboxStatus(ctx context.Context, id, status string, updatedAt time.Time) error
 	CancelRunOutbox(ctx context.Context, runID string, updatedAt time.Time) (int64, error)
 
 	CreateDLQEntry(ctx context.Context, entry *DLQEntry) error
+	GetDLQEntry(ctx context.Context, id string) (*DLQEntry, error)
 	ListDLQEntries(ctx context.Context, unresolvedOnly bool) ([]*DLQEntry, error)
 	ResolveDLQEntry(ctx context.Context, id string, resolvedAt time.Time, note string) error
 

@@ -654,6 +654,17 @@ func TestLedgerDLQAndAuditOrdering(t *testing.T) {
 				if len(all) != 2 || all[0].Seq != 1 || all[1].Seq != 2 {
 					t.Fatalf("ordered audit events unexpected: %+v", all)
 				}
+				runs, err := tx.ListRuns(ctx, 10)
+				if err != nil || len(runs) == 0 {
+					t.Fatalf("ListRuns failed: runs=%+v err=%v", runs, err)
+				}
+				gotDLQ, err := tx.GetDLQEntry(ctx, "dlq_1")
+				if err != nil || gotDLQ.ID != "dlq_1" {
+					t.Fatalf("GetDLQEntry failed: %+v err=%v", gotDLQ, err)
+				}
+				if _, err := tx.GetDLQEntry(ctx, "missing_dlq"); !errors.Is(err, ledger.ErrNotFound) {
+					t.Fatalf("expected ErrNotFound for missing DLQ entry, got %v", err)
+				}
 				return nil
 			})
 			if err != nil {

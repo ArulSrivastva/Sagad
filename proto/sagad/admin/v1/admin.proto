@@ -1,0 +1,93 @@
+syntax = "proto3";
+
+package sagad.admin.v1;
+
+option go_package = "github.com/sagad-io/sagad/packages/core/gateway;gateway";
+
+// AdminService exposes operator-only control-plane RPCs on port 9090 (or Unix socket).
+// Runtime wire encoding uses application/grpc+json (CodecV2) so zero protoc binary is required.
+service AdminService {
+  rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
+  rpc GetRunDiff(GetRunDiffRequest) returns (GetRunDiffResponse);
+  rpc ApproveStep(StepDecisionRequest) returns (StepDecisionResponse);
+  rpc RejectStep(StepDecisionRequest) returns (StepDecisionResponse);
+  rpc RollbackRun(RollbackRunRequest) returns (RollbackRunResponse);
+  rpc ListDLQ(ListDLQRequest) returns (ListDLQResponse);
+  rpc RetryDLQStep(RetryDLQStepRequest) returns (RetryDLQStepResponse);
+  rpc ResolveDLQEntry(ResolveDLQEntryRequest) returns (ResolveDLQEntryResponse);
+  rpc VerifyAudit(VerifyAuditRequest) returns (VerifyAuditResponse);
+}
+
+message ListRunsRequest { int32 limit = 1; }
+message ListRunsResponse { repeated RunSummary runs = 1; }
+message RunSummary {
+  string run_id = 1;
+  string status = 2;
+  string mode = 3;
+  string policy_version = 4;
+}
+
+message GetRunDiffRequest { string run_id = 1; }
+message GetRunDiffResponse {
+  string run_id = 1;
+  string status = 2;
+  repeated StepView steps = 3;
+}
+message StepView {
+  int32 step_seq = 1;
+  string tool_name = 2;
+  string reversibility = 3;
+  string state = 4;
+  string input_json = 5;
+  string pre_snapshot_json = 6;
+  string output_json = 7;
+}
+
+message StepDecisionRequest {
+  string run_id = 1;
+  int32 step_seq = 2;
+  string operator_id = 3;
+  string reason = 4;
+}
+message StepDecisionResponse { bool ok = 1; string message = 2; }
+
+message RollbackRunRequest { string run_id = 1; }
+message RollbackRunResponse {
+  string run_id = 1;
+  string status = 2;
+  int32 dlq_count = 3;
+  repeated string warnings = 4;
+}
+
+message ListDLQRequest { bool unresolved_only = 1; }
+message ListDLQResponse { repeated DLQView entries = 1; }
+message DLQView {
+  string id = 1;
+  string run_id = 2;
+  int32 step_seq = 3;
+  string reason = 4;
+  string error_detail = 5;
+}
+
+message RetryDLQStepRequest {
+  string dlq_id = 1;
+  bool ignore_drift = 2;
+  string operator_id = 3;
+}
+message RetryDLQStepResponse { bool ok = 1; string state = 2; }
+
+message ResolveDLQEntryRequest {
+  string dlq_id = 1;
+  string note = 2;
+}
+message ResolveDLQEntryResponse { bool ok = 1; }
+
+message VerifyAuditRequest { string run_id = 1; }
+message VerifyAuditResponse {
+  string run_id = 1;
+  bool valid = 2;
+  int32 event_count = 3;
+  string head_hash = 4;
+  int32 first_broken_seq = 5;
+  string failure_reason = 6;
+}

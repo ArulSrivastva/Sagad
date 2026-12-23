@@ -224,6 +224,34 @@ func (t *sqliteTx) UpdateRunStatus(ctx context.Context, runID, status string, up
 	return requireRowsAffected(res)
 }
 
+func (t *sqliteTx) ListRuns(ctx context.Context, limit int) ([]*Run, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := t.conn.QueryContext(
+		ctx,
+		`SELECT run_id, status, mode, policy_version, on_failure, created_at, updated_at
+		 FROM runs ORDER BY created_at DESC LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, mapSQLiteError(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []*Run
+	for rows.Next() {
+		var r Run
+		var createdNs, updatedNs int64
+		if err := rows.Scan(&r.RunID, &r.Status, &r.Mode, &r.PolicyVersion, &r.OnFailure, &createdNs, &updatedNs); err != nil {
+			return nil, mapSQLiteError(err)
+		}
+		r.CreatedAt = time.Unix(0, createdNs).UTC()
+		r.UpdatedAt = time.Unix(0, updatedNs).UTC()
+		out = append(out, &r)
+	}
+	return out, mapSQLiteError(rows.Err())
+}
+
 func (t *sqliteTx) CreateStep(ctx context.Context, s *Step) error {
 	_, err := t.conn.ExecContext(
 		ctx,
@@ -431,6 +459,56 @@ func (t *sqliteTx) EnqueueOutbox(ctx context.Context, entry *OutboxEntry) error 
 		entry.CreatedAt.UTC().UnixNano(), entry.UpdatedAt.UTC().UnixNano(),
 	)
 	return mapSQLiteError(err)
+}
+
+func (t *sqliteTx) GetOutboxByStep(ctx context.Context, runID string, stepSeq int) (*OutboxEntry, error) {
+	row := t.conn.QueryRowContext(
+		ctx,
+		`SELECT id, run_id, step_seq, status, dispatch_after,
+		        lease_owner, lease_expires_at, created_at, updated_at
+		 FROM outbox_queue WHERE run_id = ? AND step_seq = ? ORDER BY created_at DESC LIMIT 1`,
+		runID, stepSeq,
+	)
+	e, err := scanSQLiteOutbox(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return e, err
+}
+
+func (t *sqliteTx) GetDLQEntry(ctx context.Context, id string) (*DLQEntry, error) {
+	var e DLQEntry
+	var expected, observed, note sql.NullString
+	var resolvedNs sql.NullInt64
+	var createdNs int64
+	err := t.conn.QueryRowContext(
+		ctx,
+		`SELECT id, run_id, step_seq, reason, expected_state_json,
+		        observed_state_json, error_detail, resolved_at, resolution_note, created_at
+		 FROM dlq_entries WHERE id = ?`,
+		id,
+	).Scan(&e.ID, &e.RunID, &e.StepSeq, &e.Reason, &expected, &observed, &e.ErrorDetail, &resolvedNs, &note, &createdNs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, mapSQLiteError(err)
+	}
+	if expected.Valid {
+		e.ExpectedStateJSON = []byte(expected.String)
+	}
+	if observed.Valid {
+		e.ObservedStateJSON = []byte(observed.String)
+	}
+	if resolvedNs.Valid {
+		ts := time.Unix(0, resolvedNs.Int64).UTC()
+		e.ResolvedAt = &ts
+	}
+	if note.Valid {
+		e.ResolutionNote = note.String
+	}
+	e.CreatedAt = time.Unix(0, createdNs).UTC()
+	return &e, nil
 }
 
 func (t *sqliteTx) ClaimOutboxBatch(ctx context.Context, workerID string, now, leaseUntil time.Time, limit int) ([]*OutboxEntry, error) {
