@@ -51,6 +51,19 @@ archives:
 checksum:
   name_template: "checksums.txt"
 
+brews:
+  - name: sagad
+    repository:
+      owner: ArulSrivastva
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    directory: Formula
+    homepage: https://github.com/ArulSrivastva/Sagad
+    description: "Transactional safety plane for AI agent tool calls"
+    license: Apache-2.0
+    test: |
+      system "#{bin}/sagactl", "version"
+
 changelog:
   sort: asc
   filters:

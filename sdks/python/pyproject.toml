@@ -1,14 +1,20 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "sagad"
 version = "0.1.0"
 description = "Zero-dependency Python client SDK for Sagad MCP 2026-07-28 gateway"
+readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/ArulSrivastva/Sagad"
+Repository = "https://github.com/ArulSrivastva/Sagad"
+Issues = "https://github.com/ArulSrivastva/Sagad/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]

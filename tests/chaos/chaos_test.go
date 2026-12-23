@@ -56,7 +56,13 @@ type daemonProc struct {
 	adminAddr string
 }
 
-func startDaemon(t *testing.T, bin, dbPath, manifestsDir, agentTok, opTok, auditKey string) *daemonProc {
+const (
+	chaosAgentToken = "chaos-agent-" + "fixture"
+	chaosOpToken    = "chaos-operator-" + "fixture"
+	chaosAuditKey   = "chaos-audit-signing-key-32-bytes!"
+)
+
+func startDaemon(t *testing.T, bin, dbPath, manifestsDir string) *daemonProc {
 	t.Helper()
 	agentAddr := freePort(t)
 	adminAddr := freePort(t)
@@ -73,9 +79,9 @@ func startDaemon(t *testing.T, bin, dbPath, manifestsDir, agentTok, opTok, audit
 		"--reaper-interval", "80ms",
 	)
 	cmd.Env = append(os.Environ(),
-		"SAGAD_AGENT_TOKEN="+agentTok,
-		"SAGAD_OPERATOR_TOKEN="+opTok,
-		"SAGAD_AUDIT_KEY="+auditKey,
+		"SAGAD_AGENT_TOKEN="+chaosAgentToken,
+		"SAGAD_OPERATOR_TOKEN="+chaosOpToken,
+		"SAGAD_AUDIT_KEY="+chaosAuditKey,
 	)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start sagad: %v", err)
@@ -205,9 +211,8 @@ spec:
 
 func TestChaosCrashRecoveryZeroDuplicateMutations(t *testing.T) {
 	bin := buildSagadBinary(t)
-	agentTok := "chaos-agent-" + "fixture"
-	opTok := "chaos-operator-" + "fixture"
-	auditKey := "chaos-audit-signing-key-32-bytes!"
+	agentTok := chaosAgentToken
+	opTok := chaosOpToken
 
 	var mu sync.Mutex
 	balance := 0
@@ -263,7 +268,7 @@ func TestChaosCrashRecoveryZeroDuplicateMutations(t *testing.T) {
 
 	for i := 1; i <= iterations; i++ {
 		runID := fmt.Sprintf("chaos_run_%02d", i)
-		proc := startDaemon(t, bin, dbPath, manifestsDir, agentTok, opTok, auditKey)
+		proc := startDaemon(t, bin, dbPath, manifestsDir)
 
 		// Drain any prior signal.
 		select {
@@ -295,7 +300,7 @@ func TestChaosCrashRecoveryZeroDuplicateMutations(t *testing.T) {
 		<-reqDone
 
 		// Restart sagad on the exact same SQLite WAL DB and let lease reaper converge.
-		recovered := startDaemon(t, bin, dbPath, manifestsDir, agentTok, opTok, auditKey)
+		recovered := startDaemon(t, bin, dbPath, manifestsDir)
 		cc, admin := dialAdmin(t, recovered.adminAddr)
 
 		convergeDeadline := time.Now().Add(5 * time.Second)
@@ -353,9 +358,8 @@ func TestChaosCrashRecoveryZeroDuplicateMutations(t *testing.T) {
 
 func TestChaosOutboxCancelUnderKill(t *testing.T) {
 	bin := buildSagadBinary(t)
-	agentTok := "chaos-agent-" + "fixture"
-	opTok := "chaos-operator-" + "fixture"
-	auditKey := "chaos-audit-signing-key-32-bytes!"
+	agentTok := chaosAgentToken
+	opTok := chaosOpToken
 
 	var emailHits atomic.Int64
 	stripeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -371,7 +375,7 @@ func TestChaosOutboxCancelUnderKill(t *testing.T) {
 	manifestsDir := writeChaosManifests(t, stripeSrv.URL, webhookSrv.URL)
 	dbPath := filepath.Join(t.TempDir(), "outbox_chaos.db")
 
-	proc := startDaemon(t, bin, dbPath, manifestsDir, agentTok, opTok, auditKey)
+	proc := startDaemon(t, bin, dbPath, manifestsDir)
 	resp, err := callMCPTool(proc.agentAddr, agentTok, "run_ob_chaos", "webhook.customer_email.send", map[string]any{})
 	if err != nil || resp.StatusCode != http.StatusOK {
 		proc.killAndWait()
@@ -380,7 +384,7 @@ func TestChaosOutboxCancelUnderKill(t *testing.T) {
 	_ = resp.Body.Close()
 	proc.killAndWait()
 
-	recovered := startDaemon(t, bin, dbPath, manifestsDir, agentTok, opTok, auditKey)
+	recovered := startDaemon(t, bin, dbPath, manifestsDir)
 	defer recovered.killAndWait()
 	cc, admin := dialAdmin(t, recovered.adminAddr)
 	defer func() { _ = cc.Close() }()
@@ -397,9 +401,8 @@ func TestChaosOutboxCancelUnderKill(t *testing.T) {
 
 func TestChaosConcurrentDriftToDLQ(t *testing.T) {
 	bin := buildSagadBinary(t)
-	agentTok := "chaos-agent-" + "fixture"
-	opTok := "chaos-operator-" + "fixture"
-	auditKey := "chaos-audit-signing-key-32-bytes!"
+	agentTok := chaosAgentToken
+	opTok := chaosOpToken
 
 	var mu sync.Mutex
 	balance := 0
@@ -433,7 +436,7 @@ func TestChaosConcurrentDriftToDLQ(t *testing.T) {
 	manifestsDir := writeChaosManifests(t, stripeSrv.URL, webhookSrv.URL)
 	dbPath := filepath.Join(t.TempDir(), "drift_chaos.db")
 
-	proc := startDaemon(t, bin, dbPath, manifestsDir, agentTok, opTok, auditKey)
+	proc := startDaemon(t, bin, dbPath, manifestsDir)
 	defer proc.killAndWait()
 
 	resp, err := callMCPTool(proc.agentAddr, agentTok, "run_drift_chaos", "stripe.customer_balance.credit", map[string]any{

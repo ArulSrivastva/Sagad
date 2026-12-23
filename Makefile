@@ -1,4 +1,4 @@
-.PHONY: build test chaos bench lint check-boundary clean
+.PHONY: build test chaos bench lint check-boundary audit clean
 
 build:
 	go build -o bin/sagad ./cmd/sagad
@@ -22,6 +22,12 @@ check-boundary:
 		exit 1; \
 	fi
 	@echo "OK: open-core boundary intact"
+
+audit: check-boundary
+	deadcode -test ./cmd/... ./packages/core/...
+	govulncheck ./...
+	golangci-lint run --enable=unused,ineffassign,unparam ./...
+	go test -race -count=1 ./...
 
 clean:
 	rm -rf bin/ dist/ coverage.out
