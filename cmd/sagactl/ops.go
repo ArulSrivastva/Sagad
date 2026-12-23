@@ -108,7 +108,7 @@ func writeJSON(w io.Writer, v any) error {
 
 func newRunsCmd() *cobra.Command {
 	var flags adminConnFlags
-	var limit int
+	var limit int32
 	runsCmd := &cobra.Command{
 		Use:   "runs",
 		Short: "Inspect saga runs via sagad Admin API",
@@ -132,7 +132,7 @@ func newRunsCmd() *cobra.Command {
 			if limit > 1000 {
 				limit = 1000
 			}
-			resp, err := client.ListRuns(ctx, &gateway.ListRunsRequest{Limit: int32(limit)})
+			resp, err := client.ListRuns(ctx, &gateway.ListRunsRequest{Limit: limit})
 			if err != nil {
 				return err
 			}
@@ -146,15 +146,7 @@ func newRunsCmd() *cobra.Command {
 			return nil
 		},
 	}
-	listCmd.Flags().IntVar(&limit, "limit", 20, "Maximum number of runs to return")
-	listCmd.PreRun = func(_ *cobra.Command, _ []string) {
-		if limit < 1 {
-			limit = 1
-		}
-		if limit > 1000 {
-			limit = 1000
-		}
-	}
+	listCmd.Flags().Int32Var(&limit, "limit", 20, "Maximum number of runs to return")
 	runsCmd.AddCommand(listCmd)
 	return runsCmd
 }
@@ -540,7 +532,7 @@ func isTerminalRunStatus(status string) bool {
 }
 
 func parseStepSeq(raw string) (int32, error) {
-	n, err := strconv.Atoi(raw)
+	n, err := strconv.ParseInt(raw, 10, 32)
 	if err != nil || n < 1 || n > 1_000_000 {
 		return 0, fmt.Errorf("invalid step_seq %q: expected positive integer", raw)
 	}

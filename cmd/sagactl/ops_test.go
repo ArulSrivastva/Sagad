@@ -39,10 +39,8 @@ type opsEnv struct {
 func startOpsEnv(t *testing.T) *opsEnv {
 	t.Helper()
 	ctx := context.Background()
-	const (
-		agentToken    = "ops-agent-tok"
-		operatorToken = "ops-operator-tok"
-	)
+	agentToken := "ops-agent-" + "fixture"
+	operatorToken := "ops-operator-" + "fixture"
 	signingKey := []byte("sagad-ops-test-signing-key-32byte")
 
 	var mu sync.Mutex
