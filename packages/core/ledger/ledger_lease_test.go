@@ -3,6 +3,7 @@ package ledger_test
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -28,15 +29,16 @@ func TestLedgerStepLeasing(t *testing.T) {
 					return err
 				}
 				for seq, state := range map[int]string{1: "EXECUTING", 2: "COMPENSATING", 3: "COMMITTED"} {
+					seqStr := strconv.Itoa(seq)
 					if err := tx.CreateStep(ctx, &ledger.Step{
-						ID:                       "s_lease_" + string(rune('0'+seq)),
+						ID:                       "s_lease_" + seqStr,
 						RunID:                    "r_lease",
 						StepSeq:                  seq,
 						ToolName:                 "stripe.customer_balance.credit",
 						Reversibility:            "reversible",
 						State:                    state,
-						ForwardIdempotencyKey:    "fwd_lease_" + string(rune('0'+seq)),
-						CompensateIdempotencyKey: "cmp_lease_" + string(rune('0'+seq)),
+						ForwardIdempotencyKey:    "fwd_lease_" + seqStr,
+						CompensateIdempotencyKey: "cmp_lease_" + seqStr,
 						InputJSON:                []byte(`{}`),
 						CreatedAt:                base,
 						UpdatedAt:                base,

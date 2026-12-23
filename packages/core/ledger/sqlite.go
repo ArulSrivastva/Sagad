@@ -352,6 +352,7 @@ func (t *sqliteTx) ListExpiredStepLeases(ctx context.Context, states []string, n
 	}
 	args = append(args, now.UTC().UnixNano(), limit)
 
+	// #nosec G201 -- placeholders contains only static "?" tokens; all values are bound as parameters.
 	query := fmt.Sprintf(
 		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
 		        forward_idempotency_key, compensate_idempotency_key,
