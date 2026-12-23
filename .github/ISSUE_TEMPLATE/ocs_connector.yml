@@ -1,0 +1,44 @@
+name: OCS Connector Proposal
+description: Propose a new Open Compensator Spec (OCS v0.1) starter manifest.
+labels: ["connector", "enhancement"]
+body:
+  - type: input
+    id: tool_name
+    attributes:
+      label: Tool Name
+      placeholder: github.pull_request.close
+    validations:
+      required: true
+  - type: dropdown
+    id: driver
+    attributes:
+      label: Driver
+      options:
+        - http
+        - postgres
+        - plugin
+    validations:
+      required: true
+  - type: dropdown
+    id: reversibility
+    attributes:
+      label: Reversibility Class
+      options:
+        - read_only
+        - reversible
+        - delayed_recall
+        - irreversible
+    validations:
+      required: true
+  - type: textarea
+    id: compensation
+    attributes:
+      label: Preflight & Compensation Strategy
+      description: Describe how pre-flight state is snapshotted, how rollback reverses the action, and which drift check applies.
+    validations:
+      required: true
+  - type: textarea
+    id: redaction
+    attributes:
+      label: Secret & PII Redaction
+      description: List headers or input fields that must be included in spec.audit.redactFields.

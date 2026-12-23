@@ -56,6 +56,8 @@ func main() {
 	allowedOrigins := flag.String("allowed-origins", envOr("SAGAD_ALLOWED_ORIGINS", ""), "Comma-separated browser Origin allowlist")
 	webhookURL := flag.String("gate-webhook-url", envOr("SAGAD_GATE_WEBHOOK_URL", ""), "Optional approval gate webhook URL")
 	webhookSecretEnv := flag.String("gate-webhook-secret-env", "SAGAD_GATE_WEBHOOK_SECRET", "Env var containing gate webhook HMAC secret")
+	leaseTTL := flag.Duration("lease-ttl", 30*time.Second, "Step execution lease TTL")
+	reaperInterval := flag.Duration("reaper-interval", 5*time.Second, "Expired lease reaper poll interval")
 	flag.Parse()
 
 	if *showVersion {
@@ -137,7 +139,7 @@ func main() {
 		AllowPrivateNetwork: *allowPrivate,
 	}, store, coord)
 
-	exec := gateway.NewExecutor(store, coord, pe, compRunner, gateSvc, manifests)
+	exec := gateway.NewExecutor(store, coord, pe, compRunner, gateSvc, manifests).WithLeaseTTL(*leaseTTL)
 	worker := outbox.NewWorker(outbox.Config{WorkerID: "sagad-outbox-1", Logger: logger}, store, coord, compRunner, manifests)
 
 	var origins []string
@@ -174,7 +176,11 @@ func main() {
 
 	go worker.Run(ctx)
 	go func() {
-		ticker := time.NewTicker(5 * time.Second)
+		interval := *reaperInterval
+		if interval <= 0 {
+			interval = 5 * time.Second
+		}
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {

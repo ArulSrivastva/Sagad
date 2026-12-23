@@ -9,3 +9,9 @@ linters:
     - govet
     - gosec
     - staticcheck
+  exclusions:
+    rules:
+      - path: tests/chaos/chaos_test\.go
+        linters:
+          - gosec
+        text: "G204"
