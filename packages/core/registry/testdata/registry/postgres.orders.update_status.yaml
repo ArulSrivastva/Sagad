@@ -1,0 +1,40 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: postgres.orders.update_status
+  version: 0.1.0
+  description: Updates an order status in PostgreSQL with strict CAS rollback.
+  owner: fulfillment-platform
+spec:
+  reversibility: reversible
+  driver: postgres
+  credentialRef: secret://postgres/orders_rw_dsn
+  inputSchema:
+    type: object
+    required: ["order_id", "new_status"]
+    additionalProperties: false
+    properties:
+      order_id:
+        type: string
+      new_status:
+        type: string
+        enum: ["pending", "shipped", "delivered", "disputed"]
+  preflight:
+    timeoutMs: 2000
+    sql: "SELECT id, status FROM orders WHERE id = $1 FOR UPDATE"
+    params: ["{{ .input.order_id }}"]
+  forward:
+    timeoutMs: 3000
+    sql: "UPDATE orders SET status = $1 WHERE id = $2 AND status = $3 RETURNING id, status"
+    params: ["{{ .input.new_status }}", "{{ .input.order_id }}", "{{ .preflight.status }}"]
+  compensate:
+    timeoutMs: 3000
+    sql: "UPDATE orders SET status = $1 WHERE id = $2 AND status = $3 RETURNING id, status"
+    params: ["{{ .preflight.status }}", "{{ .input.order_id }}", "{{ .input.new_status }}"]
+  driftCheck:
+    mode: strict_cas
+  shadow:
+    resourceKey: "orders:{{ .input.order_id }}"
+    field: "status"
+    initialValue: "delivered"
+    forwardValue: "{{ .input.new_status }}"

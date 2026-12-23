@@ -331,6 +331,30 @@ func runStaticLints(file string, m *Manifest) []ValidationError {
 		}
 	}
 
+	// Lint 4 (extended): TEMPLATE_SANDBOX_VIOLATION on spec.shadow templates.
+	if m.Spec.Shadow != nil {
+		if m.Spec.Shadow.ResourceKey != "" {
+			if err := checkTemplateSandbox("spec.shadow.resourceKey", m.Spec.Shadow.ResourceKey); err != nil {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeTemplateSandbox,
+					Field:   "spec.shadow.resourceKey",
+					Message: err.Error(),
+				})
+			}
+		}
+		if fv, ok := m.Spec.Shadow.ForwardValue.(string); ok && fv != "" {
+			if err := checkTemplateSandbox("spec.shadow.forwardValue", fv); err != nil {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeTemplateSandbox,
+					Field:   "spec.shadow.forwardValue",
+					Message: err.Error(),
+				})
+			}
+		}
+	}
+
 	return errs
 }
 

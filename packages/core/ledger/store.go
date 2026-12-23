@@ -24,6 +24,7 @@ var (
 type Run struct {
 	RunID         string
 	Status        string
+	Mode          string
 	PolicyVersion string
 	OnFailure     string
 	CreatedAt     time.Time

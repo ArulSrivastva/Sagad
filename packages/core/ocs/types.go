@@ -59,6 +59,16 @@ type Spec struct {
 	Compensate    *Operation     `json:"compensate,omitempty" yaml:"compensate,omitempty"`
 	DriftCheck    *DriftCheck    `json:"driftCheck,omitempty" yaml:"driftCheck,omitempty"`
 	Audit         *AuditConfig   `json:"audit,omitempty" yaml:"audit,omitempty"`
+	Shadow        *ShadowConfig  `json:"shadow,omitempty" yaml:"shadow,omitempty"`
+}
+
+// ShadowConfig defines deterministic in-memory state overlay simulation metadata.
+type ShadowConfig struct {
+	ResourceKey     string         `json:"resourceKey" yaml:"resourceKey"`
+	Field           string         `json:"field" yaml:"field"`
+	InitialValue    any            `json:"initialValue,omitempty" yaml:"initialValue,omitempty"`
+	ForwardValue    any            `json:"forwardValue,omitempty" yaml:"forwardValue,omitempty"`
+	SimulatedOutput map[string]any `json:"simulatedOutput,omitempty" yaml:"simulatedOutput,omitempty"`
 }
 
 // GatePolicy configures human commit-gate requirements.

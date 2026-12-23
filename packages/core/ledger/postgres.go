@@ -160,11 +160,15 @@ type postgresTx struct {
 }
 
 func (t *postgresTx) CreateRun(ctx context.Context, r *Run) error {
+	mode := r.Mode
+	if mode == "" {
+		mode = "live"
+	}
 	_, err := t.tx.Exec(
 		ctx,
-		`INSERT INTO runs (run_id, status, policy_version, on_failure, created_at, updated_at)
-		 VALUES ($1, $2, $3, $4, $5, $6)`,
-		r.RunID, r.Status, r.PolicyVersion, r.OnFailure, r.CreatedAt.UTC(), r.UpdatedAt.UTC(),
+		`INSERT INTO runs (run_id, status, mode, policy_version, on_failure, created_at, updated_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		r.RunID, r.Status, mode, r.PolicyVersion, r.OnFailure, r.CreatedAt.UTC(), r.UpdatedAt.UTC(),
 	)
 	return mapPGError(err)
 }
@@ -173,10 +177,10 @@ func (t *postgresTx) GetRun(ctx context.Context, runID string) (*Run, error) {
 	var r Run
 	err := t.tx.QueryRow(
 		ctx,
-		`SELECT run_id, status, policy_version, on_failure, created_at, updated_at
+		`SELECT run_id, status, mode, policy_version, on_failure, created_at, updated_at
 		 FROM runs WHERE run_id = $1`,
 		runID,
-	).Scan(&r.RunID, &r.Status, &r.PolicyVersion, &r.OnFailure, &r.CreatedAt, &r.UpdatedAt)
+	).Scan(&r.RunID, &r.Status, &r.Mode, &r.PolicyVersion, &r.OnFailure, &r.CreatedAt, &r.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

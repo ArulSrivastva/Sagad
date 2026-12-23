@@ -115,3 +115,52 @@ spec:
 		}
 	})
 }
+
+func TestAddPlanAndFuzzCommands(t *testing.T) {
+	regDir := filepath.Join("..", "..", "packages", "core", "registry", "testdata", "registry")
+	installDir := t.TempDir()
+
+	// sagactl add postgres & stripe
+	for _, pack := range []string{"postgres", "stripe"} {
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"add", pack, "--registry", regDir, "--out", installDir}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("add %s exit=%d stdout=%q stderr=%q", pack, code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "INSTALLED ") {
+			t.Fatalf("expected INSTALLED output, got %q", stdout.String())
+		}
+	}
+
+	tracePath := filepath.Join(t.TempDir(), "trace.jsonl")
+	trace := `{"tool":"postgres.orders.update_status","input":{"order_id":"ord_4021","new_status":"disputed"}}
+{"tool":"stripe.customer_balance.credit","input":{"customer_id":"cus_1","amount_cents":4500}}
+`
+	if err := os.WriteFile(tracePath, []byte(trace), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// sagactl plan --json
+	{
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"plan", "--trace", tracePath, "--manifests", installDir, "--json"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("plan --json exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), `"mode": "shadow"`) {
+			t.Fatalf("expected shadow mode in JSON plan, got %q", stdout.String())
+		}
+	}
+
+	// sagactl fuzz --json
+	{
+		var stdout, stderr bytes.Buffer
+		code := run([]string{"fuzz", "--trace", tracePath, "--manifests", installDir, "--json"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("fuzz --json exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), `"grade": "A"`) {
+			t.Fatalf("expected grade A in JSON scorecard, got %q", stdout.String())
+		}
+	}
+}

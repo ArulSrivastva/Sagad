@@ -1,0 +1,19 @@
+{
+  "version": "0.1.0",
+  "packs": {
+    "postgres": [
+      {
+        "name": "postgres.orders.update_status.yaml",
+        "path": "postgres.orders.update_status.yaml",
+        "sha256": "5aeb4b0bca8c2d1456c2ede78aa8fd9ac3c1e07aa044674e7eac0803e2bbe294"
+      }
+    ],
+    "stripe": [
+      {
+        "name": "stripe.customer_balance.credit.yaml",
+        "path": "stripe.customer_balance.credit.yaml",
+        "sha256": "4e2d5d19bf08d5f12975f8923adcc5eb62fc739430a9ecbef8c344781f930112"
+      }
+    ]
+  }
+}

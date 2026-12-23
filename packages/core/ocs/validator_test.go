@@ -353,6 +353,26 @@ spec:
 `,
 			wantCode: ocs.CodeDriftCheckIncomplete,
 		},
+		{
+			name: "shadow forwardValue calling unauthorized env func",
+			yaml: `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: shadow.bad
+  version: 0.1.0
+spec:
+  reversibility: read_only
+  driver: postgres
+  inputSchema: { type: object }
+  forward: { timeoutMs: 1000, sql: "SELECT 1" }
+  shadow:
+    resourceKey: "orders:{{ .input.order_id }}"
+    field: "status"
+    forwardValue: '{{ env "SECRET" }}'
+`,
+			wantCode: ocs.CodeTemplateSandbox,
+		},
 	}
 
 	for _, tc := range cases {
