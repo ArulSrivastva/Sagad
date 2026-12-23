@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/sagad-io/sagad/packages/core/audit"
@@ -207,7 +208,7 @@ func (s *AdminServer) GetRunDiff(ctx context.Context, req *GetRunDiffRequest) (*
 	views := make([]StepView, len(steps))
 	for i, st := range steps {
 		views[i] = StepView{
-			StepSeq:         int32(st.StepSeq),
+			StepSeq:         clampInt32(st.StepSeq),
 			ToolName:        st.ToolName,
 			Reversibility:   st.Reversibility,
 			State:           st.State,
@@ -248,7 +249,7 @@ func (s *AdminServer) ListDLQ(ctx context.Context, req *ListDLQRequest) (*ListDL
 	}
 	out := make([]DLQView, len(entries))
 	for i, e := range entries {
-		out[i] = DLQView{ID: e.ID, RunID: e.RunID, StepSeq: int32(e.StepSeq), Reason: e.Reason, ErrorDetail: e.ErrorDetail}
+		out[i] = DLQView{ID: e.ID, RunID: e.RunID, StepSeq: clampInt32(e.StepSeq), Reason: e.Reason, ErrorDetail: e.ErrorDetail}
 	}
 	return &ListDLQResponse{Entries: out}, nil
 }
@@ -288,11 +289,21 @@ func (s *AdminServer) VerifyAudit(ctx context.Context, req *VerifyAuditRequest) 
 	return &VerifyAuditResponse{
 		RunID:          vr.RunID,
 		Valid:          vr.Valid,
-		EventCount:     int32(vr.EventCount),
+		EventCount:     clampInt32(vr.EventCount),
 		HeadHash:       vr.HeadHash,
-		FirstBrokenSeq: int32(vr.FirstBrokenSeq),
+		FirstBrokenSeq: clampInt32(vr.FirstBrokenSeq),
 		FailureReason:  vr.FailureReason,
 	}, nil
+}
+
+func clampInt32(n int) int32 {
+	if n > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if n < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(n)
 }
 
 // AdminClient is a typed gRPC JSON-CodecV2 client ready for PR #9 sagactl.
