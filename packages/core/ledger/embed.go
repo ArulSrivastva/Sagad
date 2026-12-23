@@ -1,0 +1,23 @@
+package ledger
+
+import "embed"
+
+// migrationsFS embeds all PostgreSQL and SQLite SQL migration files into the binary
+// so sagad does not depend on working-directory paths at runtime.
+//
+//go:embed migrations/postgres/*.sql migrations/sqlite/*.sql
+var migrationsFS embed.FS
+
+type migration struct {
+	version int
+	up      string
+	down    string
+}
+
+var schemaMigrations = []migration{
+	{
+		version: 1,
+		up:      "0001_initial_schema.up.sql",
+		down:    "0001_initial_schema.down.sql",
+	},
+}
