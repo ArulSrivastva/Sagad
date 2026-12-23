@@ -14,7 +14,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version-file: go.mod
       - name: Check open-core boundary
         run: |
           if go list -f '{{join .Imports "\n"}}' ./packages/core/... ./cmd/... | grep -q "packages/ee"; then
@@ -22,7 +22,7 @@ jobs:
             exit 1
           fi
       - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@v6
+        uses: golangci/golangci-lint-action@v8
         with:
           version: latest
       - name: Scan for leaked secrets (gitleaks)
@@ -32,11 +32,27 @@ jobs:
 
   test-unit-race:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: sagad
+          POSTGRES_PASSWORD: sagad_ci_password
+          POSTGRES_DB: sagad_ledger_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SAGAD_TEST_POSTGRES_DSN: postgres://sagad:sagad_ci_password@127.0.0.1:5432/sagad_ledger_test?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version-file: go.mod
       - name: Build
         run: go build ./...
       - name: Vet

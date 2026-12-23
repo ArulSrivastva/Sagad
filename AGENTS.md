@@ -44,3 +44,7 @@ Use these canonical names consistently across code, docs, logs, and errors:
 - Use Conventional Commits (`<type>(<scope>): <description>`).
 - Keep PRs small and atomic (300-600 lines). Never mix unrelated phases in one PR.
 - No emojis in code, docs, or logs.
+
+## Git Automation Policy
+- **Allowed autonomously:** Create feature branches (`feat/*`, `fix/*`, `chore/*`, `test/*`, `docs/*`), commit with Conventional Commits, push to `origin/<feature-branch>`, open PRs via `gh pr create`, watch CI with `gh pr checks --watch`, and push follow-up fixes to the feature branch if CI fails.
+- **Forbidden autonomously:** Never push directly to `main`/`master`, never force-push, and never run `gh pr merge` (PR merging is human-only).
