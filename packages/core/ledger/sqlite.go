@@ -290,6 +290,99 @@ func (t *sqliteTx) UpdateStepState(ctx context.Context, runID string, stepSeq in
 	return requireRowsAffected(res)
 }
 
+func (t *sqliteTx) AcquireStepLease(ctx context.Context, runID string, stepSeq int, owner string, now, leaseUntil time.Time) error {
+	nowNs := now.UTC().UnixNano()
+	res, err := t.conn.ExecContext(
+		ctx,
+		`UPDATE steps
+		 SET lease_owner = ?, lease_expires_at = ?, updated_at = ?
+		 WHERE run_id = ? AND step_seq = ?
+		   AND (lease_owner IS NULL OR lease_owner = ? OR lease_expires_at <= ?)`,
+		owner, leaseUntil.UTC().UnixNano(), nowNs, runID, stepSeq, owner, nowNs,
+	)
+	if err != nil {
+		return mapSQLiteError(err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	if _, err := t.GetStep(ctx, runID, stepSeq); err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: step %s:%d is leased by another owner", ErrConflict, runID, stepSeq)
+}
+
+func (t *sqliteTx) ClearStepLease(ctx context.Context, runID string, stepSeq int, owner string, updatedAt time.Time) error {
+	res, err := t.conn.ExecContext(
+		ctx,
+		`UPDATE steps
+		 SET lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+		 WHERE run_id = ? AND step_seq = ? AND lease_owner = ?`,
+		updatedAt.UTC().UnixNano(), runID, stepSeq, owner,
+	)
+	if err != nil {
+		return mapSQLiteError(err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	if _, err := t.GetStep(ctx, runID, stepSeq); err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: step %s:%d is not leased by %q", ErrConflict, runID, stepSeq, owner)
+}
+
+func (t *sqliteTx) ListExpiredStepLeases(ctx context.Context, states []string, now time.Time, limit int) ([]*Step, error) {
+	if len(states) == 0 || limit <= 0 {
+		return nil, nil
+	}
+	placeholders := make([]string, len(states))
+	args := make([]any, 0, len(states)+2)
+	for i, s := range states {
+		placeholders[i] = "?"
+		args = append(args, s)
+	}
+	args = append(args, now.UTC().UnixNano(), limit)
+
+	// #nosec G201 -- placeholders contains only static "?" tokens; all values are bound as parameters.
+	query := fmt.Sprintf(
+		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
+		        forward_idempotency_key, compensate_idempotency_key,
+		        input_json, output_json, lease_owner, lease_expires_at,
+		        created_at, updated_at
+		 FROM steps
+		 WHERE state IN (%s)
+		   AND lease_expires_at IS NOT NULL
+		   AND lease_expires_at <= ?
+		 ORDER BY lease_expires_at ASC
+		 LIMIT ?`,
+		strings.Join(placeholders, ","),
+	)
+	rows, err := t.conn.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, mapSQLiteError(err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []*Step
+	for rows.Next() {
+		s, err := scanSQLiteStep(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, mapSQLiteError(rows.Err())
+}
+
 func (t *sqliteTx) SavePreSnapshot(ctx context.Context, snap *PreSnapshot) error {
 	_, err := t.conn.ExecContext(
 		ctx,

@@ -111,7 +111,6 @@ type LedgerStore interface {
 }
 
 // Tx exposes strictly parameterized CRUD methods scoped to a single transaction.
-// Step lease mutation helpers (AcquireStepLease) will be added in PR #4.
 type Tx interface {
 	CreateRun(ctx context.Context, r *Run) error
 	GetRun(ctx context.Context, runID string) (*Run, error)
@@ -121,6 +120,9 @@ type Tx interface {
 	GetStep(ctx context.Context, runID string, stepSeq int) (*Step, error)
 	ListSteps(ctx context.Context, runID string) ([]*Step, error)
 	UpdateStepState(ctx context.Context, runID string, stepSeq int, state string, outputJSON []byte, updatedAt time.Time) error
+	AcquireStepLease(ctx context.Context, runID string, stepSeq int, owner string, now, leaseUntil time.Time) error
+	ClearStepLease(ctx context.Context, runID string, stepSeq int, owner string, updatedAt time.Time) error
+	ListExpiredStepLeases(ctx context.Context, states []string, now time.Time, limit int) ([]*Step, error)
 
 	SavePreSnapshot(ctx context.Context, snap *PreSnapshot) error
 	GetPreSnapshot(ctx context.Context, runID string, stepSeq int) (*PreSnapshot, error)

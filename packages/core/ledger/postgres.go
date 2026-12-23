@@ -276,6 +276,82 @@ func (t *postgresTx) UpdateStepState(ctx context.Context, runID string, stepSeq 
 	return nil
 }
 
+func (t *postgresTx) AcquireStepLease(ctx context.Context, runID string, stepSeq int, owner string, now, leaseUntil time.Time) error {
+	nowUTC := now.UTC()
+	tag, err := t.tx.Exec(
+		ctx,
+		`UPDATE steps
+		 SET lease_owner = $1, lease_expires_at = $2, updated_at = $3
+		 WHERE run_id = $4 AND step_seq = $5
+		   AND (lease_owner IS NULL OR lease_owner = $1 OR lease_expires_at <= $3)`,
+		owner, leaseUntil.UTC(), nowUTC, runID, stepSeq,
+	)
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() > 0 {
+		return nil
+	}
+	if _, err := t.GetStep(ctx, runID, stepSeq); err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: step %s:%d is leased by another owner", ErrConflict, runID, stepSeq)
+}
+
+func (t *postgresTx) ClearStepLease(ctx context.Context, runID string, stepSeq int, owner string, updatedAt time.Time) error {
+	tag, err := t.tx.Exec(
+		ctx,
+		`UPDATE steps
+		 SET lease_owner = NULL, lease_expires_at = NULL, updated_at = $1
+		 WHERE run_id = $2 AND step_seq = $3 AND lease_owner = $4`,
+		updatedAt.UTC(), runID, stepSeq, owner,
+	)
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() > 0 {
+		return nil
+	}
+	if _, err := t.GetStep(ctx, runID, stepSeq); err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: step %s:%d is not leased by %q", ErrConflict, runID, stepSeq, owner)
+}
+
+func (t *postgresTx) ListExpiredStepLeases(ctx context.Context, states []string, now time.Time, limit int) ([]*Step, error) {
+	if len(states) == 0 || limit <= 0 {
+		return nil, nil
+	}
+	rows, err := t.tx.Query(
+		ctx,
+		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
+		        forward_idempotency_key, compensate_idempotency_key,
+		        input_json, output_json, lease_owner, lease_expires_at,
+		        created_at, updated_at
+		 FROM steps
+		 WHERE state = ANY($1)
+		   AND lease_expires_at IS NOT NULL
+		   AND lease_expires_at <= $2
+		 ORDER BY lease_expires_at ASC
+		 LIMIT $3`,
+		states, now.UTC(), limit,
+	)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	defer rows.Close()
+
+	var out []*Step
+	for rows.Next() {
+		s, err := scanPGStep(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, mapPGError(rows.Err())
+}
+
 func (t *postgresTx) SavePreSnapshot(ctx context.Context, snap *PreSnapshot) error {
 	_, err := t.tx.Exec(
 		ctx,
