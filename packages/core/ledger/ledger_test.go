@@ -89,6 +89,64 @@ func TestLedgerMigrationsLifecycle(t *testing.T) {
 			if err := store.MigrateUp(ctx); err != nil {
 				t.Fatalf("re-MigrateUp: %v", err)
 			}
+
+			// Verify 0002_shadow_mode column default ("live"), explicit "shadow", and CHECK constraint.
+			now := time.Now().UTC().Truncate(time.Microsecond)
+			if err := store.WithTx(ctx, func(tx ledger.Tx) error {
+				if err := tx.CreateRun(ctx, &ledger.Run{
+					RunID:         "r_mode_default",
+					Status:        "RUNNING",
+					PolicyVersion: "v1alpha1",
+					OnFailure:     "auto_rollback",
+					CreatedAt:     now,
+					UpdatedAt:     now,
+				}); err != nil {
+					return err
+				}
+				if err := tx.CreateRun(ctx, &ledger.Run{
+					RunID:         "r_mode_shadow",
+					Status:        "RUNNING",
+					Mode:          "shadow",
+					PolicyVersion: "v1alpha1",
+					OnFailure:     "auto_rollback",
+					CreatedAt:     now,
+					UpdatedAt:     now,
+				}); err != nil {
+					return err
+				}
+				rDef, err := tx.GetRun(ctx, "r_mode_default")
+				if err != nil {
+					return err
+				}
+				if rDef.Mode != "live" {
+					t.Fatalf("default mode = %q, want live", rDef.Mode)
+				}
+				rSh, err := tx.GetRun(ctx, "r_mode_shadow")
+				if err != nil {
+					return err
+				}
+				if rSh.Mode != "shadow" {
+					t.Fatalf("shadow mode = %q, want shadow", rSh.Mode)
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("verify Run.Mode failed: %v", err)
+			}
+
+			err := store.WithTx(ctx, func(tx ledger.Tx) error {
+				return tx.CreateRun(ctx, &ledger.Run{
+					RunID:         "r_mode_bad",
+					Status:        "RUNNING",
+					Mode:          "invalid_mode",
+					PolicyVersion: "v1alpha1",
+					OnFailure:     "auto_rollback",
+					CreatedAt:     now,
+					UpdatedAt:     now,
+				})
+			})
+			if !errors.Is(err, ledger.ErrConstraintViolation) {
+				t.Fatalf("expected ErrConstraintViolation on invalid mode, got %v", err)
+			}
 		})
 	}
 }

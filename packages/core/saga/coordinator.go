@@ -74,13 +74,19 @@ func NewCoordinator(store ledger.LedgerStore, recorder AuditRecorder) *Coordinat
 	}
 }
 
-// StartRun creates a new run row in RUNNING status.
+// StartRun creates a new run row in RUNNING status (mode defaults to "live").
 func (c *Coordinator) StartRun(ctx context.Context, runID, policyVersion, onFailure string) error {
+	return c.StartRunWithMode(ctx, runID, "live", policyVersion, onFailure)
+}
+
+// StartRunWithMode creates a new run row in RUNNING status with an explicit mode ("live" or "shadow").
+func (c *Coordinator) StartRunWithMode(ctx context.Context, runID, mode, policyVersion, onFailure string) error {
 	now := c.nowFn()
 	return c.store.WithTx(ctx, func(tx ledger.Tx) error {
 		return tx.CreateRun(ctx, &ledger.Run{
 			RunID:         runID,
 			Status:        string(RunRunning),
+			Mode:          mode,
 			PolicyVersion: policyVersion,
 			OnFailure:     onFailure,
 			CreatedAt:     now,

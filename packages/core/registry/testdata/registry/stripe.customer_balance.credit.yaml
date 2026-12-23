@@ -1,0 +1,54 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: stripe.customer_balance.credit
+  version: 0.1.0
+  description: Issues a reversible Stripe customer balance credit.
+  owner: payments-platform
+spec:
+  reversibility: reversible
+  driver: http
+  credentialRef: secret://stripe/api_key_restricted_balance
+  inputSchema:
+    type: object
+    required: ["customer_id", "amount_cents"]
+    additionalProperties: false
+    properties:
+      customer_id:
+        type: string
+      amount_cents:
+        type: integer
+        minimum: 1
+  preflight:
+    timeoutMs: 3000
+    method: GET
+    url: "https://api.stripe.com/v1/customers/{{ .input.customer_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+  forward:
+    timeoutMs: 5000
+    method: POST
+    url: "https://api.stripe.com/v1/customers/{{ .input.customer_id }}/balance_transactions"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Idempotency-Key: "{{ .tx.forward_idempotency_key }}"
+    bodyTemplate: "amount=-{{ .input.amount_cents }}"
+  compensate:
+    timeoutMs: 5000
+    method: POST
+    url: "https://api.stripe.com/v1/customers/{{ .input.customer_id }}/balance_transactions"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Idempotency-Key: "{{ .tx.compensate_idempotency_key }}"
+    bodyTemplate: "amount={{ .input.amount_cents }}"
+  driftCheck:
+    mode: strict_cas
+    expression: "current_balance == forward.ending_balance"
+  audit:
+    redactFields: ["$.headers.Authorization"]
+    retentionClass: financial
+  shadow:
+    resourceKey: "stripe_customer:{{ .input.customer_id }}"
+    field: "last_credit_cents"
+    initialValue: 0
+    forwardValue: "{{ .input.amount_cents }}"

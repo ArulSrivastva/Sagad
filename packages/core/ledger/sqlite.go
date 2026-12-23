@@ -178,11 +178,15 @@ type sqliteTx struct {
 }
 
 func (t *sqliteTx) CreateRun(ctx context.Context, r *Run) error {
+	mode := r.Mode
+	if mode == "" {
+		mode = "live"
+	}
 	_, err := t.conn.ExecContext(
 		ctx,
-		`INSERT INTO runs (run_id, status, policy_version, on_failure, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?)`,
-		r.RunID, r.Status, r.PolicyVersion, r.OnFailure,
+		`INSERT INTO runs (run_id, status, mode, policy_version, on_failure, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		r.RunID, r.Status, mode, r.PolicyVersion, r.OnFailure,
 		r.CreatedAt.UTC().UnixNano(), r.UpdatedAt.UTC().UnixNano(),
 	)
 	return mapSQLiteError(err)
@@ -193,10 +197,10 @@ func (t *sqliteTx) GetRun(ctx context.Context, runID string) (*Run, error) {
 	var createdNs, updatedNs int64
 	err := t.conn.QueryRowContext(
 		ctx,
-		`SELECT run_id, status, policy_version, on_failure, created_at, updated_at
+		`SELECT run_id, status, mode, policy_version, on_failure, created_at, updated_at
 		 FROM runs WHERE run_id = ?`,
 		runID,
-	).Scan(&r.RunID, &r.Status, &r.PolicyVersion, &r.OnFailure, &createdNs, &updatedNs)
+	).Scan(&r.RunID, &r.Status, &r.Mode, &r.PolicyVersion, &r.OnFailure, &createdNs, &updatedNs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}

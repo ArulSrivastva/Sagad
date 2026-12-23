@@ -20,4 +20,9 @@ var schemaMigrations = []migration{
 		up:      "0001_initial_schema.up.sql",
 		down:    "0001_initial_schema.down.sql",
 	},
+	{
+		version: 2,
+		up:      "0002_shadow_mode.up.sql",
+		down:    "0002_shadow_mode.down.sql",
+	},
 }
