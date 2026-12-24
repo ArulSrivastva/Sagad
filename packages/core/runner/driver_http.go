@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -109,6 +110,9 @@ func (d *HTTPDriver) ExecuteCompensate(ctx context.Context, req ExecRequest) (*E
 		}
 		curr, err := d.do(ctx, req.Manifest, req.Manifest.Spec.Preflight, req.Context)
 		if err != nil {
+			if errors.Is(err, ErrNonRetryable) {
+				return nil, fmt.Errorf("%w: preflight lookup failed: %v", ErrDriftDetected, err)
+			}
 			return nil, err
 		}
 		ok, err := evalDriftExpression(req.Manifest.Spec.DriftCheck.Expression, curr.Extracted, req.Context.Preflight, req.Context.Forward)
@@ -161,13 +165,18 @@ func (d *HTTPDriver) do(ctx context.Context, m *ocs.Manifest, op *ocs.Operation,
 
 	resp, err := d.client.Do(httpReq)
 	if err != nil {
-		return nil, err
+		// Pre-connect DNS lookup or SSRF errors prove the request never reached the target.
+		var dnsErr *net.DNSError
+		if errors.Is(err, ErrSSRFBlocked) || errors.As(err, &dnsErr) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %w", ErrIndeterminateOutcome, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPResponseBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: read response: %w", ErrIndeterminateOutcome, err)
 	}
 	if len(respBody) > maxHTTPResponseBytes {
 		return nil, fmt.Errorf("%w: response exceeded %d byte limit", ErrNonRetryable, maxHTTPResponseBytes)

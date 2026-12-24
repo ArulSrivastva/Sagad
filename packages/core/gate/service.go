@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/ArulSrivastva/Sagad/packages/core/ledger"
@@ -33,7 +34,7 @@ type Service struct {
 	httpClient     *http.Client
 	nowFn          func() time.Time
 	OnApproved     func(ctx context.Context, runID string, stepSeq int, operatorID, reason string) error
-	OnAutoRollback func(ctx context.Context, runID string) error
+	OnAutoRollback func(ctx context.Context, runID, operatorID, reason string) error
 }
 
 // NewService constructs a durable gate Service.
@@ -59,55 +60,73 @@ func (s *Service) NotifyGate(ctx context.Context, payload GatePayload) error {
 	return s.postSignedWebhook(ctx, payload)
 }
 
-// ApproveStep verifies the step is durably AWAITING_GATE and invokes OnApproved.
+// ApproveStep verifies operator_id, checks the run fence inside WithTx, verifies
+// the step is durably AWAITING_GATE, records operator audit metadata, and invokes OnApproved.
 func (s *Service) ApproveStep(ctx context.Context, runID string, stepSeq int, operatorID, reason string) error {
-	var step *ledger.Step
+	if strings.TrimSpace(operatorID) == "" {
+		return saga.ErrOperatorIDRequired
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"operator_id": operatorID,
+		"reason":      reason,
+		"decision":    "approve",
+	})
 	if err := s.store.WithTx(ctx, func(tx ledger.Tx) error {
-		var err error
-		step, err = tx.GetStep(ctx, runID, stepSeq)
-		return err
+		run, err := tx.GetRun(ctx, runID)
+		if err != nil {
+			return err
+		}
+		if saga.IsFencedRunStatus(saga.RunStatus(run.Status)) {
+			return fmt.Errorf("%w: run %s is in status %s", saga.ErrRunFenced, runID, run.Status)
+		}
+		step, err := tx.GetStep(ctx, runID, stepSeq)
+		if err != nil {
+			return err
+		}
+		if saga.StepState(step.State) != saga.StateAwaitingGate {
+			return fmt.Errorf("%w: %s:%d is in state %s", ErrConflict, runID, stepSeq, step.State)
+		}
+		return s.coord.TransitionStepTx(ctx, tx, runID, stepSeq, saga.StateExecuting, payload)
 	}); err != nil {
 		return err
-	}
-	if saga.StepState(step.State) != saga.StateAwaitingGate {
-		return fmt.Errorf("%w: %s:%d is in state %s", ErrConflict, runID, stepSeq, step.State)
 	}
 	if s.OnApproved != nil {
 		return s.OnApproved(ctx, runID, stepSeq, operatorID, reason)
 	}
-	return s.coord.TransitionStep(ctx, runID, stepSeq, saga.StateExecuting, nil)
+	return nil
 }
 
-// RejectStep verifies the step is durably AWAITING_GATE, transitions it to REJECTED
-// with operator/reason audit metadata, and triggers OnAutoRollback if configured.
+// RejectStep verifies operator_id, checks the step is durably AWAITING_GATE, transitions
+// it to REJECTED with operator/reason audit metadata, and triggers OnAutoRollback if configured.
 func (s *Service) RejectStep(ctx context.Context, runID string, stepSeq int, operatorID, reason string) error {
+	if strings.TrimSpace(operatorID) == "" {
+		return saga.ErrOperatorIDRequired
+	}
 	var run *ledger.Run
-	var step *ledger.Step
+	payload, _ := json.Marshal(map[string]any{
+		"operator_id": operatorID,
+		"reason":      reason,
+		"decision":    "reject",
+	})
 	if err := s.store.WithTx(ctx, func(tx ledger.Tx) error {
 		var err error
 		run, err = tx.GetRun(ctx, runID)
 		if err != nil {
 			return err
 		}
-		step, err = tx.GetStep(ctx, runID, stepSeq)
-		return err
+		step, err := tx.GetStep(ctx, runID, stepSeq)
+		if err != nil {
+			return err
+		}
+		if saga.StepState(step.State) != saga.StateAwaitingGate {
+			return fmt.Errorf("%w: %s:%d is in state %s", ErrConflict, runID, stepSeq, step.State)
+		}
+		return s.coord.TransitionStepTx(ctx, tx, runID, stepSeq, saga.StateRejected, payload)
 	}); err != nil {
 		return err
 	}
-	if saga.StepState(step.State) != saga.StateAwaitingGate {
-		return fmt.Errorf("%w: %s:%d is in state %s", ErrConflict, runID, stepSeq, step.State)
-	}
-
-	payload, _ := json.Marshal(map[string]any{
-		"operator_id": operatorID,
-		"reason":      reason,
-		"decision":    "reject",
-	})
-	if err := s.coord.TransitionStep(ctx, runID, stepSeq, saga.StateRejected, payload); err != nil {
-		return err
-	}
 	if run.OnFailure == "auto_rollback" && s.OnAutoRollback != nil {
-		return s.OnAutoRollback(ctx, runID)
+		return s.OnAutoRollback(ctx, runID, operatorID, reason)
 	}
 	return nil
 }

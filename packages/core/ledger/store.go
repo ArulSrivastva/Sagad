@@ -25,6 +25,8 @@ type Run struct {
 	RunID         string
 	Status        string
 	Mode          string
+	AgentID       string
+	NextStepSeq   int
 	PolicyVersion string
 	OnFailure     string
 	CreatedAt     time.Time
@@ -117,6 +119,7 @@ type Tx interface {
 	GetRun(ctx context.Context, runID string) (*Run, error)
 	ListRuns(ctx context.Context, limit int) ([]*Run, error)
 	UpdateRunStatus(ctx context.Context, runID, status string, updatedAt time.Time) error
+	AllocateNextStepSeq(ctx context.Context, runID string, updatedAt time.Time) (int, error)
 
 	CreateStep(ctx context.Context, s *Step) error
 	GetStep(ctx context.Context, runID string, stepSeq int) (*Step, error)

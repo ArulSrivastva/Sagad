@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
+	"github.com/ArulSrivastva/Sagad/packages/core/saga"
 )
 
 const (
@@ -26,6 +27,8 @@ const (
 	CodeLedgerUnavailable = -32001
 	CodePolicyDenied      = -32002
 	CodeAwaitingGate      = -32003
+	CodeRunFenced         = -32004
+	CodeRunOwnerMismatch  = -32005
 	CodeHeaderMismatch    = -32020
 
 	maxMCPBodyBytes = 1 << 20 // 1 MiB.
@@ -165,6 +168,7 @@ func (h *MCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		res, err := h.exec.ExecuteToolCall(r.Context(), CallRequest{
 			RunID:    runID,
+			AgentID:  AgentIDFromContext(r.Context()),
 			ToolName: toolName,
 			Input:    args,
 		})
@@ -175,6 +179,10 @@ func (h *MCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeRPCError(w, http.StatusAccepted, req.ID, CodeAwaitingGate, "AWAITING_GATE", ge)
 			case errors.Is(err, ErrPolicyDenied):
 				writeRPCError(w, http.StatusForbidden, req.ID, CodePolicyDenied, "POLICY_DENIED", err.Error())
+			case errors.Is(err, saga.ErrRunFenced):
+				writeRPCError(w, http.StatusConflict, req.ID, CodeRunFenced, "RUN_FENCED", err.Error())
+			case errors.Is(err, saga.ErrRunOwnerMismatch):
+				writeRPCError(w, http.StatusForbidden, req.ID, CodeRunOwnerMismatch, "RUN_OWNER_MISMATCH", err.Error())
 			default:
 				writeRPCError(w, http.StatusServiceUnavailable, req.ID, CodeLedgerUnavailable, "LEDGER_UNAVAILABLE", err.Error())
 			}

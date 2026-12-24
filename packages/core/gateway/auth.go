@@ -2,7 +2,9 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"strings"
@@ -12,6 +14,26 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
+
+type agentIDContextKey struct{}
+
+// AgentIDFromContext returns the authenticated agent principal ID attached by AgentAuthMiddleware.
+func AgentIDFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(agentIDContextKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
+// WithAgentID attaches an explicit agent ID to ctx (useful in tests and internal callers).
+func WithAgentID(ctx context.Context, agentID string) context.Context {
+	return context.WithValue(ctx, agentIDContextKey{}, agentID)
+}
+
+func deriveAgentIDFromToken(tok string) string {
+	sum := sha256.Sum256([]byte(tok))
+	return "agent_" + hex.EncodeToString(sum[:8])
+}
 
 // AuthConfig enforces strict principal separation between Agent (:8080) and Operator (:9090).
 type AuthConfig struct {
@@ -37,8 +59,12 @@ func (c AuthConfig) Validate() error {
 // AgentAuthMiddleware enforces Bearer token authentication on the Agent HTTP listener.
 func (c AuthConfig) AgentAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" || c.DevInsecureNoAuth {
+		if r.URL.Path == "/healthz" {
 			next.ServeHTTP(w, r)
+			return
+		}
+		if c.DevInsecureNoAuth {
+			next.ServeHTTP(w, r.WithContext(WithAgentID(r.Context(), "dev-local")))
 			return
 		}
 		tok := extractBearerToken(r.Header.Get("Authorization"))
@@ -46,7 +72,7 @@ func (c AuthConfig) AgentAuthMiddleware(next http.Handler) http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(WithAgentID(r.Context(), deriveAgentIDFromToken(tok))))
 	})
 }
 

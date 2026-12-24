@@ -34,6 +34,13 @@ func TestExhaustiveFSMMatrix(t *testing.T) {
 		saga.StateExecuting: {
 			saga.StateCommitted: true,
 			saga.StateFailed:    true,
+			saga.StateUnknown:   true,
+		},
+		saga.StateUnknown: {
+			saga.StateCommitted:             true,
+			saga.StateFailed:                true,
+			saga.StateCompensating:          true,
+			saga.StateCompensationFailedDLQ: true,
 		},
 		saga.StateCommitted: {
 			saga.StateCompensating:        true,
@@ -42,15 +49,17 @@ func TestExhaustiveFSMMatrix(t *testing.T) {
 		saga.StateFailed: {
 			saga.StateCompensating:        true,
 			saga.StateCompensationSkipped: true,
+			saga.StateUnknown:             true,
 		},
 		saga.StateCompensating: {
 			saga.StateCompensated:           true,
 			saga.StateCompensationFailedDLQ: true,
+			saga.StateCompensating:          true,
 		},
 	}
 
-	if len(saga.AllStepStates) != 14 {
-		t.Fatalf("expected 14 states, got %d", len(saga.AllStepStates))
+	if len(saga.AllStepStates) != 15 {
+		t.Fatalf("expected 15 states, got %d", len(saga.AllStepStates))
 	}
 
 	for _, from := range saga.AllStepStates {
@@ -93,7 +102,13 @@ func TestStateHelpers(t *testing.T) {
 			t.Errorf("IsTerminal(%s) = %v, want %v", s, saga.IsTerminal(s), terminal[s])
 		}
 	}
-	if saga.IsValidStepState(saga.StepState("UNKNOWN")) {
-		t.Error("IsValidStepState(UNKNOWN) = true, want false")
+	if saga.IsValidStepState(saga.StepState("BOGUS")) {
+		t.Error("IsValidStepState(BOGUS) = true, want false")
+	}
+	if !saga.IsValidRunStatus(saga.RunRollingBack) {
+		t.Error("IsValidRunStatus(ROLLING_BACK) = false, want true")
+	}
+	if !saga.IsFencedRunStatus(saga.RunRollingBack) {
+		t.Error("IsFencedRunStatus(ROLLING_BACK) = false, want true")
 	}
 }

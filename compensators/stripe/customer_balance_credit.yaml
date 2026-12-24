@@ -35,11 +35,12 @@ spec:
   preflight:
     timeoutMs: 3000
     method: GET
-    url: "https://api.stripe.com/v1/customers/{{ .input.customer_id }}"
+    url: "https://api.stripe.com/v1/customers/{{ .input.customer_id }}/balance_transactions/{{ .forward.balance_txn_id }}"
     headers:
       Authorization: "Bearer {{ .secret.value }}"
     extract:
-      prior_balance: "$.balance"
+      txn_id: "$.id"
+      reversed: "$.metadata.reversed"
   forward:
     timeoutMs: 5000
     method: POST
@@ -48,10 +49,11 @@ spec:
       Authorization: "Bearer {{ .secret.value }}"
       Idempotency-Key: "{{ .tx.forward_idempotency_key }}"
       Content-Type: "application/x-www-form-urlencoded"
-    bodyTemplate: "amount=-{{ .input.amount_cents }}&currency={{ .input.currency }}&description={{ urlquery .input.reason }}"
+    bodyTemplate: "amount=-{{ .input.amount_cents }}&currency={{ .input.currency }}&description={{ urlquery .input.reason }}&metadata[sagad_forward_key]={{ urlquery .tx.forward_idempotency_key }}"
     extract:
       balance_txn_id: "$.id"
       ending_balance: "$.ending_balance"
+      expected_reversed: "$.metadata.reversed"
   compensate:
     timeoutMs: 5000
     method: POST
@@ -60,13 +62,13 @@ spec:
       Authorization: "Bearer {{ .secret.value }}"
       Idempotency-Key: "{{ .tx.compensate_idempotency_key }}"
       Content-Type: "application/x-www-form-urlencoded"
-    bodyTemplate: "amount={{ .input.amount_cents }}&currency={{ .input.currency }}&description=rollback:{{ .forward.balance_txn_id }}"
+    bodyTemplate: "amount={{ .input.amount_cents }}&currency={{ .input.currency }}&description=rollback:{{ .forward.balance_txn_id }}&metadata[original_balance_txn_id]={{ urlquery .forward.balance_txn_id }}&metadata[compensate_idempotency_key]={{ urlquery .tx.compensate_idempotency_key }}"
     extract:
       reversal_txn_id: "$.id"
       restored_balance: "$.ending_balance"
   driftCheck:
     mode: strict_cas
-    expression: "current.prior_balance == forward.ending_balance"
+    expression: "current.reversed == forward.expected_reversed"
   audit:
     redactFields: ["$.headers.Authorization"]
     retentionClass: financial

@@ -28,13 +28,14 @@ type charge struct {
 }
 
 type balanceTxn struct {
-	ID            string `json:"id"`
-	CustomerID    string `json:"customer_id"`
-	Amount        int64  `json:"amount"`
-	Currency      string `json:"currency"`
-	Description   string `json:"description"`
-	EndingBalance int64  `json:"ending_balance"`
-	CreatedAt     string `json:"created_at"`
+	ID            string            `json:"id"`
+	CustomerID    string            `json:"customer_id"`
+	Amount        int64             `json:"amount"`
+	Currency      string            `json:"currency"`
+	Description   string            `json:"description"`
+	EndingBalance int64             `json:"ending_balance"`
+	Metadata      map[string]string `json:"metadata"`
+	CreatedAt     string            `json:"created_at"`
 }
 
 type refundRecord struct {
@@ -84,6 +85,7 @@ func (s *mockState) handler() http.Handler {
 	})
 	mux.HandleFunc("GET /status", s.handleStatus)
 	mux.HandleFunc("GET /v1/customers/{id}", s.handleGetCustomer)
+	mux.HandleFunc("GET /v1/customers/{id}/balance_transactions/{txn_id}", s.handleGetBalanceTxn)
 	mux.HandleFunc("POST /v1/customers/{id}/balance_transactions", s.handleBalanceTxn)
 	mux.HandleFunc("GET /v1/charges/{id}", s.handleGetCharge)
 	mux.HandleFunc("POST /v1/refunds", s.handleCreateRefund)
@@ -102,6 +104,20 @@ func (s *mockState) handleGetCustomer(w http.ResponseWriter, r *http.Request) {
 		s.customers[id] = c
 	}
 	writeJSON(w, http.StatusOK, c)
+}
+
+func (s *mockState) handleGetBalanceTxn(w http.ResponseWriter, r *http.Request) {
+	custID := r.PathValue("id")
+	txnID := r.PathValue("txn_id")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, t := range s.balanceTxns {
+		if t.CustomerID == custID && t.ID == txnID {
+			writeJSON(w, http.StatusOK, t)
+			return
+		}
+	}
+	writeJSON(w, http.StatusNotFound, map[string]string{"error": "balance transaction not found"})
 }
 
 func (s *mockState) handleBalanceTxn(w http.ResponseWriter, r *http.Request) {
@@ -137,6 +153,29 @@ func (s *mockState) handleBalanceTxn(w http.ResponseWriter, r *http.Request) {
 		c = &customer{ID: id, Balance: 0}
 		s.customers[id] = c
 	}
+	meta := map[string]string{"reversed": "false"}
+	if origID := vals.Get("metadata[original_balance_txn_id]"); origID != "" {
+		meta["original_balance_txn_id"] = origID
+		for i := range s.balanceTxns {
+			if s.balanceTxns[i].CustomerID == id && s.balanceTxns[i].ID == origID {
+				if s.balanceTxns[i].Metadata == nil {
+					s.balanceTxns[i].Metadata = map[string]string{}
+				}
+				if s.balanceTxns[i].Metadata["reversed"] == "true" {
+					writeJSON(w, http.StatusConflict, map[string]string{"error": "balance transaction already reversed"})
+					return
+				}
+				s.balanceTxns[i].Metadata["reversed"] = "true"
+				break
+			}
+		}
+	}
+	if fwdKey := vals.Get("metadata[sagad_forward_key]"); fwdKey != "" {
+		meta["sagad_forward_key"] = fwdKey
+	}
+	if cmpKey := vals.Get("metadata[compensate_idempotency_key]"); cmpKey != "" {
+		meta["compensate_idempotency_key"] = cmpKey
+	}
 	c.Balance += amount
 	s.uniqueBalances++
 	txn := balanceTxn{
@@ -146,6 +185,7 @@ func (s *mockState) handleBalanceTxn(w http.ResponseWriter, r *http.Request) {
 		Currency:      vals.Get("currency"),
 		Description:   vals.Get("description"),
 		EndingBalance: c.Balance,
+		Metadata:      meta,
 		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
 	}
 	s.balanceTxns = append(s.balanceTxns, txn)

@@ -25,4 +25,9 @@ var schemaMigrations = []migration{
 		up:      "0002_shadow_mode.up.sql",
 		down:    "0002_shadow_mode.down.sql",
 	},
+	{
+		version: 3,
+		up:      "0003_correctness_hardening.up.sql",
+		down:    "0003_correctness_hardening.down.sql",
+	},
 }

@@ -285,6 +285,7 @@ func newRejectCmd() *cobra.Command {
 
 func newRollbackCmd() *cobra.Command {
 	var flags adminConnFlags
+	var operatorID, reason string
 	cmd := &cobra.Command{
 		Use:   "rollback <run_id>",
 		Short: "Unwind a run in reverse step order (exit 0=COMPENSATED, 2=PARTIALLY_COMPENSATED)",
@@ -297,7 +298,11 @@ func newRollbackCmd() *cobra.Command {
 			defer cancel()
 			defer func() { _ = cc.Close() }()
 
-			resp, err := client.RollbackRun(ctx, &gateway.RollbackRunRequest{RunID: args[0]})
+			resp, err := client.RollbackRun(ctx, &gateway.RollbackRunRequest{
+				RunID:      args[0],
+				OperatorID: operatorID,
+				Reason:     reason,
+			})
 			if err != nil {
 				return err
 			}
@@ -321,6 +326,8 @@ func newRollbackCmd() *cobra.Command {
 		},
 	}
 	flags.bind(cmd)
+	cmd.Flags().StringVar(&operatorID, "operator", "cli-operator", "Operator identity recorded in audit trail")
+	cmd.Flags().StringVar(&reason, "reason", "operator rollback", "Rollback justification")
 	return cmd
 }
 
@@ -423,7 +430,7 @@ func newDLQCmd() *cobra.Command {
 	retryCmd.Flags().BoolVar(&ignoreDrift, "ignore-drift", false, "Override strict_cas drift protection")
 	retryCmd.Flags().StringVar(&operatorID, "operator", "cli-operator", "Operator identity")
 
-	var note string
+	var note, resolveOperator string
 	resolveCmd := &cobra.Command{
 		Use:   "resolve <dlq_id>",
 		Short: "Mark a DLQ entry manually resolved with an audit note",
@@ -440,8 +447,9 @@ func newDLQCmd() *cobra.Command {
 			defer func() { _ = cc.Close() }()
 
 			resp, err := client.ResolveDLQEntry(ctx, &gateway.ResolveDLQEntryRequest{
-				DLQID: args[0],
-				Note:  note,
+				DLQID:      args[0],
+				Note:       note,
+				OperatorID: resolveOperator,
 			})
 			if err != nil {
 				return err
@@ -454,6 +462,7 @@ func newDLQCmd() *cobra.Command {
 		},
 	}
 	resolveCmd.Flags().StringVar(&note, "note", "", "Manual reconciliation note (required)")
+	resolveCmd.Flags().StringVar(&resolveOperator, "operator", "cli-operator", "Operator identity")
 	_ = resolveCmd.MarkFlagRequired("note")
 
 	dlqCmd.AddCommand(listCmd, inspectCmd, retryCmd, resolveCmd)

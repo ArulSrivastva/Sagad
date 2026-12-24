@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/ArulSrivastva/Sagad/packages/core/audit"
 	"github.com/ArulSrivastva/Sagad/packages/core/gate"
 	"github.com/ArulSrivastva/Sagad/packages/core/ledger"
+	"github.com/ArulSrivastva/Sagad/packages/core/saga"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -54,7 +56,11 @@ type (
 		Message string `json:"message"`
 	}
 
-	RollbackRunRequest  struct{ RunID string `json:"run_id"` }
+	RollbackRunRequest struct {
+		RunID      string `json:"run_id"`
+		OperatorID string `json:"operator_id"`
+		Reason     string `json:"reason"`
+	}
 	RollbackRunResponse struct {
 		RunID    string   `json:"run_id"`
 		Status   string   `json:"status"`
@@ -83,8 +89,9 @@ type (
 	}
 
 	ResolveDLQEntryRequest struct {
-		DLQID string `json:"dlq_id"`
-		Note  string `json:"note"`
+		DLQID      string `json:"dlq_id"`
+		Note       string `json:"note"`
+		OperatorID string `json:"operator_id"`
 	}
 	ResolveDLQEntryResponse struct{ OK bool `json:"ok"` }
 
@@ -235,7 +242,10 @@ func (s *AdminServer) RejectStep(ctx context.Context, req *StepDecisionRequest) 
 }
 
 func (s *AdminServer) RollbackRun(ctx context.Context, req *RollbackRunRequest) (*RollbackRunResponse, error) {
-	return s.exec.RollbackRun(ctx, req.RunID)
+	if strings.TrimSpace(req.OperatorID) == "" {
+		return nil, status.Error(codes.InvalidArgument, saga.ErrOperatorIDRequired.Error())
+	}
+	return s.exec.RollbackRun(ctx, req.RunID, req.OperatorID, req.Reason)
 }
 
 func (s *AdminServer) ListDLQ(ctx context.Context, req *ListDLQRequest) (*ListDLQResponse, error) {
@@ -255,6 +265,9 @@ func (s *AdminServer) ListDLQ(ctx context.Context, req *ListDLQRequest) (*ListDL
 }
 
 func (s *AdminServer) RetryDLQStep(ctx context.Context, req *RetryDLQStepRequest) (*RetryDLQStepResponse, error) {
+	if strings.TrimSpace(req.OperatorID) == "" {
+		return nil, status.Error(codes.InvalidArgument, saga.ErrOperatorIDRequired.Error())
+	}
 	var entry *ledger.DLQEntry
 	if err := s.store.WithTx(ctx, func(tx ledger.Tx) error {
 		var err error
@@ -273,8 +286,12 @@ func (s *AdminServer) RetryDLQStep(ctx context.Context, req *RetryDLQStepRequest
 }
 
 func (s *AdminServer) ResolveDLQEntry(ctx context.Context, req *ResolveDLQEntryRequest) (*ResolveDLQEntryResponse, error) {
+	if strings.TrimSpace(req.OperatorID) == "" {
+		return nil, status.Error(codes.InvalidArgument, saga.ErrOperatorIDRequired.Error())
+	}
+	note := fmt.Sprintf("%s (operator_id=%s)", req.Note, req.OperatorID)
 	if err := s.store.WithTx(ctx, func(tx ledger.Tx) error {
-		return tx.ResolveDLQEntry(ctx, req.DLQID, time.Now().UTC(), req.Note)
+		return tx.ResolveDLQEntry(ctx, req.DLQID, time.Now().UTC(), note)
 	}); err != nil {
 		return nil, status.Error(codes.NotFound, err.Error())
 	}
