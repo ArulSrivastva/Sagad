@@ -8,7 +8,10 @@ linters:
     - errcheck
     - govet
     - gosec
+    - ineffassign
     - staticcheck
+    - unparam
+    - unused
   exclusions:
     rules:
       - path: tests/chaos/chaos_test\.go
