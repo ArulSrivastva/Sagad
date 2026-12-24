@@ -132,8 +132,35 @@ func isPGMigrationApplied(ctx context.Context, tx pgx.Tx, version int) (bool, er
 	return true, nil
 }
 
-// WithTx executes fn inside a SERIALIZABLE PostgreSQL transaction.
+// WithTx executes fn inside a SERIALIZABLE PostgreSQL transaction, retrying
+// up to 5 times with short bounded backoff on SQLSTATE 40001 serialization failures.
 func (s *PostgresStore) WithTx(ctx context.Context, fn func(tx Tx) error) error {
+	const maxAttempts = 5
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			delay := time.Duration(10*(1<<(attempt-1))) * time.Millisecond
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		err := s.withTxOnce(ctx, fn)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, ErrSerializationFailure) {
+			return err
+		}
+		lastErr = err
+	}
+	return lastErr
+}
+
+func (s *PostgresStore) withTxOnce(ctx context.Context, fn func(tx Tx) error) error {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		return mapPGError(err)
@@ -164,11 +191,15 @@ func (t *postgresTx) CreateRun(ctx context.Context, r *Run) error {
 	if mode == "" {
 		mode = "live"
 	}
+	nextSeq := r.NextStepSeq
+	if nextSeq <= 0 {
+		nextSeq = 1
+	}
 	_, err := t.tx.Exec(
 		ctx,
-		`INSERT INTO runs (run_id, status, mode, policy_version, on_failure, created_at, updated_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-		r.RunID, r.Status, mode, r.PolicyVersion, r.OnFailure, r.CreatedAt.UTC(), r.UpdatedAt.UTC(),
+		`INSERT INTO runs (run_id, status, mode, agent_id, next_step_seq, policy_version, on_failure, created_at, updated_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		r.RunID, r.Status, mode, r.AgentID, nextSeq, r.PolicyVersion, r.OnFailure, r.CreatedAt.UTC(), r.UpdatedAt.UTC(),
 	)
 	return mapPGError(err)
 }
@@ -177,10 +208,10 @@ func (t *postgresTx) GetRun(ctx context.Context, runID string) (*Run, error) {
 	var r Run
 	err := t.tx.QueryRow(
 		ctx,
-		`SELECT run_id, status, mode, policy_version, on_failure, created_at, updated_at
+		`SELECT run_id, status, mode, agent_id, next_step_seq, policy_version, on_failure, created_at, updated_at
 		 FROM runs WHERE run_id = $1`,
 		runID,
-	).Scan(&r.RunID, &r.Status, &r.Mode, &r.PolicyVersion, &r.OnFailure, &r.CreatedAt, &r.UpdatedAt)
+	).Scan(&r.RunID, &r.Status, &r.Mode, &r.AgentID, &r.NextStepSeq, &r.PolicyVersion, &r.OnFailure, &r.CreatedAt, &r.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -207,13 +238,31 @@ func (t *postgresTx) UpdateRunStatus(ctx context.Context, runID, status string, 
 	return nil
 }
 
+func (t *postgresTx) AllocateNextStepSeq(ctx context.Context, runID string, updatedAt time.Time) (int, error) {
+	var seq int
+	err := t.tx.QueryRow(
+		ctx,
+		`UPDATE runs SET next_step_seq = next_step_seq + 1, updated_at = $1
+		 WHERE run_id = $2
+		 RETURNING next_step_seq - 1`,
+		updatedAt.UTC(), runID,
+	).Scan(&seq)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, mapPGError(err)
+	}
+	return seq, nil
+}
+
 func (t *postgresTx) ListRuns(ctx context.Context, limit int) ([]*Run, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	rows, err := t.tx.Query(
 		ctx,
-		`SELECT run_id, status, mode, policy_version, on_failure, created_at, updated_at
+		`SELECT run_id, status, mode, agent_id, next_step_seq, policy_version, on_failure, created_at, updated_at
 		 FROM runs ORDER BY created_at DESC LIMIT $1`,
 		limit,
 	)
@@ -224,7 +273,7 @@ func (t *postgresTx) ListRuns(ctx context.Context, limit int) ([]*Run, error) {
 	var out []*Run
 	for rows.Next() {
 		var r Run
-		if err := rows.Scan(&r.RunID, &r.Status, &r.Mode, &r.PolicyVersion, &r.OnFailure, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		if err := rows.Scan(&r.RunID, &r.Status, &r.Mode, &r.AgentID, &r.NextStepSeq, &r.PolicyVersion, &r.OnFailure, &r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, mapPGError(err)
 		}
 		r.CreatedAt = r.CreatedAt.UTC()

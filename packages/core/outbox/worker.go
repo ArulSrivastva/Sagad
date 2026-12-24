@@ -129,16 +129,31 @@ func (w *Worker) dispatchEntry(ctx context.Context, entry *ledger.OutboxEntry) e
 	var step *ledger.Step
 	var cancelled bool
 	err := w.store.WithTx(ctx, func(tx ledger.Tx) error {
-		var txErr error
+		run, txErr := tx.GetRun(ctx, entry.RunID)
+		if txErr != nil {
+			return txErr
+		}
 		step, txErr = tx.GetStep(ctx, entry.RunID, entry.StepSeq)
 		if txErr != nil {
 			return txErr
+		}
+		if saga.IsFencedRunStatus(saga.RunStatus(run.Status)) {
+			cancelled = true
+			if saga.StepState(step.State) == saga.StateOutboxHeld {
+				if err := w.coord.TransitionStepTx(ctx, tx, entry.RunID, entry.StepSeq, saga.StateCancelledInOutbox, []byte(`{"reason":"run_fenced"}`)); err != nil {
+					return err
+				}
+			}
+			return tx.UpdateOutboxStatus(ctx, entry.ID, "CANCELLED", now)
 		}
 		if saga.StepState(step.State) != saga.StateOutboxHeld {
 			cancelled = true
 			return tx.UpdateOutboxStatus(ctx, entry.ID, "CANCELLED", now)
 		}
-		return nil
+		if err := tx.AcquireStepLease(ctx, entry.RunID, entry.StepSeq, w.cfg.WorkerID, now, now.Add(w.cfg.LeaseDuration)); err != nil {
+			return err
+		}
+		return w.coord.TransitionStepTx(ctx, tx, entry.RunID, entry.StepSeq, saga.StateExecuting, nil)
 	})
 	if err != nil {
 		return err
@@ -146,14 +161,13 @@ func (w *Worker) dispatchEntry(ctx context.Context, entry *ledger.OutboxEntry) e
 	if cancelled {
 		return nil
 	}
+	defer func() {
+		_ = w.coord.ReleaseLease(context.WithoutCancel(ctx), entry.RunID, entry.StepSeq, w.cfg.WorkerID)
+	}()
 
 	manifest, ok := w.manifests[step.ToolName]
 	if !ok {
-		return w.markFailed(ctx, entry.ID, entry.RunID, entry.StepSeq, fmt.Sprintf("missing manifest for %s", step.ToolName))
-	}
-
-	if err := w.coord.TransitionStep(ctx, entry.RunID, entry.StepSeq, saga.StateExecuting, nil); err != nil {
-		return err
+		return w.markFailed(ctx, entry.ID, entry.RunID, entry.StepSeq, fmt.Sprintf("missing manifest for %s", step.ToolName), true)
 	}
 
 	var input map[string]any
@@ -173,24 +187,43 @@ func (w *Worker) dispatchEntry(ctx context.Context, entry *ledger.OutboxEntry) e
 
 	res, execErr := w.runner.RunForward(ctx, manifest, tc)
 	if execErr != nil {
-		return w.markFailed(ctx, entry.ID, entry.RunID, entry.StepSeq, execErr.Error())
+		if !runner.IsProvenNonDispatchedError(execErr) {
+			return w.markUnknown(ctx, entry.ID, entry.RunID, entry.StepSeq, execErr.Error())
+		}
+		return w.markFailed(ctx, entry.ID, entry.RunID, entry.StepSeq, execErr.Error(), true)
 	}
 
 	outBytes, _ := json.Marshal(res.Extracted)
 	doneAt := w.nowFn()
 	return w.store.WithTx(ctx, func(tx ledger.Tx) error {
-		if err := tx.UpdateStepState(ctx, entry.RunID, entry.StepSeq, string(saga.StateCommitted), outBytes, doneAt); err != nil {
+		if err := w.coord.TransitionStepTx(ctx, tx, entry.RunID, entry.StepSeq, saga.StateCommitted, outBytes); err != nil {
 			return err
 		}
 		return tx.UpdateOutboxStatus(ctx, entry.ID, "DISPATCHED", doneAt)
 	})
 }
 
-func (w *Worker) markFailed(ctx context.Context, outboxID, runID string, stepSeq int, reason string) error {
+func (w *Worker) markFailed(ctx context.Context, outboxID, runID string, stepSeq int, reason string, provenNonDispatched bool) error {
 	now := w.nowFn()
-	errPayload, _ := json.Marshal(map[string]any{"error": reason})
+	errPayload, _ := json.Marshal(map[string]any{
+		"error":                 reason,
+		"proven_non_dispatched": provenNonDispatched,
+	})
 	return w.store.WithTx(ctx, func(tx ledger.Tx) error {
-		if err := tx.UpdateStepState(ctx, runID, stepSeq, string(saga.StateFailed), errPayload, now); err != nil {
+		if err := w.coord.TransitionStepTx(ctx, tx, runID, stepSeq, saga.StateFailed, errPayload); err != nil {
+			return err
+		}
+		return tx.UpdateOutboxStatus(ctx, outboxID, "CANCELLED", now)
+	})
+}
+
+func (w *Worker) markUnknown(ctx context.Context, outboxID, runID string, stepSeq int, reason string) error {
+	now := w.nowFn()
+	errPayload, _ := json.Marshal(map[string]any{
+		"error": reason,
+	})
+	return w.store.WithTx(ctx, func(tx ledger.Tx) error {
+		if err := w.coord.TransitionStepTx(ctx, tx, runID, stepSeq, saga.StateUnknown, errPayload); err != nil {
 			return err
 		}
 		return tx.UpdateOutboxStatus(ctx, outboxID, "CANCELLED", now)

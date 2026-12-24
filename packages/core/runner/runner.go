@@ -22,7 +22,25 @@ var (
 	ErrUnsupportedDriver = errors.New("runner: unsupported driver")
 	// ErrNonRetryable wraps terminal driver errors (e.g., HTTP 4xx other than 408/429).
 	ErrNonRetryable = errors.New("runner: non-retryable error")
+	// ErrIndeterminateOutcome signals a post-dispatch error (timeout, EOF, reset)
+	// where the remote mutation may or may not have committed.
+	ErrIndeterminateOutcome = errors.New("runner: indeterminate outcome")
 )
+
+// IsProvenNonDispatchedError reports whether err proves a mutation was never
+// executed by the target (as opposed to an indeterminate post-dispatch outcome).
+func IsProvenNonDispatchedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrIndeterminateOutcome) {
+		return false
+	}
+	return errors.Is(err, ErrNonRetryable) ||
+		errors.Is(err, ErrSSRFBlocked) ||
+		errors.Is(err, ErrSecretNotFound) ||
+		errors.Is(err, ErrUnsupportedDriver)
+}
 
 // ExecRequest carries the full context required to execute a single OCS operation phase.
 type ExecRequest struct {
@@ -172,7 +190,7 @@ func scrubErr(err error, secretVal string) error {
 	}
 	msg = string(audit.ScrubSecrets([]byte(msg)))
 	// Preserve sentinel errors for errors.Is checks while guaranteeing scrubbed text.
-	for _, s := range []error{ErrDriftDetected, ErrSSRFBlocked, ErrSecretNotFound, ErrUnsupportedDriver, ErrNonRetryable} {
+	for _, s := range []error{ErrDriftDetected, ErrSSRFBlocked, ErrSecretNotFound, ErrUnsupportedDriver, ErrNonRetryable, ErrIndeterminateOutcome} {
 		if errors.Is(err, s) {
 			return fmt.Errorf("%w: %s", s, msg)
 		}

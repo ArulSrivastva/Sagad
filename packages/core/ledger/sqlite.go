@@ -182,11 +182,15 @@ func (t *sqliteTx) CreateRun(ctx context.Context, r *Run) error {
 	if mode == "" {
 		mode = "live"
 	}
+	nextSeq := r.NextStepSeq
+	if nextSeq <= 0 {
+		nextSeq = 1
+	}
 	_, err := t.conn.ExecContext(
 		ctx,
-		`INSERT INTO runs (run_id, status, mode, policy_version, on_failure, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		r.RunID, r.Status, mode, r.PolicyVersion, r.OnFailure,
+		`INSERT INTO runs (run_id, status, mode, agent_id, next_step_seq, policy_version, on_failure, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.RunID, r.Status, mode, r.AgentID, nextSeq, r.PolicyVersion, r.OnFailure,
 		r.CreatedAt.UTC().UnixNano(), r.UpdatedAt.UTC().UnixNano(),
 	)
 	return mapSQLiteError(err)
@@ -197,10 +201,10 @@ func (t *sqliteTx) GetRun(ctx context.Context, runID string) (*Run, error) {
 	var createdNs, updatedNs int64
 	err := t.conn.QueryRowContext(
 		ctx,
-		`SELECT run_id, status, mode, policy_version, on_failure, created_at, updated_at
+		`SELECT run_id, status, mode, agent_id, next_step_seq, policy_version, on_failure, created_at, updated_at
 		 FROM runs WHERE run_id = ?`,
 		runID,
-	).Scan(&r.RunID, &r.Status, &r.Mode, &r.PolicyVersion, &r.OnFailure, &createdNs, &updatedNs)
+	).Scan(&r.RunID, &r.Status, &r.Mode, &r.AgentID, &r.NextStepSeq, &r.PolicyVersion, &r.OnFailure, &createdNs, &updatedNs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -224,13 +228,31 @@ func (t *sqliteTx) UpdateRunStatus(ctx context.Context, runID, status string, up
 	return requireRowsAffected(res)
 }
 
+func (t *sqliteTx) AllocateNextStepSeq(ctx context.Context, runID string, updatedAt time.Time) (int, error) {
+	var seq int
+	err := t.conn.QueryRowContext(
+		ctx,
+		`UPDATE runs SET next_step_seq = next_step_seq + 1, updated_at = ?
+		 WHERE run_id = ?
+		 RETURNING next_step_seq - 1`,
+		updatedAt.UTC().UnixNano(), runID,
+	).Scan(&seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, mapSQLiteError(err)
+	}
+	return seq, nil
+}
+
 func (t *sqliteTx) ListRuns(ctx context.Context, limit int) ([]*Run, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	rows, err := t.conn.QueryContext(
 		ctx,
-		`SELECT run_id, status, mode, policy_version, on_failure, created_at, updated_at
+		`SELECT run_id, status, mode, agent_id, next_step_seq, policy_version, on_failure, created_at, updated_at
 		 FROM runs ORDER BY created_at DESC LIMIT ?`,
 		limit,
 	)
@@ -242,7 +264,7 @@ func (t *sqliteTx) ListRuns(ctx context.Context, limit int) ([]*Run, error) {
 	for rows.Next() {
 		var r Run
 		var createdNs, updatedNs int64
-		if err := rows.Scan(&r.RunID, &r.Status, &r.Mode, &r.PolicyVersion, &r.OnFailure, &createdNs, &updatedNs); err != nil {
+		if err := rows.Scan(&r.RunID, &r.Status, &r.Mode, &r.AgentID, &r.NextStepSeq, &r.PolicyVersion, &r.OnFailure, &createdNs, &updatedNs); err != nil {
 			return nil, mapSQLiteError(err)
 		}
 		r.CreatedAt = time.Unix(0, createdNs).UTC()

@@ -152,8 +152,12 @@ spec:
     timeoutMs: 3000
     method: GET
     url: "%s/v1/customers/{{ .input.customer_id }}"
+    headers:
+      Idempotency-Key: "{{ .tx.forward_idempotency_key }}"
     extract:
       prior_balance: "$.balance"
+      ending_balance: "$.ending_balance"
+      applied: "$.applied"
   forward:
     timeoutMs: 3000
     method: POST
@@ -215,14 +219,23 @@ func TestChaosCrashRecoveryZeroDuplicateMutations(t *testing.T) {
 	applied := map[string]map[string]any{}
 	var stallNext atomic.Bool
 	hitCh := make(chan struct{}, 1)
+	commitDoneCh := make(chan struct{}, 1)
 
 	stripeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodGet {
 			mu.Lock()
 			bal := balance
+			key := r.Header.Get("Idempotency-Key")
+			cached, ok := applied[key]
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{"balance": bal})
+			resp := map[string]any{"balance": bal, "applied": ok, "ending_balance": bal}
+			if ok {
+				if eb, hasEB := cached["ending_balance"]; hasEB {
+					resp["ending_balance"] = eb
+				}
+			}
+			_ = json.NewEncoder(w).Encode(resp)
 			return
 		}
 		if stallNext.CompareAndSwap(true, false) {
@@ -245,6 +258,10 @@ func TestChaosCrashRecoveryZeroDuplicateMutations(t *testing.T) {
 		uniqueMutations++
 		resp := map[string]any{"id": fmt.Sprintf("cbtxn_%d", uniqueMutations), "ending_balance": balance}
 		applied[key] = resp
+		select {
+		case commitDoneCh <- struct{}{}:
+		default:
+		}
 		_ = json.NewEncoder(w).Encode(resp)
 	}))
 	defer stripeSrv.Close()
@@ -270,6 +287,10 @@ func TestChaosCrashRecoveryZeroDuplicateMutations(t *testing.T) {
 		case <-hitCh:
 		default:
 		}
+		select {
+		case <-commitDoneCh:
+		default:
+		}
 		stallNext.Store(true)
 
 		reqDone := make(chan struct{})
@@ -293,6 +314,12 @@ func TestChaosCrashRecoveryZeroDuplicateMutations(t *testing.T) {
 
 		proc.killAndWait()
 		<-reqDone
+		// Wait for the stalled mock Stripe mutation to finish writing before reconciliation.
+		select {
+		case <-commitDoneCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("iteration %d: stalled mock Stripe mutation never finished", i)
+		}
 
 		// Restart sagad on the exact same SQLite WAL DB and let lease reaper converge.
 		recovered := startDaemon(t, bin, dbPath, manifestsDir, agentTok, opTok, auditKey)
@@ -309,9 +336,10 @@ func TestChaosCrashRecoveryZeroDuplicateMutations(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 		}
 		if !converged {
+			lastDiff, lastErr := admin.GetRunDiff(opCtx, &gateway.GetRunDiffRequest{RunID: runID})
 			_ = cc.Close()
 			recovered.killAndWait()
-			t.Fatalf("iteration %d: run %s did not converge to COMMITTED", i, runID)
+			t.Fatalf("iteration %d: run %s did not converge to COMMITTED (diff=%+v err=%v)", i, runID, lastDiff, lastErr)
 		}
 
 		mu.Lock()
@@ -324,7 +352,7 @@ func TestChaosCrashRecoveryZeroDuplicateMutations(t *testing.T) {
 		}
 
 		// Roll back cleanly to 0 and verify HMAC audit chain.
-		rb, err := admin.RollbackRun(opCtx, &gateway.RollbackRunRequest{RunID: runID})
+		rb, err := admin.RollbackRun(opCtx, &gateway.RollbackRunRequest{RunID: runID, OperatorID: "chaos-operator", Reason: "chaos rollback"})
 		if err != nil || rb.Status != "COMPENSATED" {
 			_ = cc.Close()
 			recovered.killAndWait()
@@ -386,7 +414,7 @@ func TestChaosOutboxCancelUnderKill(t *testing.T) {
 	defer func() { _ = cc.Close() }()
 
 	opCtx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+opTok))
-	rb, err := admin.RollbackRun(opCtx, &gateway.RollbackRunRequest{RunID: "run_ob_chaos"})
+	rb, err := admin.RollbackRun(opCtx, &gateway.RollbackRunRequest{RunID: "run_ob_chaos", OperatorID: "chaos-operator", Reason: "chaos outbox cancel"})
 	if err != nil || rb.Status != "COMPENSATED" {
 		t.Fatalf("rollback failed: resp=%+v err=%v", rb, err)
 	}
@@ -453,7 +481,7 @@ func TestChaosConcurrentDriftToDLQ(t *testing.T) {
 	cc, admin := dialAdmin(t, proc.adminAddr)
 	defer func() { _ = cc.Close() }()
 	opCtx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+opTok))
-	rb, err := admin.RollbackRun(opCtx, &gateway.RollbackRunRequest{RunID: "run_drift_chaos"})
+	rb, err := admin.RollbackRun(opCtx, &gateway.RollbackRunRequest{RunID: "run_drift_chaos", OperatorID: "chaos-operator", Reason: "chaos drift check"})
 	if err != nil {
 		t.Fatalf("RollbackRun: %v", err)
 	}

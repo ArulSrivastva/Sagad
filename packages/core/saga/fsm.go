@@ -11,14 +11,15 @@ var ErrIllegalTransition = errors.New("saga: illegal state transition")
 // allowedTransitions encodes the complete deterministic step FSM.
 // Terminal states intentionally have empty outbound transition slices.
 var allowedTransitions = map[StepState][]StepState{
-	StatePending:      {StateDenied, StatePreSnapshot, StateAwaitingGate, StateOutboxHeld, StateExecuting},
+	StatePending:      {StateDenied, StatePreSnapshot, StateAwaitingGate, StateOutboxHeld, StateExecuting, StateFailed},
 	StatePreSnapshot:  {StateAwaitingGate, StateOutboxHeld, StateExecuting, StateFailed},
 	StateAwaitingGate: {StateRejected, StateOutboxHeld, StateExecuting},
 	StateOutboxHeld:   {StateCancelledInOutbox, StateExecuting},
-	StateExecuting:    {StateCommitted, StateFailed},
+	StateExecuting:    {StateCommitted, StateFailed, StateUnknown},
+	StateUnknown:      {StateCommitted, StateFailed, StateCompensating, StateCompensationFailedDLQ},
 	StateCommitted:    {StateCompensating, StateCompensationSkipped},
-	StateFailed:       {StateCompensating, StateCompensationSkipped},
-	StateCompensating: {StateCompensated, StateCompensationFailedDLQ},
+	StateFailed:       {StateCompensating, StateCompensationSkipped, StateUnknown},
+	StateCompensating: {StateCompensated, StateCompensationFailedDLQ, StateCompensating},
 
 	StateDenied:                {},
 	StateRejected:              {},

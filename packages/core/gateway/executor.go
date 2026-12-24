@@ -26,6 +26,8 @@ var (
 	ErrAwaitingGate = errors.New("AWAITING_GATE")
 )
 
+const defaultMaxCompAttempts = 3
+
 // GateError carries structured metadata for JSON-RPC -32003 responses.
 type GateError struct {
 	RunID    string `json:"run_id"`
@@ -43,6 +45,7 @@ func (e *GateError) Unwrap() error { return ErrAwaitingGate }
 // CallRequest represents a normalized agent tool call entering the gateway.
 type CallRequest struct {
 	RunID    string
+	AgentID  string
 	ToolName string
 	Input    map[string]any
 }
@@ -57,7 +60,8 @@ type CallResult struct {
 }
 
 // Executor coordinates policy checks, snapshots, live runner execution, outbox
-// queueing, commit-gate pauses, reverse-order rollback, and expired-lease reaping.
+// queueing, commit-gate pauses, reverse-order rollback, reconciliation, and
+// expired-lease reaping.
 type Executor struct {
 	store     ledger.LedgerStore
 	coord     *saga.Coordinator
@@ -92,8 +96,8 @@ func NewExecutor(
 	}
 	if gateSvc != nil {
 		gateSvc.OnApproved = e.executeApprovedStep
-		gateSvc.OnAutoRollback = func(ctx context.Context, runID string) error {
-			_, err := e.RollbackRun(ctx, runID)
+		gateSvc.OnAutoRollback = func(ctx context.Context, runID, operatorID, reason string) error {
+			_, err := e.RollbackRun(ctx, runID, operatorID, reason)
 			return err
 		}
 	}
@@ -108,14 +112,11 @@ func (e *Executor) WithLeaseTTL(ttl time.Duration) *Executor {
 	return e
 }
 
-// ExecuteToolCall runs one agent tool call through policy, preflight, and routing.
+// ExecuteToolCall runs one agent tool call through fence checks, agent binding,
+// atomic step_seq allocation, policy evaluation, preflight, and routing.
 func (e *Executor) ExecuteToolCall(ctx context.Context, req CallRequest) (*CallResult, error) {
 	if req.RunID == "" {
 		return nil, errors.New("gateway: run_id must not be empty")
-	}
-	stepSeq, err := e.ensureRunAndNextSeq(ctx, req.RunID)
-	if err != nil {
-		return nil, err
 	}
 
 	inputJSON, _ := json.Marshal(req.Input)
@@ -125,14 +126,18 @@ func (e *Executor) ExecuteToolCall(ctx context.Context, req CallRequest) (*CallR
 		Input:    req.Input,
 	})
 
+	rev := dec.Reversibility
+	if rev == "" {
+		rev = "unknown"
+	}
+
+	step, err := e.ensureRunCheckFenceAndRegisterStep(ctx, req.RunID, req.AgentID, req.ToolName, rev, inputJSON)
+	if err != nil {
+		return nil, err
+	}
+	stepSeq := step.StepSeq
+
 	if dec.Action == policy.ActionDeny {
-		rev := dec.Reversibility
-		if rev == "" {
-			rev = "unknown"
-		}
-		if _, err := e.coord.RegisterStep(ctx, req.RunID, stepSeq, req.ToolName, rev, inputJSON); err != nil {
-			return nil, err
-		}
 		denyPayload, _ := json.Marshal(map[string]any{"rule_id": dec.RuleID, "reason": dec.Reason})
 		if err := e.coord.TransitionStep(ctx, req.RunID, stepSeq, saga.StateDenied, denyPayload); err != nil {
 			return nil, err
@@ -141,11 +146,6 @@ func (e *Executor) ExecuteToolCall(ctx context.Context, req CallRequest) (*CallR
 	}
 
 	manifest := dec.Manifest
-	step, err := e.coord.RegisterStep(ctx, req.RunID, stepSeq, req.ToolName, dec.Reversibility, inputJSON)
-	if err != nil {
-		return nil, err
-	}
-
 	tc := runner.TemplateContext{
 		Input: req.Input,
 		Tx: runner.TxMeta{
@@ -157,14 +157,19 @@ func (e *Executor) ExecuteToolCall(ctx context.Context, req CallRequest) (*CallR
 		},
 	}
 
-	// Execute preflight snapshot when manifest declares one.
-	if manifest.Spec.Preflight != nil {
+	// Execute preflight snapshot when manifest declares a pre-forward preflight.
+	// Post-forward transaction-scoped probes (referencing .forward.) run during
+	// compensation / reconciliation instead of before forward output exists.
+	if manifest.Spec.Preflight != nil && !preflightNeedsForwardOutput(manifest.Spec.Preflight) {
 		if err := e.coord.TransitionStep(ctx, req.RunID, stepSeq, saga.StatePreSnapshot, nil); err != nil {
 			return nil, err
 		}
 		pre, err := e.runner.RunPreflight(ctx, manifest, tc)
 		if err != nil {
-			errBytes, _ := json.Marshal(map[string]any{"error": err.Error()})
+			errBytes, _ := json.Marshal(map[string]any{
+				"error":                 err.Error(),
+				"proven_non_dispatched": true,
+			})
 			_ = e.coord.TransitionStep(ctx, req.RunID, stepSeq, saga.StateFailed, errBytes)
 			return nil, err
 		}
@@ -212,7 +217,14 @@ func (e *Executor) ExecuteToolCall(ctx context.Context, req CallRequest) (*CallR
 		window := parseRecallWindow(manifest.Spec.RecallWindow)
 		now := e.nowFn()
 		if err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
-			if err := tx.UpdateStepState(ctx, req.RunID, stepSeq, string(saga.StateOutboxHeld), nil, now); err != nil {
+			run, txErr := tx.GetRun(ctx, req.RunID)
+			if txErr != nil {
+				return txErr
+			}
+			if saga.IsFencedRunStatus(saga.RunStatus(run.Status)) {
+				return fmt.Errorf("%w: run %s is in status %s", saga.ErrRunFenced, req.RunID, run.Status)
+			}
+			if err := e.coord.TransitionStepTx(ctx, tx, req.RunID, stepSeq, saga.StateOutboxHeld, nil); err != nil {
 				return err
 			}
 			return tx.EnqueueOutbox(ctx, &ledger.OutboxEntry{
@@ -237,6 +249,66 @@ func (e *Executor) ExecuteToolCall(ctx context.Context, req CallRequest) (*CallR
 	default: // ActionAllow
 		return e.executeForwardWithLease(ctx, manifest, step, tc)
 	}
+}
+
+func preflightNeedsForwardOutput(op *ocs.Operation) bool {
+	return len(referencedForwardKeys(op)) > 0
+}
+
+func referencedForwardKeys(op *ocs.Operation) []string {
+	if op == nil {
+		return nil
+	}
+	sources := []string{op.URL, op.BodyTemplate}
+	for _, v := range op.Headers {
+		sources = append(sources, v)
+	}
+	seen := make(map[string]bool)
+	var keys []string
+	for _, src := range sources {
+		rest := src
+		for {
+			idx := strings.Index(rest, ".forward.")
+			if idx < 0 {
+				break
+			}
+			rest = rest[idx+len(".forward."):]
+			end := 0
+			for end < len(rest) {
+				c := rest[end]
+				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
+					end++
+					continue
+				}
+				break
+			}
+			if end > 0 {
+				k := rest[:end]
+				if !seen[k] {
+					seen[k] = true
+					keys = append(keys, k)
+				}
+				rest = rest[end:]
+			}
+		}
+	}
+	return keys
+}
+
+func hasRequiredForwardKeys(op *ocs.Operation, fwd map[string]any) bool {
+	if len(fwd) == 0 {
+		return false
+	}
+	for _, k := range referencedForwardKeys(op) {
+		v, ok := fwd[k]
+		if !ok || v == nil {
+			return false
+		}
+		if s, isStr := v.(string); isStr && s == "" {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *Executor) executeApprovedStep(ctx context.Context, runID string, stepSeq int, _, _ string) error {
@@ -278,19 +350,42 @@ func (e *Executor) executeApprovedStep(ctx context.Context, runID string, stepSe
 }
 
 func (e *Executor) executeForwardWithLease(ctx context.Context, manifest *ocs.Manifest, step *ledger.Step, tc runner.TemplateContext) (*CallResult, error) {
-	if err := e.coord.AcquireLease(ctx, step.RunID, step.StepSeq, e.workerID, e.leaseTTL); err != nil {
+	now := e.nowFn()
+	if err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
+		run, txErr := tx.GetRun(ctx, step.RunID)
+		if txErr != nil {
+			return txErr
+		}
+		if saga.IsFencedRunStatus(saga.RunStatus(run.Status)) {
+			return fmt.Errorf("%w: run %s is in status %s", saga.ErrRunFenced, step.RunID, run.Status)
+		}
+		if err := tx.AcquireStepLease(ctx, step.RunID, step.StepSeq, e.workerID, now, now.Add(e.leaseTTL)); err != nil {
+			return err
+		}
+		current, txErr := tx.GetStep(ctx, step.RunID, step.StepSeq)
+		if txErr != nil {
+			return txErr
+		}
+		if saga.StepState(current.State) != saga.StateExecuting {
+			return e.coord.TransitionStepTx(ctx, tx, step.RunID, step.StepSeq, saga.StateExecuting, nil)
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	defer func() { _ = e.coord.ReleaseLease(context.WithoutCancel(ctx), step.RunID, step.StepSeq, e.workerID) }()
 
-	if saga.StepState(step.State) != saga.StateExecuting {
-		if err := e.coord.TransitionStep(ctx, step.RunID, step.StepSeq, saga.StateExecuting, nil); err != nil {
-			return nil, err
-		}
-	}
 	res, err := e.runner.RunForward(ctx, manifest, tc)
 	if err != nil {
-		errBytes, _ := json.Marshal(map[string]any{"error": err.Error()})
+		if !runner.IsProvenNonDispatchedError(err) {
+			errBytes, _ := json.Marshal(map[string]any{"error": err.Error()})
+			_ = e.coord.TransitionStep(ctx, step.RunID, step.StepSeq, saga.StateUnknown, errBytes)
+			return nil, err
+		}
+		errBytes, _ := json.Marshal(map[string]any{
+			"error":                 err.Error(),
+			"proven_non_dispatched": true,
+		})
 		_ = e.coord.TransitionStep(ctx, step.RunID, step.StepSeq, saga.StateFailed, errBytes)
 		return nil, err
 	}
@@ -306,107 +401,252 @@ func (e *Executor) executeForwardWithLease(ctx context.Context, manifest *ocs.Ma
 	}, nil
 }
 
-// RollbackRun unwinds a live run in strict reverse step_seq order.
-func (e *Executor) RollbackRun(ctx context.Context, runID string) (*RollbackRunResponse, error) {
+// ReconcileUnknownStep probes the target system to resolve an UNKNOWN (or indeterminate
+// EXECUTING/FAILED) step into COMMITTED, FAILED (proven non-dispatched), or
+// COMPENSATION_FAILED_DLQ if the outcome remains ambiguous.
+func (e *Executor) ReconcileUnknownStep(ctx context.Context, runID string, stepSeq int) (saga.StepState, error) {
+	var step *ledger.Step
+	var snap *ledger.PreSnapshot
+	if err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
+		var txErr error
+		step, txErr = tx.GetStep(ctx, runID, stepSeq)
+		if txErr != nil {
+			return txErr
+		}
+		snap, _ = tx.GetPreSnapshot(ctx, runID, stepSeq)
+		if saga.StepState(step.State) != saga.StateUnknown {
+			if err := e.coord.TransitionStepTx(ctx, tx, runID, stepSeq, saga.StateUnknown, step.OutputJSON); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return "", err
+	}
+
+	manifest, ok := e.manifests[step.ToolName]
+	if !ok || manifest.Spec.Preflight == nil {
+		return saga.StateCompensationFailedDLQ, e.routeUnknownToDLQ(ctx, step, "cannot reconcile unknown step without preflight probe")
+	}
+
+	var input, pre, fwd map[string]any
+	_ = json.Unmarshal(step.InputJSON, &input)
+	if snap != nil {
+		_ = json.Unmarshal(snap.PayloadJSON, &pre)
+	}
+	_ = json.Unmarshal(step.OutputJSON, &fwd)
+
+	// Post-forward probes require all referenced .forward.<key> fields to be present.
+	if preflightNeedsForwardOutput(manifest.Spec.Preflight) && !hasRequiredForwardKeys(manifest.Spec.Preflight, fwd) {
+		return saga.StateCompensationFailedDLQ, e.routeUnknownToDLQ(ctx, step, "unknown step lacks forward identifier for reconciliation")
+	}
+
+	tc := runner.TemplateContext{
+		Input:     input,
+		Preflight: pre,
+		Forward:   fwd,
+		Tx: runner.TxMeta{
+			RunID:                    step.RunID,
+			StepID:                   step.ID,
+			StepSeq:                  step.StepSeq,
+			ForwardIdempotencyKey:    step.ForwardIdempotencyKey,
+			CompensateIdempotencyKey: step.CompensateIdempotencyKey,
+		},
+	}
+
+	probeRes, probeErr := e.runner.RunPreflight(ctx, manifest, tc)
+	if probeErr != nil {
+		// Only an explicit HTTP 404 from a transaction-scoped lookup proves non-existence.
+		// Never treat template, network, or generic errors as proof of non-dispatch.
+		if preflightNeedsForwardOutput(manifest.Spec.Preflight) && strings.Contains(probeErr.Error(), "http 404 ") {
+			errBytes, _ := json.Marshal(map[string]any{
+				"reconciled":            true,
+				"proven_non_dispatched": true,
+				"probe_error":           probeErr.Error(),
+			})
+			if err := e.coord.TransitionStep(ctx, runID, stepSeq, saga.StateFailed, errBytes); err != nil {
+				return "", err
+			}
+			return saga.StateFailed, nil
+		}
+		return saga.StateCompensationFailedDLQ, e.routeUnknownToDLQ(ctx, step, fmt.Sprintf("reconciliation probe failed: %v", probeErr))
+	}
+
+	// If the probe returns an explicit applied/exists flag, trust it.
+	if applied, ok := probeRes.Extracted["applied"].(bool); ok {
+		if applied {
+			outBytes, _ := json.Marshal(probeRes.Extracted)
+			if err := e.coord.TransitionStep(ctx, runID, stepSeq, saga.StateCommitted, outBytes); err != nil {
+				return "", err
+			}
+			return saga.StateCommitted, nil
+		}
+		errBytes, _ := json.Marshal(map[string]any{
+			"reconciled":            true,
+			"proven_non_dispatched": true,
+		})
+		if err := e.coord.TransitionStep(ctx, runID, stepSeq, saga.StateFailed, errBytes); err != nil {
+			return "", err
+		}
+		return saga.StateFailed, nil
+	}
+
+	// Otherwise, if a transaction-scoped probe succeeded, the effect exists on the target.
+	if preflightNeedsForwardOutput(manifest.Spec.Preflight) && len(probeRes.Extracted) > 0 {
+		merged := make(map[string]any, len(fwd)+len(probeRes.Extracted))
+		for k, v := range fwd {
+			merged[k] = v
+		}
+		for k, v := range probeRes.Extracted {
+			merged[k] = v
+		}
+		outBytes, _ := json.Marshal(merged)
+		if err := e.coord.TransitionStep(ctx, runID, stepSeq, saga.StateCommitted, outBytes); err != nil {
+			return "", err
+		}
+		return saga.StateCommitted, nil
+	}
+
+	return saga.StateCompensationFailedDLQ, e.routeUnknownToDLQ(ctx, step, "reconciliation probe result was ambiguous")
+}
+
+func (e *Executor) routeUnknownToDLQ(ctx context.Context, step *ledger.Step, detail string) error {
+	now := e.nowFn()
+	errJSON, _ := json.Marshal(map[string]any{"error": detail})
+	return e.store.WithTx(ctx, func(tx ledger.Tx) error {
+		dlqID := fmt.Sprintf("%s:%d:dlq", step.RunID, step.StepSeq)
+		if _, err := tx.GetDLQEntry(ctx, dlqID); errors.Is(err, ledger.ErrNotFound) {
+			if err := tx.CreateDLQEntry(ctx, &ledger.DLQEntry{
+				ID:                dlqID,
+				RunID:             step.RunID,
+				StepSeq:           step.StepSeq,
+				Reason:            "unknown_outcome_unresolved",
+				ExpectedStateJSON: step.OutputJSON,
+				ErrorDetail:       detail,
+				CreatedAt:         now,
+			}); err != nil {
+				return err
+			}
+		}
+		return e.coord.TransitionStepTx(ctx, tx, step.RunID, step.StepSeq, saga.StateCompensationFailedDLQ, errJSON)
+	})
+}
+
+// RollbackRun atomically fences the run in ROLLING_BACK, unwinds every step in
+// strict reverse step_seq order using an exhaustive plan, and only reports
+// COMPENSATED when zero residual effects remain.
+func (e *Executor) RollbackRun(ctx context.Context, runID, operatorID, reason string) (*RollbackRunResponse, error) {
+	if strings.TrimSpace(operatorID) == "" {
+		return nil, saga.ErrOperatorIDRequired
+	}
+	fencePayload, _ := json.Marshal(map[string]any{
+		"operator_id": operatorID,
+		"reason":      reason,
+	})
+
+	var alreadyTerminalStatus string
+	if err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
+		run, err := tx.GetRun(ctx, runID)
+		if err != nil {
+			return err
+		}
+		if saga.IsTerminalRunStatus(saga.RunStatus(run.Status)) {
+			alreadyTerminalStatus = run.Status
+			return nil
+		}
+		if saga.RunStatus(run.Status) != saga.RunRollingBack {
+			return e.coord.UpdateRunStatusTx(ctx, tx, runID, saga.RunRollingBack, fencePayload)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if alreadyTerminalStatus != "" {
+		return &RollbackRunResponse{RunID: runID, Status: alreadyTerminalStatus}, nil
+	}
+
 	plan, err := e.coord.BuildRollbackPlan(ctx, runID)
 	if err != nil {
 		return nil, err
 	}
+
 	now := e.nowFn()
-	resp := &RollbackRunResponse{RunID: runID, Status: string(saga.RunCompensated)}
+	resp := &RollbackRunResponse{RunID: runID}
 
 	for _, action := range plan {
 		switch action.Action {
+		case saga.ActionAbortPending, saga.ActionAbortPreSnapshot:
+			abortPayload, _ := json.Marshal(map[string]any{
+				"operator_id":           operatorID,
+				"reason":                "run_rolling_back",
+				"proven_non_dispatched": true,
+			})
+			if err := e.coord.TransitionStep(ctx, runID, action.StepSeq, saga.StateFailed, abortPayload); err != nil {
+				return nil, err
+			}
+
+		case saga.ActionRejectGate:
+			rejectPayload, _ := json.Marshal(map[string]any{
+				"operator_id": operatorID,
+				"reason":      "run_rolling_back",
+				"decision":    "reject",
+			})
+			if err := e.coord.TransitionStep(ctx, runID, action.StepSeq, saga.StateRejected, rejectPayload); err != nil {
+				return nil, err
+			}
+
 		case saga.ActionCancelOutbox:
 			if err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
-				_, err := tx.CancelRunOutbox(ctx, runID, now)
-				return err
+				if _, err := tx.CancelRunOutbox(ctx, runID, now); err != nil {
+					return err
+				}
+				return e.coord.TransitionStepTx(ctx, tx, runID, action.StepSeq, saga.StateCancelledInOutbox, fencePayload)
 			}); err != nil {
 				return nil, err
 			}
-			if err := e.coord.TransitionStep(ctx, runID, action.StepSeq, saga.StateCancelledInOutbox, nil); err != nil {
-				return nil, err
-			}
 
-		case saga.ActionCompensate:
-			var step *ledger.Step
-			var snap *ledger.PreSnapshot
-			if err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
-				var txErr error
-				step, txErr = tx.GetStep(ctx, runID, action.StepSeq)
-				if txErr != nil {
-					return txErr
-				}
-				snap, _ = tx.GetPreSnapshot(ctx, runID, action.StepSeq)
-				return nil
-			}); err != nil {
-				return nil, err
-			}
-			manifest := e.manifests[action.ToolName]
-			if err := e.coord.AcquireLease(ctx, runID, action.StepSeq, e.workerID, e.leaseTTL); err != nil {
-				return nil, err
-			}
-			if err := e.coord.TransitionStep(ctx, runID, action.StepSeq, saga.StateCompensating, step.OutputJSON); err != nil {
-				_ = e.coord.ReleaseLease(context.WithoutCancel(ctx), runID, action.StepSeq, e.workerID)
-				return nil, err
-			}
-
-			var input, pre, fwd map[string]any
-			_ = json.Unmarshal(step.InputJSON, &input)
-			if snap != nil {
-				_ = json.Unmarshal(snap.PayloadJSON, &pre)
-			}
-			_ = json.Unmarshal(step.OutputJSON, &fwd)
-			tc := runner.TemplateContext{
-				Input:     input,
-				Preflight: pre,
-				Forward:   fwd,
-				Tx: runner.TxMeta{
-					RunID:                    step.RunID,
-					StepID:                   step.ID,
-					StepSeq:                  step.StepSeq,
-					ForwardIdempotencyKey:    step.ForwardIdempotencyKey,
-					CompensateIdempotencyKey: step.CompensateIdempotencyKey,
-				},
-			}
-
-			compRes, compErr := e.runner.RunCompensate(ctx, manifest, tc)
-			_ = e.coord.ReleaseLease(context.WithoutCancel(ctx), runID, action.StepSeq, e.workerID)
-			if compErr != nil {
-				dlqReason := "compensation_failed"
-				if errors.Is(compErr, runner.ErrDriftDetected) {
-					dlqReason = "drift_detected"
-				}
-				errJSON, _ := json.Marshal(map[string]any{"error": compErr.Error()})
-				if err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
-					return tx.CreateDLQEntry(ctx, &ledger.DLQEntry{
-						ID:                fmt.Sprintf("%s:%d:dlq", runID, action.StepSeq),
-						RunID:             runID,
-						StepSeq:           action.StepSeq,
-						Reason:            dlqReason,
-						ExpectedStateJSON: step.OutputJSON,
-						ErrorDetail:       compErr.Error(),
-						CreatedAt:         now,
-					})
-				}); err != nil {
-					return nil, err
-				}
-				_ = e.coord.TransitionStep(ctx, runID, action.StepSeq, saga.StateCompensationFailedDLQ, errJSON)
-				resp.DlqCount++
-				resp.Status = string(saga.RunPartiallyCompensated)
+		case saga.ActionReconcileUnknown:
+			if action.State == saga.StateExecuting && !e.waitForStepLeaseRelease(ctx, runID, action.StepSeq, 500*time.Millisecond) {
+				// Another worker still holds an active execution lease; do not reconcile prematurely.
 				continue
 			}
-			outBytes, _ := json.Marshal(compRes.Extracted)
-			if err := e.coord.TransitionStep(ctx, runID, action.StepSeq, saga.StateCompensated, outBytes); err != nil {
+			resolvedState, recErr := e.ReconcileUnknownStep(ctx, runID, action.StepSeq)
+			if recErr != nil {
+				resp.DlqCount++
+				continue
+			}
+			switch resolvedState {
+			case saga.StateCommitted:
+				switch action.Reversibility {
+				case "reversible":
+					if err := e.compensateStep(ctx, runID, action.StepSeq, action.ToolName, operatorID, resp); err != nil {
+						return nil, err
+					}
+				case "irreversible":
+					resp.Warnings = append(resp.Warnings, fmt.Sprintf("step %d (%s): %s", action.StepSeq, action.ToolName, saga.WarningUnreversibleExposure))
+					if err := e.coord.TransitionStep(ctx, runID, action.StepSeq, saga.StateCompensationSkipped, nil); err != nil {
+						return nil, err
+					}
+				default:
+					if err := e.coord.TransitionStep(ctx, runID, action.StepSeq, saga.StateCompensationSkipped, nil); err != nil {
+						return nil, err
+					}
+				}
+			case saga.StateCompensationFailedDLQ:
+				resp.DlqCount++
+			}
+
+		case saga.ActionCompensate, saga.ActionRetryCompensate:
+			if err := e.compensateStep(ctx, runID, action.StepSeq, action.ToolName, operatorID, resp); err != nil {
 				return nil, err
 			}
 
 		case saga.ActionSkipWithWarning:
 			resp.Warnings = append(resp.Warnings, fmt.Sprintf("step %d (%s): %s", action.StepSeq, action.ToolName, action.Warning))
-			resp.Status = string(saga.RunPartiallyCompensated)
 			if err := e.coord.TransitionStep(ctx, runID, action.StepSeq, saga.StateCompensationSkipped, nil); err != nil {
 				return nil, err
 			}
+
 		case saga.ActionSkip:
 			if err := e.coord.TransitionStep(ctx, runID, action.StepSeq, saga.StateCompensationSkipped, nil); err != nil {
 				return nil, err
@@ -414,80 +654,278 @@ func (e *Executor) RollbackRun(ctx context.Context, runID string) (*RollbackRunR
 		}
 	}
 
-	_ = e.store.WithTx(ctx, func(tx ledger.Tx) error {
-		return tx.UpdateRunStatus(ctx, runID, resp.Status, now)
+	// Hard run-status invariant: re-read every step in the run and set COMPENSATED
+	// ONLY when zero residual effects or unresolved states remain.
+	finalStatus, dlqCount, err := e.computeFinalRollbackStatus(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	resp.Status = string(finalStatus)
+	resp.DlqCount = clampInt32(dlqCount)
+
+	finalPayload, _ := json.Marshal(map[string]any{
+		"operator_id": operatorID,
+		"reason":      reason,
+		"dlq_count":   dlqCount,
 	})
+	if err := e.coord.UpdateRunStatus(ctx, runID, finalStatus, finalPayload); err != nil {
+		return nil, err
+	}
 	return resp, nil
 }
 
-// ReapExpiredLeases finds crashed EXECUTING/COMPENSATING steps with expired leases
-// and safely retries them using their deterministic idempotency keys.
+func (e *Executor) waitForStepLeaseRelease(ctx context.Context, runID string, stepSeq int, maxWait time.Duration) bool {
+	deadline := time.Now().Add(maxWait)
+	for {
+		var leaseLive bool
+		err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
+			step, txErr := tx.GetStep(ctx, runID, stepSeq)
+			if txErr != nil {
+				return txErr
+			}
+			if step.LeaseOwner != "" && step.LeaseExpiresAt != nil && step.LeaseExpiresAt.After(e.nowFn()) {
+				leaseLive = true
+			}
+			return nil
+		})
+		if err != nil {
+			return false
+		}
+		if !leaseLive {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
+}
+
+func (e *Executor) compensateStep(ctx context.Context, runID string, stepSeq int, toolName, operatorID string, resp *RollbackRunResponse) error {
+	var step *ledger.Step
+	var snap *ledger.PreSnapshot
+	if err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
+		var txErr error
+		step, txErr = tx.GetStep(ctx, runID, stepSeq)
+		if txErr != nil {
+			return txErr
+		}
+		snap, _ = tx.GetPreSnapshot(ctx, runID, stepSeq)
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	manifest, ok := e.manifests[toolName]
+	if !ok {
+		return e.recordCompensationDLQ(ctx, step, "missing_manifest", fmt.Sprintf("missing manifest %s", toolName))
+	}
+
+	now := e.nowFn()
+	if err := e.coord.AcquireLease(ctx, runID, stepSeq, e.workerID, e.leaseTTL); err != nil {
+		return err
+	}
+	defer func() { _ = e.coord.ReleaseLease(context.WithoutCancel(ctx), runID, stepSeq, e.workerID) }()
+
+	if err := e.coord.TransitionStep(ctx, runID, stepSeq, saga.StateCompensating, step.OutputJSON); err != nil {
+		return err
+	}
+
+	var input, pre, fwd map[string]any
+	_ = json.Unmarshal(step.InputJSON, &input)
+	if snap != nil {
+		_ = json.Unmarshal(snap.PayloadJSON, &pre)
+	}
+	_ = json.Unmarshal(step.OutputJSON, &fwd)
+	tc := runner.TemplateContext{
+		Input:     input,
+		Preflight: pre,
+		Forward:   fwd,
+		Tx: runner.TxMeta{
+			RunID:                    step.RunID,
+			StepID:                   step.ID,
+			StepSeq:                  step.StepSeq,
+			ForwardIdempotencyKey:    step.ForwardIdempotencyKey,
+			CompensateIdempotencyKey: step.CompensateIdempotencyKey,
+		},
+	}
+
+	compRes, compErr := e.runner.RunCompensate(ctx, manifest, tc)
+	if compErr != nil {
+		dlqReason := "compensation_failed"
+		if errors.Is(compErr, runner.ErrDriftDetected) {
+			dlqReason = "drift_detected"
+		}
+		if err := e.recordCompensationDLQ(ctx, step, dlqReason, compErr.Error()); err != nil {
+			return err
+		}
+		if resp != nil {
+			resp.DlqCount++
+		}
+		return nil
+	}
+
+	outMap := make(map[string]any, len(compRes.Extracted)+1)
+	for k, v := range compRes.Extracted {
+		outMap[k] = v
+	}
+	if operatorID != "" {
+		outMap["operator_id"] = operatorID
+	}
+	_ = now
+	outBytes, _ := json.Marshal(outMap)
+	return e.coord.TransitionStep(ctx, runID, stepSeq, saga.StateCompensated, outBytes)
+}
+
+func (e *Executor) recordCompensationDLQ(ctx context.Context, step *ledger.Step, dlqReason, errDetail string) error {
+	now := e.nowFn()
+	errJSON, _ := json.Marshal(map[string]any{"error": errDetail, "reason": dlqReason})
+	return e.store.WithTx(ctx, func(tx ledger.Tx) error {
+		dlqID := fmt.Sprintf("%s:%d:dlq", step.RunID, step.StepSeq)
+		if _, err := tx.GetDLQEntry(ctx, dlqID); errors.Is(err, ledger.ErrNotFound) {
+			if err := tx.CreateDLQEntry(ctx, &ledger.DLQEntry{
+				ID:                dlqID,
+				RunID:             step.RunID,
+				StepSeq:           step.StepSeq,
+				Reason:            dlqReason,
+				ExpectedStateJSON: step.OutputJSON,
+				ErrorDetail:       errDetail,
+				CreatedAt:         now,
+			}); err != nil {
+				return err
+			}
+		}
+		return e.coord.TransitionStepTx(ctx, tx, step.RunID, step.StepSeq, saga.StateCompensationFailedDLQ, errJSON)
+	})
+}
+
+func (e *Executor) computeFinalRollbackStatus(ctx context.Context, runID string) (saga.RunStatus, int, error) {
+	var steps []*ledger.Step
+	if err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
+		var err error
+		steps, err = tx.ListSteps(ctx, runID)
+		return err
+	}); err != nil {
+		return "", 0, err
+	}
+	allClean := true
+	dlqCount := 0
+	for _, s := range steps {
+		switch saga.StepState(s.State) {
+		case saga.StateDenied, saga.StateRejected, saga.StateCancelledInOutbox, saga.StateCompensated:
+			// Clean terminal state.
+		case saga.StateCompensationSkipped:
+			if s.Reversibility != "read_only" {
+				allClean = false
+			}
+		case saga.StateFailed:
+			if !saga.IsProvenNonDispatched(s.OutputJSON) {
+				allClean = false
+			}
+		case saga.StateCompensationFailedDLQ:
+			allClean = false
+			dlqCount++
+		default:
+			allClean = false
+		}
+	}
+	if allClean {
+		return saga.RunCompensated, dlqCount, nil
+	}
+	return saga.RunPartiallyCompensated, dlqCount, nil
+}
+
+// ReapExpiredLeases finds crashed EXECUTING and stuck COMPENSATING steps with
+// expired leases. EXECUTING steps transition to UNKNOWN and reconcile against the
+// target; COMPENSATING steps retry with compensate_idempotency_key up to maxAttempts
+// before routing to COMPENSATION_FAILED_DLQ.
 func (e *Executor) ReapExpiredLeases(ctx context.Context) error {
 	expired, err := e.coord.FindExpiredLeases(ctx, []saga.StepState{saga.StateExecuting, saga.StateCompensating}, 10)
 	if err != nil {
 		return err
 	}
 	for _, s := range expired {
-		manifest, ok := e.manifests[s.ToolName]
-		if !ok {
-			continue
-		}
-		var input, pre map[string]any
-		_ = json.Unmarshal(s.InputJSON, &input)
-		var snap *ledger.PreSnapshot
-		_ = e.store.WithTx(ctx, func(tx ledger.Tx) error {
-			snap, _ = tx.GetPreSnapshot(ctx, s.RunID, s.StepSeq)
-			return nil
-		})
-		if snap != nil {
-			_ = json.Unmarshal(snap.PayloadJSON, &pre)
-		}
-		tc := runner.TemplateContext{
-			Input:     input,
-			Preflight: pre,
-			Tx: runner.TxMeta{
-				RunID:                    s.RunID,
-				StepID:                   s.ID,
-				StepSeq:                  s.StepSeq,
-				ForwardIdempotencyKey:    s.ForwardIdempotencyKey,
-				CompensateIdempotencyKey: s.CompensateIdempotencyKey,
-			},
-		}
-		if saga.StepState(s.State) == saga.StateExecuting {
-			_, _ = e.executeForwardWithLease(ctx, manifest, s, tc)
+		switch saga.StepState(s.State) {
+		case saga.StateExecuting:
+			if err := e.coord.AcquireLease(ctx, s.RunID, s.StepSeq, e.workerID, e.leaseTTL); err != nil {
+				continue
+			}
+			_, _ = e.ReconcileUnknownStep(ctx, s.RunID, s.StepSeq)
+			_ = e.coord.ReleaseLease(context.WithoutCancel(ctx), s.RunID, s.StepSeq, e.workerID)
+
+		case saga.StateCompensating:
+			attempts := readCompAttempts(s.OutputJSON) + 1
+			maxAttempts := defaultMaxCompAttempts
+			if m, ok := e.manifests[s.ToolName]; ok && m.Spec.RetryPolicy != nil && m.Spec.RetryPolicy.MaxAttempts > 0 {
+				maxAttempts = m.Spec.RetryPolicy.MaxAttempts
+			}
+			if attempts > maxAttempts {
+				_ = e.recordCompensationDLQ(ctx, s, "compensation_max_attempts", fmt.Sprintf("stuck in COMPENSATING after %d attempts", attempts-1))
+				continue
+			}
+			s.OutputJSON = writeCompAttempts(s.OutputJSON, attempts)
+			_ = e.compensateStep(ctx, s.RunID, s.StepSeq, s.ToolName, "reaper", nil)
 		}
 	}
 	return nil
 }
 
-func (e *Executor) ensureRunAndNextSeq(ctx context.Context, runID string) (int, error) {
-	var nextSeq int
+func readCompAttempts(raw []byte) int {
+	if len(raw) == 0 {
+		return 0
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return 0
+	}
+	if v, ok := m["comp_attempts"].(float64); ok {
+		return int(v)
+	}
+	return 0
+}
+
+func writeCompAttempts(raw []byte, attempts int) []byte {
+	m := map[string]any{}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &m)
+	}
+	m["comp_attempts"] = attempts
+	b, _ := json.Marshal(m)
+	return b
+}
+
+func (e *Executor) ensureRunCheckFenceAndRegisterStep(ctx context.Context, runID, agentID, toolName, reversibility string, inputJSON []byte) (*ledger.Step, error) {
+	var step *ledger.Step
 	err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
-		_, err := tx.GetRun(ctx, runID)
+		run, err := tx.GetRun(ctx, runID)
 		if errors.Is(err, ledger.ErrNotFound) {
-			now := e.nowFn()
-			if err := tx.CreateRun(ctx, &ledger.Run{
-				RunID:         runID,
-				Status:        string(saga.RunRunning),
-				Mode:          "live",
-				PolicyVersion: e.policyEng.PolicyVersion(),
-				OnFailure:     "auto_rollback",
-				CreatedAt:     now,
-				UpdatedAt:     now,
-			}); err != nil {
+			if err := e.coord.StartRunWithAgentTx(ctx, tx, runID, agentID, "live", e.policyEng.PolicyVersion(), "auto_rollback"); err != nil {
 				return err
 			}
 		} else if err != nil {
 			return err
+		} else {
+			if run.AgentID != "" && agentID != "" && run.AgentID != agentID {
+				return fmt.Errorf("%w: run %s owned by %s", saga.ErrRunOwnerMismatch, runID, run.AgentID)
+			}
+			if saga.IsFencedRunStatus(saga.RunStatus(run.Status)) {
+				return fmt.Errorf("%w: run %s is in status %s", saga.ErrRunFenced, runID, run.Status)
+			}
 		}
-		steps, err := tx.ListSteps(ctx, runID)
+		seq, err := tx.AllocateNextStepSeq(ctx, runID, e.nowFn())
 		if err != nil {
 			return err
 		}
-		nextSeq = len(steps) + 1
-		return nil
+		step, err = e.coord.RegisterStepTx(ctx, tx, runID, seq, toolName, reversibility, inputJSON)
+		return err
 	})
-	return nextSeq, err
+	return step, err
 }
 
 func parseRecallWindow(raw string) time.Duration {

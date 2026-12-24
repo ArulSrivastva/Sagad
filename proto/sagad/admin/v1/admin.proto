@@ -51,7 +51,11 @@ message StepDecisionRequest {
 }
 message StepDecisionResponse { bool ok = 1; string message = 2; }
 
-message RollbackRunRequest { string run_id = 1; }
+message RollbackRunRequest {
+  string run_id = 1;
+  string operator_id = 2;
+  string reason = 3;
+}
 message RollbackRunResponse {
   string run_id = 1;
   string status = 2;
@@ -79,6 +83,7 @@ message RetryDLQStepResponse { bool ok = 1; string state = 2; }
 message ResolveDLQEntryRequest {
   string dlq_id = 1;
   string note = 2;
+  string operator_id = 3;
 }
 message ResolveDLQEntryResponse { bool ok = 1; }
 
