@@ -74,21 +74,6 @@ func (o *StateOverlay) CompareAndSwap(key, field string, expected, next any) boo
 	return true
 }
 
-// Snapshot returns a deep copy of the current overlay state.
-func (o *StateOverlay) Snapshot() map[string]map[string]any {
-	o.mu.RLock()
-	defer o.mu.RUnlock()
-	out := make(map[string]map[string]any, len(o.current))
-	for k, fields := range o.current {
-		cp := make(map[string]any, len(fields))
-		for f, v := range fields {
-			cp[f] = cloneValue(v)
-		}
-		out[k] = cp
-	}
-	return out
-}
-
 // Diff returns deterministically sorted entries where current differs from base.
 func (o *StateOverlay) Diff() []OverlayDiffEntry {
 	o.mu.RLock()
