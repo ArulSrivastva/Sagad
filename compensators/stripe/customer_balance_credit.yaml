@@ -35,10 +35,11 @@ spec:
   preflight:
     timeoutMs: 3000
     method: GET
-    url: "https://api.stripe.com/v1/customers/{{ .input.customer_id }}/balance_transactions/{{ .forward.balance_txn_id }}"
+    url: "https://api.stripe.com/v1/customers/{{ .input.customer_id }}/balance_transactions?sagad_forward_key={{ urlquery .tx.forward_idempotency_key }}"
     headers:
       Authorization: "Bearer {{ .secret.value }}"
     extract:
+      applied: "$.applied"
       txn_id: "$.id"
       reversed: "$.metadata.reversed"
   forward:

@@ -15,6 +15,7 @@ func TestExhaustiveFSMMatrix(t *testing.T) {
 			saga.StateAwaitingGate: true,
 			saga.StateOutboxHeld:   true,
 			saga.StateExecuting:    true,
+			saga.StateFailed:       true,
 		},
 		saga.StatePreSnapshot: {
 			saga.StateAwaitingGate: true,

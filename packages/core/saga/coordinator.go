@@ -38,6 +38,7 @@ type RollbackActionType string
 const (
 	ActionCancelOutbox     RollbackActionType = "CANCEL_OUTBOX"
 	ActionRejectGate       RollbackActionType = "REJECT_GATE"
+	ActionAbortPending     RollbackActionType = "ABORT_PENDING"
 	ActionAbortPreSnapshot RollbackActionType = "ABORT_PRE_SNAPSHOT"
 	ActionReconcileUnknown RollbackActionType = "RECONCILE_UNKNOWN"
 	ActionRetryCompensate  RollbackActionType = "RETRY_COMPENSATE"
@@ -289,10 +290,19 @@ func (c *Coordinator) BuildRollbackPlan(ctx context.Context, runID string) ([]Ro
 		s := steps[i]
 		state := StepState(s.State)
 		switch state {
-		case StatePending, StateDenied, StateRejected, StateCancelledInOutbox, StateCompensated, StateCompensationSkipped, StateCompensationFailedDLQ:
+		case StateDenied, StateRejected, StateCancelledInOutbox, StateCompensated, StateCompensationSkipped, StateCompensationFailedDLQ:
 			// No rollback action to dispatch. StateCompensationFailedDLQ remains unresolved
 			// so the run-status invariant prevents reporting COMPENSATED.
 			continue
+
+		case StatePending:
+			plan = append(plan, RollbackAction{
+				StepSeq:       s.StepSeq,
+				ToolName:      s.ToolName,
+				Reversibility: s.Reversibility,
+				State:         state,
+				Action:        ActionAbortPending,
+			})
 
 		case StatePreSnapshot:
 			plan = append(plan, RollbackAction{

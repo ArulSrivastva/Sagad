@@ -85,6 +85,7 @@ func (s *mockState) handler() http.Handler {
 	})
 	mux.HandleFunc("GET /status", s.handleStatus)
 	mux.HandleFunc("GET /v1/customers/{id}", s.handleGetCustomer)
+	mux.HandleFunc("GET /v1/customers/{id}/balance_transactions", s.handleLookupBalanceTxn)
 	mux.HandleFunc("GET /v1/customers/{id}/balance_transactions/{txn_id}", s.handleGetBalanceTxn)
 	mux.HandleFunc("POST /v1/customers/{id}/balance_transactions", s.handleBalanceTxn)
 	mux.HandleFunc("GET /v1/charges/{id}", s.handleGetCharge)
@@ -104,6 +105,29 @@ func (s *mockState) handleGetCustomer(w http.ResponseWriter, r *http.Request) {
 		s.customers[id] = c
 	}
 	writeJSON(w, http.StatusOK, c)
+}
+
+func (s *mockState) handleLookupBalanceTxn(w http.ResponseWriter, r *http.Request) {
+	custID := r.PathValue("id")
+	fwdKey := strings.TrimSpace(r.URL.Query().Get("sagad_forward_key"))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, t := range s.balanceTxns {
+		if t.CustomerID == custID && fwdKey != "" && t.Metadata["sagad_forward_key"] == fwdKey {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"applied":        true,
+				"id":             t.ID,
+				"amount":         t.Amount,
+				"ending_balance": t.EndingBalance,
+				"metadata":       t.Metadata,
+			})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"applied":  false,
+		"metadata": map[string]string{"reversed": "false"},
+	})
 }
 
 func (s *mockState) handleGetBalanceTxn(w http.ResponseWriter, r *http.Request) {

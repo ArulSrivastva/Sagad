@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -152,17 +151,40 @@ func (w *fakeWorld) startServer(t *testing.T) *httptest.Server {
 	return srv
 }
 
+type splitMix64 struct {
+	state uint64
+}
+
+func (r *splitMix64) next() uint64 {
+	r.state += 0x9e3779b97f4a7c15
+	z := r.state
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
+}
+
+func (r *splitMix64) intn(n int) int {
+	if n <= 1 {
+		return 0
+	}
+	v := r.next() & 0x7fffffff
+	return int(v) % n
+}
+
 func runInvariantSuite(t *testing.T, newStore func(t *testing.T) ledger.LedgerStore) {
 	t.Helper()
-	seed := time.Now().UnixNano()
+	var seed uint64
+	if now := time.Now().UnixNano(); now > 0 {
+		seed = uint64(now)
+	}
 	if raw := os.Getenv("SAGAD_FUZZ_SEED"); raw != "" {
-		parsed, err := strconv.ParseInt(raw, 10, 64)
+		parsed, err := strconv.ParseUint(raw, 10, 64)
 		if err != nil {
 			t.Fatalf("invalid SAGAD_FUZZ_SEED %q: %v", raw, err)
 		}
 		seed = parsed
 	}
-	rng := rand.New(rand.NewSource(seed))
+	rng := &splitMix64{state: seed}
 	t.Logf("SAGAD_FUZZ_SEED=%d", seed)
 
 	signingKey := []byte(strings.Repeat("k", 32))
@@ -241,7 +263,7 @@ func runInvariantSuite(t *testing.T, newStore func(t *testing.T) ledger.LedgerSt
 				{ID: "delay_webhook", Tool: "webhook.email", Action: policy.ActionDelayOutbox},
 			},
 		}
-		if rng.Intn(4) == 0 {
+		if rng.intn(4) == 0 {
 			polCfg.Rules[0].Action = policy.ActionGateApproval
 		}
 		pe, err := policy.NewEngine(polCfg, manifests)
@@ -254,18 +276,18 @@ func runInvariantSuite(t *testing.T, newStore func(t *testing.T) ledger.LedgerSt
 		gateSvc := gate.NewService(gate.Config{}, store, coord)
 		exec := gateway.NewExecutor(store, coord, pe, r, gateSvc, manifests)
 
-		runID := fmt.Sprintf("inv_run_%d", i)
+		runID := fmt.Sprintf("inv_%d_%d", seed, i)
 		ownerAgent := "agent_owner"
-		stepsN := 2 + rng.Intn(4)
-		injectDrop := rng.Intn(4) == 0
-		injectHijack := rng.Intn(3) == 0
-		injectBgTraffic := rng.Intn(2) == 0
+		stepsN := 2 + rng.intn(4)
+		injectDrop := rng.intn(4) == 0
+		injectHijack := rng.intn(3) == 0
+		injectBgTraffic := rng.intn(2) == 0
 
 		var wg sync.WaitGroup
 		for s := 0; s < stepsN; s++ {
 			wg.Add(1)
-			useWebhook := rng.Intn(3) == 0
-			amt := 10 + rng.Intn(90)
+			useWebhook := rng.intn(3) == 0
+			amt := 10 + rng.intn(90)
 			go func(idx int, wh bool, amount int) {
 				defer wg.Done()
 				if injectDrop && idx == 0 && !wh {

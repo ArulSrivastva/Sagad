@@ -575,7 +575,7 @@ func (e *Executor) RollbackRun(ctx context.Context, runID, operatorID, reason st
 
 	for _, action := range plan {
 		switch action.Action {
-		case saga.ActionAbortPreSnapshot:
+		case saga.ActionAbortPending, saga.ActionAbortPreSnapshot:
 			abortPayload, _ := json.Marshal(map[string]any{
 				"operator_id":           operatorID,
 				"reason":                "run_rolling_back",
@@ -606,27 +606,33 @@ func (e *Executor) RollbackRun(ctx context.Context, runID, operatorID, reason st
 			}
 
 		case saga.ActionReconcileUnknown:
+			if action.State == saga.StateExecuting && !e.waitForStepLeaseRelease(ctx, runID, action.StepSeq, 500*time.Millisecond) {
+				// Another worker still holds an active execution lease; do not reconcile prematurely.
+				continue
+			}
 			resolvedState, recErr := e.ReconcileUnknownStep(ctx, runID, action.StepSeq)
 			if recErr != nil {
 				resp.DlqCount++
 				continue
 			}
-			if resolvedState == saga.StateCommitted {
-				if action.Reversibility == "reversible" {
+			switch resolvedState {
+			case saga.StateCommitted:
+				switch action.Reversibility {
+				case "reversible":
 					if err := e.compensateStep(ctx, runID, action.StepSeq, action.ToolName, operatorID, resp); err != nil {
 						return nil, err
 					}
-				} else if action.Reversibility == "irreversible" {
+				case "irreversible":
 					resp.Warnings = append(resp.Warnings, fmt.Sprintf("step %d (%s): %s", action.StepSeq, action.ToolName, saga.WarningUnreversibleExposure))
 					if err := e.coord.TransitionStep(ctx, runID, action.StepSeq, saga.StateCompensationSkipped, nil); err != nil {
 						return nil, err
 					}
-				} else {
+				default:
 					if err := e.coord.TransitionStep(ctx, runID, action.StepSeq, saga.StateCompensationSkipped, nil); err != nil {
 						return nil, err
 					}
 				}
-			} else if resolvedState == saga.StateCompensationFailedDLQ {
+			case saga.StateCompensationFailedDLQ:
 				resp.DlqCount++
 			}
 
@@ -655,7 +661,7 @@ func (e *Executor) RollbackRun(ctx context.Context, runID, operatorID, reason st
 		return nil, err
 	}
 	resp.Status = string(finalStatus)
-	resp.DlqCount = int32(dlqCount)
+	resp.DlqCount = clampInt32(dlqCount)
 
 	finalPayload, _ := json.Marshal(map[string]any{
 		"operator_id": operatorID,
@@ -666,6 +672,39 @@ func (e *Executor) RollbackRun(ctx context.Context, runID, operatorID, reason st
 		return nil, err
 	}
 	return resp, nil
+}
+
+func (e *Executor) waitForStepLeaseRelease(ctx context.Context, runID string, stepSeq int, maxWait time.Duration) bool {
+	deadline := time.Now().Add(maxWait)
+	for {
+		var leaseLive bool
+		err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
+			step, txErr := tx.GetStep(ctx, runID, stepSeq)
+			if txErr != nil {
+				return txErr
+			}
+			if step.LeaseOwner != "" && step.LeaseExpiresAt != nil && step.LeaseExpiresAt.After(e.nowFn()) {
+				leaseLive = true
+			}
+			return nil
+		})
+		if err != nil {
+			return false
+		}
+		if !leaseLive {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
 }
 
 func (e *Executor) compensateStep(ctx context.Context, runID string, stepSeq int, toolName, operatorID string, resp *RollbackRunResponse) error {

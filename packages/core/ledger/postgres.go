@@ -132,8 +132,35 @@ func isPGMigrationApplied(ctx context.Context, tx pgx.Tx, version int) (bool, er
 	return true, nil
 }
 
-// WithTx executes fn inside a SERIALIZABLE PostgreSQL transaction.
+// WithTx executes fn inside a SERIALIZABLE PostgreSQL transaction, retrying
+// up to 5 times with short bounded backoff on SQLSTATE 40001 serialization failures.
 func (s *PostgresStore) WithTx(ctx context.Context, fn func(tx Tx) error) error {
+	const maxAttempts = 5
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			delay := time.Duration(10*(1<<(attempt-1))) * time.Millisecond
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		err := s.withTxOnce(ctx, fn)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, ErrSerializationFailure) {
+			return err
+		}
+		lastErr = err
+	}
+	return lastErr
+}
+
+func (s *PostgresStore) withTxOnce(ctx context.Context, fn func(tx Tx) error) error {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
 	if err != nil {
 		return mapPGError(err)
