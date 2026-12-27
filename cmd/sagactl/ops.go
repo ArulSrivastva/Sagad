@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -15,6 +16,9 @@ import (
 	"time"
 
 	"github.com/ArulSrivastva/Sagad/packages/core/gateway"
+	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
+	"github.com/ArulSrivastva/Sagad/packages/core/sim"
+	"github.com/ArulSrivastva/Sagad/packages/core/watch"
 	"github.com/spf13/cobra"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -341,6 +345,9 @@ func newRollbackCmd() *cobra.Command {
 				for _, w := range resp.Warnings {
 					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "WARN: %s\n", w)
 				}
+				if resp.Leftovers != nil && !resp.Leftovers.IsEmpty() {
+					_, _ = fmt.Fprint(cmd.OutOrStdout(), resp.Leftovers.FormatText())
+				}
 			}
 			if resp.Status == "PARTIALLY_COMPENSATED" {
 				return &exitCodeError{
@@ -500,9 +507,12 @@ func newWatchCmd() *cobra.Command {
 	var interval time.Duration
 	cmd := &cobra.Command{
 		Use:   "watch <run_id>",
-		Short: "Stream step state transitions until run reaches a terminal status",
-		Args:  cobra.ExactArgs(1),
+		Short: "Stream run step transitions, or run/report Watch-Only Shadow Mode",
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 0 {
+				return cmd.Help()
+			}
 			if interval <= 0 {
 				interval = 500 * time.Millisecond
 			}
@@ -554,7 +564,140 @@ func newWatchCmd() *cobra.Command {
 	}
 	flags.bind(cmd)
 	cmd.Flags().DurationVar(&interval, "interval", 500*time.Millisecond, "Polling interval")
+
+	var (
+		proxyListen    string
+		proxyUpstream  string
+		proxyDB        string
+		proxyManifests string
+	)
+	proxyCmd := &cobra.Command{
+		Use:   "proxy",
+		Short: "Start non-blocking Watch-Only Shadow Mode HTTP/MCP proxy",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			store, err := watch.OpenStore(cmd.Context(), proxyDB)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = store.Close() }()
+
+			manifests := map[string]*ocs.Manifest{}
+			if proxyManifests != "" {
+				loaded, loadErr := sim.LoadManifestDir(proxyManifests)
+				if loadErr != nil {
+					return loadErr
+				}
+				manifests = loaded
+			}
+			p, err := watch.NewProxy(proxyUpstream, store, manifests)
+			if err != nil {
+				return err
+			}
+			defer func() {
+				flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = p.Close(flushCtx)
+			}()
+
+			srv := &http.Server{
+				Addr:              proxyListen,
+				Handler:           p,
+				ReadHeaderTimeout: 10 * time.Second,
+			}
+			errCh := make(chan error, 1)
+			go func() {
+				if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+					errCh <- err
+				}
+			}()
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Sagad watch-only shadow proxy listening on %s -> %s (db=%s)\n", proxyListen, proxyUpstream, proxyDB)
+			baseCtx := cmd.Context()
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			select {
+			case err := <-errCh:
+				return err
+			case <-baseCtx.Done():
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				return srv.Shutdown(shutdownCtx)
+			}
+		},
+	}
+	proxyCmd.Flags().StringVar(&proxyListen, "listen", "127.0.0.1:8080", "Listen address for watch proxy")
+	proxyCmd.Flags().StringVar(&proxyUpstream, "upstream", "", "Upstream HTTP/MCP URL to observe transparently (required)")
+	proxyCmd.Flags().StringVar(&proxyDB, "db", "sagad-watch.db", "SQLite WAL telemetry database path")
+	proxyCmd.Flags().StringVar(&proxyManifests, "manifests", "", "Optional directory of OCS manifests for verified-undo classification")
+	_ = proxyCmd.MarkFlagRequired("upstream")
+
+	var (
+		repDB     string
+		repSince  string
+		repFormat string
+	)
+	reportCmd := &cobra.Command{
+		Use:   "report",
+		Short: "Summarize Watch-Only Shadow Mode write coverage from SQLite telemetry",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runWatchReport(cmd.Context(), cmd.OutOrStdout(), repDB, repSince, repFormat)
+		},
+	}
+	reportCmd.Flags().StringVar(&repDB, "db", "sagad-watch.db", "SQLite WAL telemetry database path")
+	reportCmd.Flags().StringVar(&repSince, "since", "7d", "Lookback window (e.g., 24h, 7d, 30d, all)")
+	reportCmd.Flags().StringVar(&repFormat, "format", "text", "Output format: text, json, markdown")
+
+	cmd.AddCommand(proxyCmd, reportCmd)
 	return cmd
+}
+
+func runWatchReport(ctx context.Context, out io.Writer, dbPath, sinceStr, format string) error {
+	since, err := parseLookbackDuration(sinceStr)
+	if err != nil {
+		return err
+	}
+	store, err := watch.OpenStore(ctx, dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = store.Close() }()
+
+	sum, err := store.Summarize(ctx, since)
+	if err != nil {
+		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "json":
+		b, err := sum.FormatJSON()
+		if err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintln(out, string(b))
+	case "markdown", "md":
+		_, _ = fmt.Fprint(out, sum.FormatMarkdown())
+	default:
+		_, _ = fmt.Fprint(out, sum.FormatText())
+	}
+	return nil
+}
+
+func parseLookbackDuration(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if s == "" || s == "all" || s == "0" {
+		return 0, nil
+	}
+	if strings.HasSuffix(s, "d") {
+		days, err := strconv.Atoi(strings.TrimSuffix(s, "d"))
+		if err != nil || days < 0 {
+			return 0, fmt.Errorf("invalid --since duration %q", raw)
+		}
+		return time.Duration(days) * 24 * time.Hour, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("invalid --since duration %q", raw)
+	}
+	return d, nil
 }
 
 func isTerminalRunStatus(status string) bool {

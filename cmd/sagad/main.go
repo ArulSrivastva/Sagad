@@ -26,6 +26,7 @@ import (
 	"github.com/ArulSrivastva/Sagad/packages/core/runner"
 	"github.com/ArulSrivastva/Sagad/packages/core/saga"
 	"github.com/ArulSrivastva/Sagad/packages/core/sim"
+	"github.com/ArulSrivastva/Sagad/packages/core/watch"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
@@ -83,6 +84,9 @@ func main() {
 	anchorWebhook := flag.String("audit-anchor-webhook", envOr("SAGAD_AUDIT_ANCHOR_WEBHOOK", ""), "Optional SSRF-checked HTTPS webhook URL for off-server audit anchoring")
 	metricsAddr := flag.String("metrics-addr", envOr("SAGAD_METRICS_ADDR", ""), "Optional Prometheus /metrics listen address (disabled when empty)")
 	requireVerified := flag.Bool("require-verified-manifests", envOr("SAGAD_REQUIRE_VERIFIED_MANIFESTS", "") == "true", "Fail closed if any write manifest is unverified or modified after stamping")
+	watchOnly := flag.Bool("watch-only", envOr("SAGAD_WATCH_ONLY", "") == "true", "Run in non-blocking Watch-Only Shadow Mode (record write coverage without blocking traffic)")
+	watchUpstream := flag.String("watch-upstream", envOr("SAGAD_WATCH_UPSTREAM", ""), "Upstream HTTP/MCP URL for Watch-Only Shadow Mode")
+	watchDB := flag.String("watch-db", envOr("SAGAD_WATCH_DB", "sagad-watch.db"), "SQLite WAL database path for Watch-Only Shadow Mode telemetry")
 	flag.Parse()
 
 	if *showVersion {
@@ -92,6 +96,18 @@ func main() {
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
+
+	if *watchOnly {
+		if (*tlsCert == "") != (*tlsKey == "") {
+			logger.Error("both --tls-cert and --tls-key must be provided together")
+			os.Exit(1)
+		}
+		if err := runWatchOnlyDaemon(logger, *agentAddr, *watchUpstream, *watchDB, *manifestsDir, *tlsCert, *tlsKey); err != nil {
+			logger.Error("watch-only mode failed", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	rawAgentTokens := *agentTokensEnv
 	if *agentTokensFile != "" {
@@ -375,4 +391,65 @@ func main() {
 		_ = metricsSrv.Shutdown(shutdownCtx)
 	}
 	grpcSrv.GracefulStop()
+}
+
+func runWatchOnlyDaemon(logger *slog.Logger, listenAddr, upstream, dbPath, manifestsDir, tlsCert, tlsKey string) error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	store, err := watch.OpenStore(ctx, dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = store.Close() }()
+
+	manifests := map[string]*ocs.Manifest{}
+	if manifestsDir != "" {
+		if info, statErr := os.Stat(manifestsDir); statErr == nil && info.IsDir() {
+			if loaded, loadErr := sim.LoadManifestDir(manifestsDir); loadErr == nil {
+				manifests = loaded
+			}
+		}
+	}
+
+	proxy, err := watch.NewProxy(upstream, store, manifests)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = proxy.Close(flushCtx)
+	}()
+
+	srv := &http.Server{
+		Addr:              listenAddr,
+		Handler:           proxy,
+		ReadHeaderTimeout: 10 * time.Second,
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13},
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("sagad watch-only shadow proxy listening", "addr", listenAddr, "upstream", upstream, "db", dbPath, "tls", tlsCert != "")
+		var serveErr error
+		if tlsCert != "" {
+			serveErr = srv.ListenAndServeTLS(tlsCert, tlsKey)
+		} else {
+			serveErr = srv.ListenAndServe()
+		}
+		if serveErr != nil && serveErr != http.ErrServerClosed {
+			errCh <- serveErr
+		}
+	}()
+
+	select {
+	case serveErr := <-errCh:
+		return serveErr
+	case <-ctx.Done():
+	}
+	logger.Info("shutting down sagad watch-only proxy gracefully")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return srv.Shutdown(shutdownCtx)
 }
