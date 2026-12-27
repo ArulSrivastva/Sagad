@@ -34,6 +34,18 @@ linters:
         linters:
           - gosec
         text: "G204"
+      - path: packages/core/verify/script_mode_test\.go
+        linters:
+          - gosec
+        text: "G204"
+      - path: packages/core/verify/exec_unix\.go
+        linters:
+          - gosec
+        text: "G204"
+      - path: packages/core/verify/exec_windows\.go
+        linters:
+          - gosec
+        text: "G204"
       - path: packages/core/verify/github_live_test\.go
         linters:
           - gosec

@@ -19,6 +19,7 @@ import (
 	"github.com/ArulSrivastva/Sagad/packages/core/gate"
 	"github.com/ArulSrivastva/Sagad/packages/core/gateway"
 	"github.com/ArulSrivastva/Sagad/packages/core/ledger"
+	"github.com/ArulSrivastva/Sagad/packages/core/leftovers"
 	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
 	"github.com/ArulSrivastva/Sagad/packages/core/policy"
 	"github.com/ArulSrivastva/Sagad/packages/core/runner"
@@ -41,13 +42,16 @@ type Options struct {
 	UndoTool   string
 	ProbeTool  string
 	// Language-agnostic script mode fields.
-	ProbeCmd        string
-	ActCmd          string
-	UndoCmd         string
-	ControlProbeCmd string
-	IgnoreFields    []string
-	SettleMs        int
-	Timeout         time.Duration
+	ProbeCmd         string
+	ActCmd           string
+	UndoCmd          string
+	ControlProbeCmd  string
+	ConcurrentActCmd string
+	IgnoreFields     []string
+	SettleMs         int
+	Timeout          time.Duration
+	Torture          bool
+	Seed             int64
 }
 
 // Run executes the deterministic fault matrix and returns a Report.
@@ -225,7 +229,18 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		if err != nil {
 			return StatusFail, fmt.Sprintf("post-rollback probe S2 failed: %v", err), s0, ""
 		}
+		if rb.Leftovers != nil && !rb.Leftovers.IsEmpty() {
+			report.Leftovers = rb.Leftovers
+		}
 		if s2 != s0 {
+			_, s0Val := ParseNormalizedState(s0, opts.IgnoreFields)
+			_, s2Val := ParseNormalizedState(s2, opts.IgnoreFields)
+			diffs, _ := ComputeStateDiffs(s0Val, s2Val, s0, s2)
+			if report.Leftovers == nil {
+				report.Leftovers = &leftovers.Report{Target: testManifest.Metadata.Name, ReasonCode: "RESIDUAL_STATE_AFTER_UNDO"}
+			}
+			report.Leftovers.ResidualDiffs = append(report.Leftovers.ResidualDiffs, diffs...)
+			report.Leftovers.SideEffects = append(report.Leftovers.SideEffects, leftovers.BuildDeclaredSideEffects(testManifest.Spec.Leftovers, opts.Input)...)
 			return StatusFail, fmt.Sprintf("target state NOT restored after undo (silent leak): S0=%s S1=%s S2=%s", s0, s1, s2), s0, s2
 		}
 		return StatusPass, fmt.Sprintf("verified S0=%s -> S1=%s -> S2=%s (COMPENSATED)", s0, s1, s2), s0, s2
@@ -455,6 +470,34 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusSkip, "no guard or gate configured on manifest", "", ""
 		}
 	}))
+
+	if opts.Torture && proxy != nil && testManifest.Spec.Reversibility != ocs.ReversibilityIrreversible {
+		report.Phases = append(report.Phases, runTimedPhase(PhaseMidflightPermissionRevoke, func() (PhaseStatus, string, string, string) {
+			runID := fmt.Sprintf("verify_revoke_%d", time.Now().UnixNano())
+			if _, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
+				RunID:    runID,
+				AgentID:  "verifier",
+				ToolName: testManifest.Metadata.Name,
+				Input:    opts.Input,
+			}); err != nil {
+				return StatusFail, fmt.Sprintf("forward failed: %v", err), "", ""
+			}
+			proxy.revokeNextCompAuth.Store(true)
+			rb, err := exec.RollbackRun(ctx, runID, "verifier", "simulate 403 undo")
+			proxy.revokeNextCompAuth.Store(false)
+			if err != nil {
+				return StatusFail, fmt.Sprintf("rollback failed: %v", err), "", ""
+			}
+			if rb.Status != string(saga.RunPartiallyCompensated) || rb.DlqCount < 1 {
+				return StatusFail, fmt.Sprintf("expected PARTIALLY_COMPENSATED + dlq>=1 on 403 undo, got %s (dlq=%d)", rb.Status, rb.DlqCount), "", ""
+			}
+			if rb.Leftovers == nil || rb.Leftovers.ReasonCode != "UNDO_PERMISSION_DENIED" {
+				return StatusFail, "expected UNDO_PERMISSION_DENIED leftovers report on 403 undo", "", ""
+			}
+			report.Leftovers = rb.Leftovers
+			return StatusPass, fmt.Sprintf("revoked undo auth failed closed to DLQ (reason=%s, dlq=%d)", rb.Leftovers.ReasonCode, rb.DlqCount), "", ""
+		}))
+	}
 
 	report.finalize()
 	return report, nil

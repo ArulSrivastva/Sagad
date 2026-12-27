@@ -14,6 +14,7 @@ import (
 	"github.com/ArulSrivastva/Sagad/packages/core/audit"
 	"github.com/ArulSrivastva/Sagad/packages/core/gate"
 	"github.com/ArulSrivastva/Sagad/packages/core/ledger"
+	"github.com/ArulSrivastva/Sagad/packages/core/leftovers"
 	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
 	"github.com/ArulSrivastva/Sagad/packages/core/policy"
 	"github.com/ArulSrivastva/Sagad/packages/core/runner"
@@ -918,6 +919,11 @@ func (e *Executor) RollbackRun(ctx context.Context, runID, operatorID, reason st
 	}
 	resp.Status = string(finalStatus)
 	resp.DlqCount = clampInt32(dlqCount)
+	if finalStatus != saga.RunCompensated || dlqCount > 0 || len(resp.Warnings) > 0 {
+		if lo := e.buildRollbackLeftovers(ctx, runID); lo != nil && !lo.IsEmpty() {
+			resp.Leftovers = lo
+		}
+	}
 
 	finalPayload, _ := json.Marshal(map[string]any{
 		"operator_id": operatorID,
@@ -1018,8 +1024,11 @@ func (e *Executor) compensateStep(ctx context.Context, runID string, stepSeq int
 	persistCtx := context.WithoutCancel(ctx)
 	if compErr != nil {
 		dlqReason := "compensation_failed"
-		if errors.Is(compErr, runner.ErrDriftDetected) {
+		switch {
+		case errors.Is(compErr, runner.ErrDriftDetected):
 			dlqReason = "drift_detected"
+		case errors.Is(compErr, runner.ErrPermissionDenied):
+			dlqReason = "UNDO_PERMISSION_DENIED"
 		}
 		if err := e.recordCompensationDLQ(persistCtx, step, dlqReason, compErr.Error()); err != nil {
 			return err
@@ -1099,6 +1108,66 @@ func (e *Executor) computeFinalRollbackStatus(ctx context.Context, runID string)
 		return saga.RunCompensated, dlqCount, nil
 	}
 	return saga.RunPartiallyCompensated, dlqCount, nil
+}
+
+func (e *Executor) buildRollbackLeftovers(ctx context.Context, runID string) *leftovers.Report {
+	var steps []*ledger.Step
+	dlqByStep := map[int]*ledger.DLQEntry{}
+	_ = e.store.WithTx(ctx, func(tx ledger.Tx) error {
+		steps, _ = tx.ListSteps(ctx, runID)
+		for _, s := range steps {
+			if entry, err := tx.GetDLQEntry(ctx, fmt.Sprintf("%s:%d:dlq", runID, s.StepSeq)); err == nil {
+				dlqByStep[s.StepSeq] = entry
+			}
+		}
+		return nil
+	})
+	rep := &leftovers.Report{Target: runID}
+	for _, s := range steps {
+		var inputMap map[string]any
+		_ = json.Unmarshal(s.InputJSON, &inputMap)
+		m := e.manifests[s.ToolName]
+		switch saga.StepState(s.State) {
+		case saga.StateCompensated:
+			rep.Undone = append(rep.Undone, fmt.Sprintf("step %d (%s)", s.StepSeq, s.ToolName))
+			if m != nil && len(m.Spec.Leftovers) > 0 {
+				rep.SideEffects = append(rep.SideEffects, leftovers.BuildDeclaredSideEffects(m.Spec.Leftovers, inputMap)...)
+			}
+		case saga.StateCompensationSkipped:
+			if s.Reversibility == "irreversible" {
+				rep.ResidualDiffs = append(rep.ResidualDiffs, leftovers.ResidualItem{
+					Path: fmt.Sprintf("step[%d].%s", s.StepSeq, s.ToolName),
+					Want: "COMPENSATED",
+					Got:  "COMPENSATION_SKIPPED (irreversible)",
+				})
+				if m != nil {
+					rep.SideEffects = append(rep.SideEffects, leftovers.BuildDeclaredSideEffects(m.Spec.IrreversibleSideEffects, inputMap)...)
+					rep.SideEffects = append(rep.SideEffects, leftovers.BuildDeclaredSideEffects(m.Spec.Leftovers, inputMap)...)
+				}
+			}
+		case saga.StateCompensationFailedDLQ, saga.StateExecuting, saga.StateUnknown, saga.StateCommitted:
+			got := s.State
+			if entry := dlqByStep[s.StepSeq]; entry != nil {
+				got = fmt.Sprintf("%s: %s", entry.Reason, entry.ErrorDetail)
+				if entry.Reason == "UNDO_PERMISSION_DENIED" && rep.ReasonCode == "" {
+					rep.ReasonCode = "UNDO_PERMISSION_DENIED"
+				}
+			}
+			rep.ResidualDiffs = append(rep.ResidualDiffs, leftovers.ResidualItem{
+				Path: fmt.Sprintf("step[%d].%s", s.StepSeq, s.ToolName),
+				Want: "COMPENSATED",
+				Got:  got,
+			})
+			if m != nil {
+				rep.SideEffects = append(rep.SideEffects, leftovers.BuildDeclaredSideEffects(m.Spec.IrreversibleSideEffects, inputMap)...)
+				rep.SideEffects = append(rep.SideEffects, leftovers.BuildDeclaredSideEffects(m.Spec.Leftovers, inputMap)...)
+			}
+		}
+	}
+	if len(rep.ResidualDiffs) > 0 {
+		rep.Recommendations = append(rep.Recommendations, fmt.Sprintf("Inspect DLQ entries for run %s and reconcile residual target state before retrying.", runID))
+	}
+	return rep
 }
 
 // ReapExpiredLeases finds crashed EXECUTING and stuck COMPENSATING steps with

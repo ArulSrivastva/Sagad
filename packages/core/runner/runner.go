@@ -29,6 +29,8 @@ var (
 	// ErrGuardViolation signals that a manifest's spec.reversibilityGuard condition
 	// evaluated false before compensation (e.g., credit consumed by a finalized invoice).
 	ErrGuardViolation = errors.New("runner: reversibility guard violated")
+	// ErrPermissionDenied signals an HTTP 401/403 authorization failure during target execution.
+	ErrPermissionDenied = errors.New("runner: permission denied")
 )
 
 // IsProvenNonDispatchedError reports whether err proves a mutation was never

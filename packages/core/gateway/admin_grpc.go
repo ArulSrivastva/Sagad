@@ -10,6 +10,7 @@ import (
 	"github.com/ArulSrivastva/Sagad/packages/core/audit"
 	"github.com/ArulSrivastva/Sagad/packages/core/gate"
 	"github.com/ArulSrivastva/Sagad/packages/core/ledger"
+	"github.com/ArulSrivastva/Sagad/packages/core/leftovers"
 	"github.com/ArulSrivastva/Sagad/packages/core/saga"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -62,10 +63,11 @@ type (
 		Reason     string `json:"reason"`
 	}
 	RollbackRunResponse struct {
-		RunID    string   `json:"run_id"`
-		Status   string   `json:"status"`
-		DlqCount int32    `json:"dlq_count"`
-		Warnings []string `json:"warnings,omitempty"`
+		RunID     string            `json:"run_id"`
+		Status    string            `json:"status"`
+		DlqCount  int32             `json:"dlq_count"`
+		Warnings  []string          `json:"warnings,omitempty"`
+		Leftovers *leftovers.Report `json:"leftovers,omitempty"`
 	}
 
 	ListDLQRequest  struct{ UnresolvedOnly bool `json:"unresolved_only"` }

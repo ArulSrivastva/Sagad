@@ -13,13 +13,14 @@ import (
 // faultProxy forwards HTTP traffic to a sandbox target while deterministically
 // injecting post-dispatch connection drops for timeout/crash verification.
 type faultProxy struct {
-	target            *url.URL
-	server            *httptest.Server
-	dropNextForward   atomic.Bool
-	dropNextComp      atomic.Bool
-	forwardsObserved  atomic.Int64
-	compsObserved     atomic.Int64
-	client            *http.Client
+	target             *url.URL
+	server             *httptest.Server
+	dropNextForward    atomic.Bool
+	dropNextComp       atomic.Bool
+	revokeNextCompAuth atomic.Bool
+	forwardsObserved   atomic.Int64
+	compsObserved      atomic.Int64
+	client             *http.Client
 }
 
 func newFaultProxy(targetURL string) (*faultProxy, error) {
@@ -65,6 +66,10 @@ func (fp *faultProxy) handle(w http.ResponseWriter, r *http.Request) {
 
 	isMutating := r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete
 	isComp := isMutating && (strings.Contains(string(body), "original_balance_txn_id") || strings.Contains(string(body), "rollback:"))
+	if isComp && fp.revokeNextCompAuth.CompareAndSwap(true, false) {
+		http.Error(w, "403 Forbidden: undo token lacks permission (UNDO_PERMISSION_DENIED)", http.StatusForbidden)
+		return
+	}
 	if isMutating {
 		if isComp {
 			fp.compsObserved.Add(1)

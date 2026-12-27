@@ -7,6 +7,9 @@ import (
 	"encoding/xml"
 	"fmt"
 	"strings"
+
+	"github.com/ArulSrivastva/Sagad/packages/core/leftovers"
+	"github.com/ArulSrivastva/Sagad/packages/core/redact"
 )
 
 // Mode selects how the verifier drives the tool under test.
@@ -25,10 +28,14 @@ const (
 	PhaseHappyPathRoundtrip    PhaseName = "HAPPY_PATH_ROUNDTRIP"
 	PhaseIdempotentUndoRepeat  PhaseName = "IDEMPOTENT_UNDO_REPEAT"
 	PhaseClientRetryDedup      PhaseName = "CLIENT_RETRY_DEDUP"
-	PhaseMidForwardTimeout     PhaseName = "MID_FORWARD_TIMEOUT_UNKNOWN"
-	PhaseConcurrentDriftCAS    PhaseName = "CONCURRENT_DRIFT_CAS"
-	PhaseMidCompensateRecovery PhaseName = "MID_COMPENSATE_CRASH_RECOVERY"
-	PhaseGuardOrGateBoundary   PhaseName = "GUARD_OR_GATE_BOUNDARY"
+	PhaseMidForwardTimeout         PhaseName = "MID_FORWARD_TIMEOUT_UNKNOWN"
+	PhaseConcurrentDriftCAS        PhaseName = "CONCURRENT_DRIFT_CAS"
+	PhaseMidCompensateRecovery     PhaseName = "MID_COMPENSATE_CRASH_RECOVERY"
+	PhaseGuardOrGateBoundary       PhaseName = "GUARD_OR_GATE_BOUNDARY"
+	PhaseLateUndoReplay            PhaseName = "LATE_UNDO_REPLAY"
+	PhaseOddInputsAndChains        PhaseName = "ODD_INPUTS_AND_CHAINS"
+	PhaseConcurrentAgentSurvival   PhaseName = "CONCURRENT_AGENT_SURVIVAL"
+	PhaseMidflightPermissionRevoke PhaseName = "MIDFLIGHT_PERMISSION_REVOKE"
 )
 
 // PhaseStatus reports the outcome of a single verification phase.
@@ -53,24 +60,30 @@ type PhaseResult struct {
 
 // Report is the complete output emitted by sagactl verify.
 type Report struct {
-	ToolName   string        `json:"tool_name"`
-	Mode       Mode          `json:"mode"`
-	Phases     []PhaseResult `json:"phases"`
-	Passed     int           `json:"passed"`
-	Failed     int           `json:"failed"`
-	Skipped    int           `json:"skipped"`
-	Unverified int           `json:"unverified,omitempty"`
-	AllPassed  bool          `json:"all_passed"`
-	DurationMs int64         `json:"duration_ms"`
+	ToolName   string            `json:"tool_name"`
+	Mode       Mode              `json:"mode"`
+	Phases     []PhaseResult     `json:"phases"`
+	Passed     int               `json:"passed"`
+	Failed     int               `json:"failed"`
+	Skipped    int               `json:"skipped"`
+	Unverified int               `json:"unverified,omitempty"`
+	AllPassed  bool              `json:"all_passed"`
+	DurationMs int64             `json:"duration_ms"`
+	Leftovers  *leftovers.Report `json:"leftovers,omitempty"`
 }
 
 func (r *Report) finalize() {
+	r.ToolName = redact.Scrub(r.ToolName)
 	r.Passed = 0
 	r.Failed = 0
 	r.Skipped = 0
 	r.Unverified = 0
 	var total int64
-	for _, p := range r.Phases {
+	for i := range r.Phases {
+		p := &r.Phases[i]
+		p.Detail = redact.Scrub(p.Detail)
+		p.Before = redact.Scrub(p.Before)
+		p.After = redact.Scrub(p.After)
 		total += p.DurationMs
 		switch p.Status {
 		case StatusPass:
@@ -83,19 +96,51 @@ func (r *Report) finalize() {
 			r.Unverified++
 		}
 	}
+	if r.Leftovers != nil {
+		scrubLeftoversReport(r.Leftovers)
+	}
 	r.DurationMs = total
 	r.AllPassed = r.Failed == 0 && r.Unverified == 0
+}
+
+func scrubLeftoversReport(lo *leftovers.Report) {
+	if lo == nil {
+		return
+	}
+	lo.Target = redact.Scrub(lo.Target)
+	lo.ReasonCode = redact.Scrub(lo.ReasonCode)
+	for i, s := range lo.Undone {
+		lo.Undone[i] = redact.Scrub(s)
+	}
+	for i := range lo.ResidualDiffs {
+		lo.ResidualDiffs[i].Path = redact.Scrub(lo.ResidualDiffs[i].Path)
+		lo.ResidualDiffs[i].Want = redact.Scrub(lo.ResidualDiffs[i].Want)
+		lo.ResidualDiffs[i].Got = redact.Scrub(lo.ResidualDiffs[i].Got)
+	}
+	for i := range lo.SideEffects {
+		lo.SideEffects[i].Kind = redact.Scrub(lo.SideEffects[i].Kind)
+		lo.SideEffects[i].Description = redact.Scrub(lo.SideEffects[i].Description)
+		lo.SideEffects[i].SuggestedRemediation = redact.Scrub(lo.SideEffects[i].SuggestedRemediation)
+		lo.SideEffects[i].DraftMessage = redact.Scrub(lo.SideEffects[i].DraftMessage)
+	}
+	for i, rec := range lo.Recommendations {
+		lo.Recommendations[i] = redact.Scrub(rec)
+	}
 }
 
 // FormatTable renders a human-readable terminal scorecard.
 func (r *Report) FormatTable() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Sagad Fault Verification Report: %s (mode=%s)\n", r.ToolName, r.Mode)
+	fmt.Fprintf(&b, "Sagad Fault Verification Report: %s (mode=%s)\n", redact.Scrub(r.ToolName), r.Mode)
 	fmt.Fprintf(&b, "%-32s %-6s %8s  %s\n", "PHASE", "STATUS", "TIME", "DETAIL")
 	for _, p := range r.Phases {
-		fmt.Fprintf(&b, "%-32s %-6s %6dms  %s\n", p.Phase, p.Status, p.DurationMs, p.Detail)
+		fmt.Fprintf(&b, "%-32s %-6s %6dms  %s\n", p.Phase, p.Status, p.DurationMs, redact.Scrub(p.Detail))
 	}
 	fmt.Fprintf(&b, "Summary: %d passed, %d failed, %d unverified, %d skipped (%dms)\n", r.Passed, r.Failed, r.Unverified, r.Skipped, r.DurationMs)
+	if r.Leftovers != nil && !r.Leftovers.IsEmpty() {
+		b.WriteString("\n")
+		b.WriteString(r.Leftovers.FormatText())
+	}
 	return b.String()
 }
 
@@ -107,14 +152,18 @@ func (r *Report) FormatJSON() ([]byte, error) {
 // FormatMarkdown renders a GitHub PR comment / step summary table.
 func (r *Report) FormatMarkdown() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "### Sagad Verify: `%s` (`%s`)\n\n", r.ToolName, r.Mode)
+	fmt.Fprintf(&b, "### Sagad Verify: `%s` (`%s`)\n\n", redact.Scrub(r.ToolName), r.Mode)
 	b.WriteString("| Phase | Status | Time | Detail |\n")
 	b.WriteString("|---|---|---|---|\n")
 	for _, p := range r.Phases {
-		detail := strings.ReplaceAll(p.Detail, "|", "\\|")
+		detail := strings.ReplaceAll(redact.Scrub(p.Detail), "|", "\\|")
 		fmt.Fprintf(&b, "| `%s` | **%s** | %dms | %s |\n", p.Phase, p.Status, p.DurationMs, detail)
 	}
 	fmt.Fprintf(&b, "\n**Summary:** %d passed, %d failed, %d skipped (%dms)\n", r.Passed, r.Failed, r.Skipped, r.DurationMs)
+	if r.Leftovers != nil && !r.Leftovers.IsEmpty() {
+		b.WriteString("\n")
+		b.WriteString(r.Leftovers.FormatMarkdown())
+	}
 	return b.String()
 }
 
@@ -152,7 +201,7 @@ type junitSkipped struct {
 // FormatJUnit renders a JUnit XML report consumable by GitHub Actions, GitLab, and Buildkite.
 func (r *Report) FormatJUnit() ([]byte, error) {
 	suite := junitTestSuite{
-		Name:     fmt.Sprintf("sagad.verify.%s", r.ToolName),
+		Name:     fmt.Sprintf("sagad.verify.%s", redact.Scrub(r.ToolName)),
 		Tests:    len(r.Phases),
 		Failures: r.Failed,
 		Skipped:  r.Skipped,
@@ -162,14 +211,15 @@ func (r *Report) FormatJUnit() ([]byte, error) {
 	for _, p := range r.Phases {
 		tc := junitTestCase{
 			Name:      string(p.Phase),
-			ClassName: r.ToolName,
+			ClassName: redact.Scrub(r.ToolName),
 			Time:      fmt.Sprintf("%.3f", float64(p.DurationMs)/1000.0),
 		}
+		detail := redact.Scrub(p.Detail)
 		switch p.Status {
 		case StatusFail, StatusUnverified:
-			tc.Failure = &junitFailure{Message: p.Detail, Body: p.Detail}
+			tc.Failure = &junitFailure{Message: detail, Body: detail}
 		case StatusSkip:
-			tc.Skipped = &junitSkipped{Message: p.Detail}
+			tc.Skipped = &junitSkipped{Message: detail}
 		}
 		suite.Cases = append(suite.Cases, tc)
 	}

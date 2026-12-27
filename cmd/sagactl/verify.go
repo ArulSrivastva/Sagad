@@ -32,9 +32,13 @@ func newVerifyCmd() *cobra.Command {
 		actCmd           string
 		undoCmd          string
 		controlProbeCmd  string
+		concurrentActCmd string
+		leftoversOut     string
 		ignoreFieldsRaw  string
 		settleMs         int
 		cmdTimeout       time.Duration
+		torture          bool
+		seed             int64
 		stamp            bool
 		asJSON           bool
 		asMarkdown       bool
@@ -132,9 +136,12 @@ func newVerifyCmd() *cobra.Command {
 				ActCmd:           actCmd,
 				UndoCmd:          undoCmd,
 				ControlProbeCmd:  controlProbeCmd,
+				ConcurrentActCmd: concurrentActCmd,
 				IgnoreFields:     ignoreFields,
 				SettleMs:         settleMs,
 				Timeout:          cmdTimeout,
+				Torture:          torture,
+				Seed:             seed,
 			}
 			switch {
 			case hasScript:
@@ -155,6 +162,15 @@ func newVerifyCmd() *cobra.Command {
 			if reportOut != "" {
 				if err := os.WriteFile(filepath.Clean(reportOut), []byte(report.FormatMarkdown()), 0o600); err != nil {
 					return fmt.Errorf("write report-out %s: %w", reportOut, err)
+				}
+			}
+			if leftoversOut != "" && report.Leftovers != nil {
+				loJSON, loErr := report.Leftovers.FormatJSON()
+				if loErr != nil {
+					return fmt.Errorf("format leftovers JSON: %w", loErr)
+				}
+				if err := os.WriteFile(filepath.Clean(leftoversOut), loJSON, 0o600); err != nil {
+					return fmt.Errorf("write leftovers-out %s: %w", leftoversOut, err)
 				}
 			}
 			switch {
@@ -212,7 +228,12 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&actCmd, "act", "", "Forward mutation command receiving SAGAD_CALL_KEY and SAGAD_PHASE (script mode)")
 	cmd.Flags().StringVar(&undoCmd, "undo", "", "Undo command receiving SAGAD_CALL_KEY, SAGAD_PHASE, and SAGAD_ACT_STDOUT (script mode)")
 	cmd.Flags().StringVar(&controlProbeCmd, "control-probe", "", "Optional untouched control target probe command asserted equal to S2 after undo (script mode)")
-	cmd.Flags().StringVar(&ignoreFieldsRaw, "ignore-fields", "", "Comma-separated JSON keys to ignore during S0/S1/S2 comparison (script mode)")
+	cmd.Flags().StringVar(&concurrentActCmd, "concurrent-act", "", "Optional concurrent Agent B mutation command for CONCURRENT_AGENT_SURVIVAL (script mode)")
+	cmd.Flags().BoolVar(&torture, "torture", false, "Run extra nastier torture checks (LATE_UNDO_REPLAY, ODD_INPUTS_AND_CHAINS, MIDFLIGHT_PERMISSION_REVOKE)")
+	cmd.Flags().BoolVar(&torture, "nastier", false, "Alias for --torture")
+	cmd.Flags().Int64Var(&seed, "seed", 1, "Deterministic PRNG seed for ODD_INPUTS_AND_CHAINS")
+	cmd.Flags().StringVar(&leftoversOut, "leftovers-out", "", "Optional path to write JSON Leftovers Report when residual state or side-effects remain")
+	cmd.Flags().StringVar(&ignoreFieldsRaw, "ignore-fields", "", "Comma-separated JSON keys or dot-paths to ignore during S0/S1/S2 comparison (script mode)")
 	cmd.Flags().IntVar(&settleMs, "settle-ms", 0, "Wait milliseconds before probing S1/S2 for eventually consistent APIs (script mode)")
 	cmd.Flags().DurationVar(&cmdTimeout, "timeout", 30*time.Second, "Per-command execution timeout (script mode)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON report")

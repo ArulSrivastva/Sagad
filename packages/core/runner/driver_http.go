@@ -259,6 +259,9 @@ func (d *HTTPDriver) listStripeBalanceTxns(ctx context.Context, baseURL string, 
 		if readErr != nil {
 			return nil, fmt.Errorf("%w: read stripe list: %w", ErrIndeterminateOutcome, readErr)
 		}
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return nil, fmt.Errorf("%w: %w: http %d from GET %s", ErrPermissionDenied, ErrNonRetryable, resp.StatusCode, pageURL)
+		}
 		if resp.StatusCode >= 400 {
 			return nil, fmt.Errorf("%w: http %d from GET %s", ErrNonRetryable, resp.StatusCode, pageURL)
 		}
@@ -348,6 +351,9 @@ func (d *HTTPDriver) do(ctx context.Context, m *ocs.Manifest, op *ocs.Operation,
 
 	if resp.StatusCode == http.StatusPreconditionFailed {
 		return nil, fmt.Errorf("%w: http 412 precondition failed from %s %s", ErrDriftDetected, op.Method, renderedURL)
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("%w: %w: http %d from %s %s", ErrPermissionDenied, ErrNonRetryable, resp.StatusCode, op.Method, renderedURL)
 	}
 	if resp.StatusCode >= 400 {
 		if isRetryableHTTPStatus(m, resp.StatusCode) {

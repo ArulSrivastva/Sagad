@@ -190,6 +190,9 @@ func (d *MCPDriver) call(ctx context.Context, m *ocs.Manifest, op *ocs.Operation
 	if err != nil {
 		return nil, fmt.Errorf("%w: read mcp response: %w", ErrIndeterminateOutcome, err)
 	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("%w: %w: mcp http %d from %s", ErrPermissionDenied, ErrNonRetryable, resp.StatusCode, renderedURL)
+	}
 	if resp.StatusCode >= 400 {
 		if isRetryableHTTPStatus(m, resp.StatusCode) {
 			return nil, &retryableStatusError{code: resp.StatusCode, msg: fmt.Sprintf("mcp http %d from %s", resp.StatusCode, renderedURL)}
