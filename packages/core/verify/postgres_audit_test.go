@@ -37,8 +37,8 @@ func TestPostgresMigrationAuditHarness(t *testing.T) {
 	t.Setenv("PG_CONTROL_SCHEMA", ctrlSchema)
 
 	base := filepath.Join("..", "..", "..", "examples", "audit-postgres-undo")
-	probeSh := filepath.Join(base, "third-party-tools", "probe.sh")
-	ctrlSh := filepath.Join(base, "third-party-tools", "control_probe.sh")
+	probeSh := "sh " + filepath.Join(base, "third-party-tools", "probe.sh")
+	ctrlSh := "sh " + filepath.Join(base, "third-party-tools", "control_probe.sh")
 	honestUp := filepath.Join(base, "migrations", "honest_up.sql")
 	honestDown := filepath.Join(base, "migrations", "honest_down.sql")
 	brokenUp := filepath.Join(base, "migrations", "broken_up.sql")
