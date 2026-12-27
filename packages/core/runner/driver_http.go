@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -366,13 +367,19 @@ func (d *HTTPDriver) do(ctx context.Context, m *ocs.Manifest, op *ocs.Operation,
 	}
 
 	extracted := make(map[string]any)
-	if len(op.Extract) > 0 && len(respBody) > 0 {
+	if len(respBody) > 0 {
 		var parsed map[string]any
-		if err := json.Unmarshal(respBody, &parsed); err == nil {
-			for outKey, jsonPath := range op.Extract {
-				if val, extractErr := ExtractDotPath(parsed, jsonPath); extractErr == nil {
-					extracted[outKey] = val
+		dec := json.NewDecoder(bytes.NewReader(respBody))
+		dec.UseNumber()
+		if err := dec.Decode(&parsed); err == nil && parsed != nil {
+			if len(op.Extract) > 0 {
+				for outKey, jsonPath := range op.Extract {
+					if val, extractErr := ExtractDotPath(parsed, jsonPath); extractErr == nil {
+						extracted[outKey] = val
+					}
 				}
+			} else {
+				extracted = parsed
 			}
 		}
 	}
@@ -380,6 +387,7 @@ func (d *HTTPDriver) do(ctx context.Context, m *ocs.Manifest, op *ocs.Operation,
 	return &ExecResult{
 		Extracted:  extracted,
 		StatusCode: resp.StatusCode,
+		RawBody:    respBody,
 		RedactedSummary: map[string]any{
 			"method":      op.Method,
 			"status_code": resp.StatusCode,

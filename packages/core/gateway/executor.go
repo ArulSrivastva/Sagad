@@ -3,10 +3,12 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"github.com/ArulSrivastva/Sagad/packages/core/leftovers"
 	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
 	"github.com/ArulSrivastva/Sagad/packages/core/policy"
+	"github.com/ArulSrivastva/Sagad/packages/core/redact"
 	"github.com/ArulSrivastva/Sagad/packages/core/runner"
 	"github.com/ArulSrivastva/Sagad/packages/core/saga"
 )
@@ -31,8 +34,9 @@ var (
 )
 
 const (
-	defaultMaxCompAttempts = 3
-	defaultGateTimeout     = 15 * time.Minute
+	defaultMaxCompAttempts  = 3
+	defaultGateTimeout      = 15 * time.Minute
+	defaultBreakerThreshold = 3
 )
 
 // GateError carries structured metadata for JSON-RPC -32003 responses.
@@ -84,18 +88,19 @@ type CallResult struct {
 // queueing, commit-gate pauses, reverse-order rollback, reconciliation, and
 // expired-lease reaping.
 type Executor struct {
-	store       ledger.LedgerStore
-	coord       *saga.Coordinator
-	policyEng   *policy.Engine
-	runner      *runner.Runner
-	gateSvc     *gate.Service
-	manifests   map[string]*ocs.Manifest
-	workerID    string
-	leaseTTL    time.Duration
-	nowFn       func() time.Time
-	metrics     *Metrics
-	auditAnchor audit.AuditAnchor
-	anchorKey   []byte
+	store            ledger.LedgerStore
+	coord            *saga.Coordinator
+	policyEng        *policy.Engine
+	runner           *runner.Runner
+	gateSvc          *gate.Service
+	manifests        map[string]*ocs.Manifest
+	workerID         string
+	leaseTTL         time.Duration
+	breakerThreshold int
+	nowFn            func() time.Time
+	metrics          *Metrics
+	auditAnchor      audit.AuditAnchor
+	anchorKey        []byte
 }
 
 // NewExecutor constructs an Executor wired to all core components.
@@ -108,15 +113,16 @@ func NewExecutor(
 	manifests map[string]*ocs.Manifest,
 ) *Executor {
 	e := &Executor{
-		store:     store,
-		coord:     coord,
-		policyEng: pe,
-		runner:    r,
-		gateSvc:   gateSvc,
-		manifests: manifests,
-		workerID:  GenerateWorkerID(),
-		leaseTTL:  30 * time.Second,
-		nowFn:     func() time.Time { return time.Now().UTC() },
+		store:            store,
+		coord:            coord,
+		policyEng:        pe,
+		runner:           r,
+		gateSvc:          gateSvc,
+		manifests:        manifests,
+		workerID:         GenerateWorkerID(),
+		leaseTTL:         30 * time.Second,
+		breakerThreshold: defaultBreakerThreshold,
+		nowFn:            func() time.Time { return time.Now().UTC() },
 	}
 	if gateSvc != nil {
 		gateSvc.OnApproved = e.executeApprovedStep
@@ -134,6 +140,24 @@ func (e *Executor) WithLeaseTTL(ttl time.Duration) *Executor {
 		e.leaseTTL = ttl
 	}
 	return e
+}
+
+// WithNowFunc overrides the UTC clock (useful for deterministic deadline boundary tests).
+func (e *Executor) WithNowFunc(fn func() time.Time) *Executor {
+	if fn != nil {
+		e.nowFn = fn
+	}
+	return e
+}
+
+// WithUndoBreakerThreshold sets the consecutive undo failure count required to
+// trip a tool's circuit breaker into OPEN_REQUIRE_APPROVAL.
+func (e *Executor) WithUndoBreakerThreshold(n int) (*Executor, error) {
+	if n < 1 {
+		return nil, fmt.Errorf("gateway: invalid undo breaker threshold %d (must be >= 1)", n)
+	}
+	e.breakerThreshold = n
+	return e, nil
 }
 
 // WithWorkerID overrides the unique per-instance worker ID used for step leases.
@@ -235,6 +259,13 @@ func (e *Executor) ExecuteToolCall(ctx context.Context, req CallRequest) (*CallR
 		return nil, fmt.Errorf("%w: %s (%s)", ErrPolicyDenied, dec.RuleID, dec.Reason)
 	}
 
+	// Circuit Breaker check (#8): refuse automatic execution when tool breaker is open.
+	if open, brkReason, brkErr := e.isToolBreakerOpen(ctx, req.ToolName); brkErr != nil {
+		return nil, brkErr
+	} else if open {
+		return nil, e.pauseStepAtGate(ctx, req.RunID, stepSeq, req.ToolName, dec.Reversibility, dec.Manifest, req.Input, nil, "circuit_breaker", brkReason)
+	}
+
 	manifest := dec.Manifest
 	tc := runner.TemplateContext{
 		Input: req.Input,
@@ -257,7 +288,7 @@ func (e *Executor) ExecuteToolCall(ctx context.Context, req CallRequest) (*CallR
 		pre, err := e.runner.RunPreflight(ctx, manifest, tc)
 		if err != nil {
 			errBytes, _ := json.Marshal(map[string]any{
-				"error":                 err.Error(),
+				"error":                 redact.Scrub(err.Error()),
 				"proven_non_dispatched": true,
 			})
 			_ = e.coord.TransitionStep(ctx, req.RunID, stepSeq, saga.StateFailed, errBytes)
@@ -279,43 +310,18 @@ func (e *Executor) ExecuteToolCall(ctx context.Context, req CallRequest) (*CallR
 		}
 	}
 
+	// Pre-act undo capability & permission verification (#5): verify undo path
+	// BEFORE committing any forward write. Fail closed to AWAITING_GATE on error.
+	if dec.Action != policy.ActionGateApproval && manifest.Spec.UndoPreflight != nil {
+		if upErr := e.runner.RunUndoPreflight(ctx, manifest, tc); upErr != nil {
+			reason := fmt.Sprintf("UNDO_PRECHECK_FAILED: %s", redact.Scrub(upErr.Error()))
+			return nil, e.pauseStepAtGate(ctx, req.RunID, stepSeq, req.ToolName, dec.Reversibility, manifest, req.Input, tc.Preflight, "undo_preflight", reason)
+		}
+	}
+
 	switch dec.Action {
 	case policy.ActionGateApproval:
-		gateBytes, _ := json.Marshal(map[string]any{"rule_id": dec.RuleID, "reason": dec.Reason})
-		expiresAt := e.nowFn().Add(parseGateTimeout(manifest))
-		if err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
-			run, txErr := tx.GetRun(ctx, req.RunID)
-			if txErr != nil {
-				return txErr
-			}
-			if saga.IsFencedRunStatus(saga.RunStatus(run.Status)) {
-				return fmt.Errorf("%w: run %s is in status %s", saga.ErrRunFenced, req.RunID, run.Status)
-			}
-			if err := e.coord.TransitionStepTx(ctx, tx, req.RunID, stepSeq, saga.StateAwaitingGate, gateBytes); err != nil {
-				return err
-			}
-			return tx.SetStepGateExpiry(ctx, req.RunID, stepSeq, &expiresAt, e.nowFn())
-		}); err != nil {
-			return nil, err
-		}
-		if e.gateSvc != nil {
-			_ = e.gateSvc.NotifyGate(ctx, gate.GatePayload{
-				RunID:         req.RunID,
-				StepSeq:       stepSeq,
-				ToolName:      req.ToolName,
-				Reversibility: dec.Reversibility,
-				Input:         req.Input,
-				PreSnapshot:   tc.Preflight,
-				Reason:        dec.Reason,
-			})
-		}
-		return nil, &GateError{
-			RunID:     req.RunID,
-			StepSeq:   stepSeq,
-			ToolName:  req.ToolName,
-			Reason:    dec.Reason,
-			ExpiresAt: expiresAt.UTC().Format(time.RFC3339),
-		}
+		return nil, e.pauseStepAtGate(ctx, req.RunID, stepSeq, req.ToolName, dec.Reversibility, manifest, req.Input, tc.Preflight, dec.RuleID, dec.Reason)
 
 	case policy.ActionDelayOutbox:
 		window := parseRecallWindow(manifest.Spec.RecallWindow)
@@ -638,7 +644,25 @@ func (e *Executor) executeForwardWithLease(ctx context.Context, manifest *ocs.Ma
 		return nil, err
 	}
 	outBytes, _ := json.Marshal(res.Extracted)
-	if err := e.coord.TransitionStep(persistCtx, step.RunID, step.StepSeq, saga.StateCommitted, outBytes); err != nil {
+	commitTime := e.nowFn()
+	var undoDeadline *time.Time
+	if manifest.Spec.UndoableUntil != nil && strings.TrimSpace(manifest.Spec.UndoableUntil.MaxUndoWindow) != "" {
+		win, parseErr := time.ParseDuration(manifest.Spec.UndoableUntil.MaxUndoWindow)
+		if parseErr != nil || win <= 0 {
+			return nil, fmt.Errorf("gateway: invalid max_undo_window %q", manifest.Spec.UndoableUntil.MaxUndoWindow)
+		}
+		dl := commitTime.Add(win)
+		undoDeadline = &dl
+	}
+	if err := e.store.WithTx(persistCtx, func(tx ledger.Tx) error {
+		if err := e.coord.TransitionStepTx(persistCtx, tx, step.RunID, step.StepSeq, saga.StateCommitted, outBytes); err != nil {
+			return err
+		}
+		if undoDeadline != nil {
+			return tx.SetStepUndoDeadline(persistCtx, step.RunID, step.StepSeq, undoDeadline, commitTime)
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	e.metrics.RecordStep(step.ToolName, string(saga.StateCommitted), elapsed)
@@ -1020,8 +1044,20 @@ func (e *Executor) compensateStep(ctx context.Context, runID string, stepSeq int
 		},
 	}
 
-	compRes, compErr := e.runner.RunCompensate(ctx, manifest, tc)
 	persistCtx := context.WithoutCancel(ctx)
+	if manifest.Spec.UndoableUntil != nil {
+		if boundaryReason := e.checkUndoableUntil(ctx, manifest, step, tc); boundaryReason != "" {
+			if err := e.recordCompensationDLQ(persistCtx, step, "UNDO_WINDOW_EXPIRED", boundaryReason); err != nil {
+				return err
+			}
+			if resp != nil {
+				resp.DlqCount++
+			}
+			return nil
+		}
+	}
+
+	compRes, compErr := e.runner.RunCompensate(ctx, manifest, tc)
 	if compErr != nil {
 		dlqReason := "compensation_failed"
 		switch {
@@ -1030,7 +1066,8 @@ func (e *Executor) compensateStep(ctx context.Context, runID string, stepSeq int
 		case errors.Is(compErr, runner.ErrPermissionDenied):
 			dlqReason = "UNDO_PERMISSION_DENIED"
 		}
-		if err := e.recordCompensationDLQ(persistCtx, step, dlqReason, compErr.Error()); err != nil {
+		e.recordUndoFailureBreaker(persistCtx, step.ToolName, redact.Scrub(compErr.Error()))
+		if err := e.recordCompensationDLQ(persistCtx, step, dlqReason, redact.Scrub(compErr.Error())); err != nil {
 			return err
 		}
 		if resp != nil {
@@ -1038,6 +1075,7 @@ func (e *Executor) compensateStep(ctx context.Context, runID string, stepSeq int
 		}
 		return nil
 	}
+	e.recordUndoSuccessBreaker(persistCtx, step.ToolName)
 
 	outMap := make(map[string]any, len(compRes.Extracted)+1)
 	for k, v := range compRes.Extracted {
@@ -1076,15 +1114,27 @@ func (e *Executor) recordCompensationDLQ(ctx context.Context, step *ledger.Step,
 
 func (e *Executor) computeFinalRollbackStatus(ctx context.Context, runID string) (saga.RunStatus, int, error) {
 	var steps []*ledger.Step
+	dlqByStep := map[int]*ledger.DLQEntry{}
 	if err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
 		var err error
 		steps, err = tx.ListSteps(ctx, runID)
-		return err
+		if err != nil {
+			return err
+		}
+		for _, s := range steps {
+			if saga.StepState(s.State) == saga.StateCompensationFailedDLQ {
+				if entry, dErr := tx.GetDLQEntry(ctx, fmt.Sprintf("%s:%d:dlq", runID, s.StepSeq)); dErr == nil {
+					dlqByStep[s.StepSeq] = entry
+				}
+			}
+		}
+		return nil
 	}); err != nil {
 		return "", 0, err
 	}
 	allClean := true
 	dlqCount := 0
+	windowExpired := false
 	for _, s := range steps {
 		switch saga.StepState(s.State) {
 		case saga.StateDenied, saga.StateRejected, saga.StateCancelledInOutbox, saga.StateCompensated:
@@ -1100,12 +1150,18 @@ func (e *Executor) computeFinalRollbackStatus(ctx context.Context, runID string)
 		case saga.StateCompensationFailedDLQ:
 			allClean = false
 			dlqCount++
+			if entry := dlqByStep[s.StepSeq]; entry != nil && entry.Reason == "UNDO_WINDOW_EXPIRED" {
+				windowExpired = true
+			}
 		default:
 			allClean = false
 		}
 	}
 	if allClean {
 		return saga.RunCompensated, dlqCount, nil
+	}
+	if windowExpired {
+		return saga.RunUndoWindowExpired, dlqCount, nil
 	}
 	return saga.RunPartiallyCompensated, dlqCount, nil
 }
@@ -1122,7 +1178,7 @@ func (e *Executor) buildRollbackLeftovers(ctx context.Context, runID string) *le
 		}
 		return nil
 	})
-	rep := &leftovers.Report{Target: runID}
+	rep := &leftovers.Report{Target: redact.Scrub(runID)}
 	for _, s := range steps {
 		var inputMap map[string]any
 		_ = json.Unmarshal(s.InputJSON, &inputMap)
@@ -1148,9 +1204,34 @@ func (e *Executor) buildRollbackLeftovers(ctx context.Context, runID string) *le
 		case saga.StateCompensationFailedDLQ, saga.StateExecuting, saga.StateUnknown, saga.StateCommitted:
 			got := s.State
 			if entry := dlqByStep[s.StepSeq]; entry != nil {
-				got = fmt.Sprintf("%s: %s", entry.Reason, entry.ErrorDetail)
-				if entry.Reason == "UNDO_PERMISSION_DENIED" && rep.ReasonCode == "" {
-					rep.ReasonCode = "UNDO_PERMISSION_DENIED"
+				got = redact.Scrub(fmt.Sprintf("%s: %s", entry.Reason, entry.ErrorDetail))
+				switch entry.Reason {
+				case "UNDO_PERMISSION_DENIED":
+					if rep.ReasonCode == "" {
+						rep.ReasonCode = "UNDO_PERMISSION_DENIED"
+					}
+				case "UNDO_WINDOW_EXPIRED":
+					rep.ReasonCode = "UNDO_WINDOW_EXPIRED"
+					if m != nil && m.Spec.UndoableUntil != nil {
+						hint := redact.Scrub(m.Spec.UndoableUntil.RemediationHint)
+						draftMsg := ""
+						if m.Spec.UndoableUntil.DraftTemplate != "" {
+							if rendered, rErr := runner.RenderTemplate(m.Spec.UndoableUntil.DraftTemplate, runner.TemplateContext{Input: inputMap}); rErr == nil {
+								draftMsg = redact.Scrub(rendered)
+							} else {
+								draftMsg = redact.Scrub(m.Spec.UndoableUntil.DraftTemplate)
+							}
+						}
+						rep.SideEffects = append(rep.SideEffects, leftovers.DeclaredSideEffect{
+							Kind:                 "undo_window_expired",
+							Description:          redact.Scrub(entry.ErrorDetail),
+							SuggestedRemediation: hint,
+							DraftMessage:         draftMsg,
+						})
+						if hint != "" {
+							rep.Recommendations = append(rep.Recommendations, hint)
+						}
+					}
 				}
 			}
 			rep.ResidualDiffs = append(rep.ResidualDiffs, leftovers.ResidualItem{
@@ -1164,10 +1245,158 @@ func (e *Executor) buildRollbackLeftovers(ctx context.Context, runID string) *le
 			}
 		}
 	}
-	if len(rep.ResidualDiffs) > 0 {
-		rep.Recommendations = append(rep.Recommendations, fmt.Sprintf("Inspect DLQ entries for run %s and reconcile residual target state before retrying.", runID))
+	if len(rep.ResidualDiffs) > 0 && len(rep.Recommendations) == 0 {
+		rep.Recommendations = append(rep.Recommendations, fmt.Sprintf("Inspect DLQ entries for run %s and reconcile residual target state before retrying.", redact.Scrub(runID)))
 	}
 	return rep
+}
+
+func (e *Executor) pauseStepAtGate(ctx context.Context, runID string, stepSeq int, toolName, reversibility string, manifest *ocs.Manifest, input, preSnapshot map[string]any, ruleID, rawReason string) error {
+	cleanReason := redact.Scrub(rawReason)
+	gateBytes, _ := json.Marshal(map[string]any{"rule_id": ruleID, "reason": cleanReason})
+	expiresAt := e.nowFn().Add(parseGateTimeout(manifest))
+	if err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
+		run, txErr := tx.GetRun(ctx, runID)
+		if txErr != nil {
+			return txErr
+		}
+		if saga.IsFencedRunStatus(saga.RunStatus(run.Status)) {
+			return fmt.Errorf("%w: run %s is in status %s", saga.ErrRunFenced, runID, run.Status)
+		}
+		if err := e.coord.TransitionStepTx(ctx, tx, runID, stepSeq, saga.StateAwaitingGate, gateBytes); err != nil {
+			return err
+		}
+		return tx.SetStepGateExpiry(ctx, runID, stepSeq, &expiresAt, e.nowFn())
+	}); err != nil {
+		return err
+	}
+	if e.gateSvc != nil {
+		_ = e.gateSvc.NotifyGate(ctx, gate.GatePayload{
+			RunID:         runID,
+			StepSeq:       stepSeq,
+			ToolName:      toolName,
+			Reversibility: reversibility,
+			Input:         input,
+			PreSnapshot:   preSnapshot,
+			Reason:        cleanReason,
+		})
+	}
+	return &GateError{
+		RunID:     runID,
+		StepSeq:   stepSeq,
+		ToolName:  toolName,
+		Reason:    cleanReason,
+		ExpiresAt: expiresAt.UTC().Format(time.RFC3339),
+	}
+}
+
+func (e *Executor) checkUndoableUntil(ctx context.Context, m *ocs.Manifest, step *ledger.Step, tc runner.TemplateContext) string {
+	uu := m.Spec.UndoableUntil
+	if uu == nil {
+		return ""
+	}
+	now := e.nowFn()
+	if step.UndoDeadlineAt != nil && now.After(*step.UndoDeadlineAt) {
+		return fmt.Sprintf("UNDO_WINDOW_EXPIRED: undo deadline %s passed (now=%s)", step.UndoDeadlineAt.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339))
+	}
+	if len(uu.StateGuards) > 0 {
+		if m.Spec.Preflight == nil {
+			return "UNDO_WINDOW_EXPIRED: state_guards require spec.preflight to verify live state (fail-closed)"
+		}
+		probeRes, pErr := e.runner.RunPreflight(ctx, m, tc)
+		if pErr != nil {
+			return fmt.Sprintf("UNDO_WINDOW_EXPIRED: state_guards live probe failed: %s", redact.Scrub(pErr.Error()))
+		}
+		var stateData any
+		if len(bytes.TrimSpace(probeRes.RawBody)) > 0 {
+			dec := json.NewDecoder(bytes.NewReader(probeRes.RawBody))
+			dec.UseNumber()
+			if err := dec.Decode(&stateData); err != nil {
+				return "UNDO_WINDOW_EXPIRED: live probe returned unreadable JSON (fail-closed)"
+			}
+		} else {
+			stateData = probeRes.Extracted
+		}
+		passed, detail, evalErr := ocs.EvaluatePredicates(stateData, uu.StateGuards)
+		if evalErr != nil {
+			return fmt.Sprintf("UNDO_WINDOW_EXPIRED: state guard error: %v", evalErr)
+		}
+		if !passed {
+			return fmt.Sprintf("UNDO_WINDOW_EXPIRED: %s", redact.Scrub(detail))
+		}
+	}
+	return ""
+}
+
+func (e *Executor) isToolBreakerOpen(ctx context.Context, toolName string) (bool, string, error) {
+	var b *ledger.ToolBreaker
+	err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
+		var txErr error
+		b, txErr = tx.GetToolBreaker(ctx, toolName)
+		if errors.Is(txErr, ledger.ErrNotFound) {
+			return nil
+		}
+		return txErr
+	})
+	if err != nil {
+		return false, "", err
+	}
+	if b != nil && b.State == "OPEN_REQUIRE_APPROVAL" {
+		return true, fmt.Sprintf("UNDO_CIRCUIT_BREAKER_OPEN: tool %s tripped after %d consecutive undo failures (last_error=%s)", toolName, b.ConsecutiveUndoFailures, redact.Scrub(b.LastErrorRedacted)), nil
+	}
+	return false, "", nil
+}
+
+func (e *Executor) recordUndoFailureBreaker(ctx context.Context, toolName, errDetail string) {
+	now := e.nowFn()
+	cleanErr := redact.Scrub(errDetail)
+	_ = e.store.WithTx(ctx, func(tx ledger.Tx) error {
+		b, err := tx.GetToolBreaker(ctx, toolName)
+		if errors.Is(err, ledger.ErrNotFound) {
+			b = &ledger.ToolBreaker{
+				ToolName:  toolName,
+				State:     "CLOSED",
+				Threshold: e.breakerThreshold,
+			}
+		} else if err != nil {
+			return err
+		}
+		if b.Threshold < 1 {
+			b.Threshold = e.breakerThreshold
+		}
+		b.ConsecutiveUndoFailures++
+		b.LastErrorRedacted = cleanErr
+		b.UpdatedAt = now
+		if b.ConsecutiveUndoFailures >= b.Threshold && b.State != "OPEN_REQUIRE_APPROVAL" {
+			b.State = "OPEN_REQUIRE_APPROVAL"
+			b.TrippedAt = &now
+			slog.Warn("tool circuit breaker tripped",
+				"tool", toolName,
+				"state", b.State,
+				"consecutive_undo_failures", b.ConsecutiveUndoFailures,
+				"threshold", b.Threshold,
+				"last_error", cleanErr,
+			)
+		}
+		return tx.UpsertToolBreaker(ctx, b)
+	})
+}
+
+func (e *Executor) recordUndoSuccessBreaker(ctx context.Context, toolName string) {
+	now := e.nowFn()
+	_ = e.store.WithTx(ctx, func(tx ledger.Tx) error {
+		b, err := tx.GetToolBreaker(ctx, toolName)
+		if errors.Is(err, ledger.ErrNotFound) || err != nil {
+			return nil
+		}
+		if b.State == "CLOSED" && b.ConsecutiveUndoFailures > 0 {
+			b.ConsecutiveUndoFailures = 0
+			b.LastErrorRedacted = ""
+			b.UpdatedAt = now
+			return tx.UpsertToolBreaker(ctx, b)
+		}
+		return nil
+	})
 }
 
 // ReapExpiredLeases finds crashed EXECUTING and stuck COMPENSATING steps with

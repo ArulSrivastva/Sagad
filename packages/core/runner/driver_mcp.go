@@ -207,7 +207,9 @@ func (d *MCPDriver) call(ctx context.Context, m *ocs.Manifest, op *ocs.Operation
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal(respBody, &rpcResp); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(respBody))
+	dec.UseNumber()
+	if err := dec.Decode(&rpcResp); err != nil {
 		return nil, fmt.Errorf("%w: invalid mcp json response: %v", ErrNonRetryable, err)
 	}
 	if rpcResp.Error != nil {
@@ -228,9 +230,11 @@ func (d *MCPDriver) call(ctx context.Context, m *ocs.Manifest, op *ocs.Operation
 	} else {
 		extracted = payload
 	}
+	rawExtracted, _ := json.Marshal(payload)
 	return &ExecResult{
 		Extracted:       extracted,
 		StatusCode:      resp.StatusCode,
+		RawBody:         rawExtracted,
 		RedactedSummary: map[string]any{"phase": phase, "tool": toolName, "status_code": resp.StatusCode},
 	}, nil
 }

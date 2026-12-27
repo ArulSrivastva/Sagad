@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -87,7 +88,14 @@ func main() {
 	watchOnly := flag.Bool("watch-only", envOr("SAGAD_WATCH_ONLY", "") == "true", "Run in non-blocking Watch-Only Shadow Mode (record write coverage without blocking traffic)")
 	watchUpstream := flag.String("watch-upstream", envOr("SAGAD_WATCH_UPSTREAM", ""), "Upstream HTTP/MCP URL for Watch-Only Shadow Mode")
 	watchDB := flag.String("watch-db", envOr("SAGAD_WATCH_DB", "sagad-watch.db"), "SQLite WAL database path for Watch-Only Shadow Mode telemetry")
+	undoBreakerThresholdStr := flag.String("undo-breaker-threshold", envOr("SAGAD_UNDO_BREAKER_THRESHOLD", "3"), "Consecutive undo failures before tripping tool circuit breaker (must be >= 1)")
 	flag.Parse()
+
+	breakerThreshold, err := strconv.Atoi(strings.TrimSpace(*undoBreakerThresholdStr))
+	if err != nil || breakerThreshold < 1 {
+		slog.Error("invalid --undo-breaker-threshold / SAGAD_UNDO_BREAKER_THRESHOLD (must be >= 1)", "value", *undoBreakerThresholdStr)
+		os.Exit(1)
+	}
 
 	if *showVersion {
 		fmt.Println(versionString())
@@ -275,11 +283,16 @@ func main() {
 		AllowPrivateNetwork: *allowPrivate,
 	}, store, coord)
 
-	exec := gateway.NewExecutor(store, coord, pe, compRunner, gateSvc, manifests).
+	exec, err := gateway.NewExecutor(store, coord, pe, compRunner, gateSvc, manifests).
 		WithLeaseTTL(*leaseTTL).
 		WithWorkerID(workerID).
 		WithMetrics(metricsReg).
-		WithAuditAnchor(anchorSink, signingKey)
+		WithAuditAnchor(anchorSink, signingKey).
+		WithUndoBreakerThreshold(breakerThreshold)
+	if err != nil {
+		logger.Error("invalid executor configuration", "error", err)
+		os.Exit(1)
+	}
 	worker := outbox.NewWorker(outbox.Config{WorkerID: workerID + "-outbox", Logger: logger}, store, coord, compRunner, manifests)
 
 	var origins []string
