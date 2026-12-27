@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"text/template/parse"
+	"time"
 
 	"github.com/ArulSrivastva/Sagad/schemas"
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -427,6 +428,152 @@ func runStaticLints(file string, m *Manifest) []ValidationError {
 					Field:   "spec.shadow.forwardValue",
 					Message: err.Error(),
 				})
+			}
+		}
+	}
+
+	// Lint 10: UNDO_PREFLIGHT_INVALID & UNDOABLE_UNTIL_INVALID
+	if up := m.Spec.UndoPreflight; up != nil {
+		drv := up.Driver
+		if drv == "" {
+			drv = string(m.Spec.Driver)
+		}
+		switch Driver(drv) {
+		case DriverHTTP:
+			if strings.TrimSpace(up.Method) == "" || strings.TrimSpace(up.URL) == "" {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeUndoPreflightInvalid,
+					Field:   "spec.undo_preflight",
+					Message: "http undo_preflight must specify method and url",
+				})
+			}
+			if up.URL != "" && !strings.HasPrefix(up.URL, "https://") && !strings.HasPrefix(up.URL, "http://") {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeHTTPURLScheme,
+					Field:   "spec.undo_preflight.url",
+					Message: fmt.Sprintf("undo_preflight.url must start with https:// or http://, got %q", up.URL),
+				})
+			}
+		case DriverMCP:
+			toolName := strings.TrimSpace(up.ToolName)
+			if toolName == "" {
+				toolName = strings.TrimSpace(up.Tool)
+			}
+			if toolName == "" {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeUndoPreflightInvalid,
+					Field:   "spec.undo_preflight.tool",
+					Message: "mcp undo_preflight must specify tool or toolName",
+				})
+			}
+			if up.ServerURL != "" && !strings.HasPrefix(up.ServerURL, "https://") && !strings.HasPrefix(up.ServerURL, "http://") {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeHTTPURLScheme,
+					Field:   "spec.undo_preflight.serverUrl",
+					Message: fmt.Sprintf("undo_preflight.serverUrl must start with https:// or http://, got %q", up.ServerURL),
+				})
+			}
+		default:
+			errs = append(errs, ValidationError{
+				File:    file,
+				Code:    CodeUndoPreflightInvalid,
+				Field:   "spec.undo_preflight.driver",
+				Message: fmt.Sprintf("unsupported undo_preflight driver %q (expected http or mcp)", drv),
+			})
+		}
+		if up.Timeout != "" {
+			if d, err := time.ParseDuration(up.Timeout); err != nil || d <= 0 {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeUndoPreflightInvalid,
+					Field:   "spec.undo_preflight.timeout",
+					Message: fmt.Sprintf("invalid positive duration %q", up.Timeout),
+				})
+			}
+		}
+		for _, pair := range []struct {
+			field, tmpl string
+		}{
+			{"spec.undo_preflight.url", up.URL},
+			{"spec.undo_preflight.bodyTemplate", up.BodyTemplate},
+			{"spec.undo_preflight.serverUrl", up.ServerURL},
+			{"spec.undo_preflight.argumentsTemplate", up.ArgumentsTemplate},
+		} {
+			if pair.tmpl != "" {
+				if err := checkTemplateSandbox(pair.field, pair.tmpl); err != nil {
+					errs = append(errs, ValidationError{
+						File:    file,
+						Code:    CodeTemplateSandbox,
+						Field:   pair.field,
+						Message: err.Error(),
+					})
+				}
+			}
+		}
+		for hName, hVal := range up.Headers {
+			field := "spec.undo_preflight.headers." + hName
+			if err := checkTemplateSandbox(field, hVal); err != nil {
+				errs = append(errs, ValidationError{File: file, Code: CodeTemplateSandbox, Field: field, Message: err.Error()})
+			}
+			if strings.Contains(hVal, ".secret.") && !redactedHeaders[strings.ToLower(hName)] {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeSecretRedaction,
+					Field:   field,
+					Message: fmt.Sprintf("header %q references .secret. and must be listed in spec.audit.redactFields", hName),
+				})
+			}
+		}
+		for idx, a := range up.Assertions {
+			if !HasPredicateConstraint(a) {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeUndoPreflightInvalid,
+					Field:   fmt.Sprintf("spec.undo_preflight.assertions[%d]", idx),
+					Message: "assertion predicate must define at least one condition",
+				})
+			}
+		}
+	}
+
+	if uu := m.Spec.UndoableUntil; uu != nil {
+		if strings.TrimSpace(uu.MaxUndoWindow) != "" {
+			if d, err := time.ParseDuration(uu.MaxUndoWindow); err != nil || d <= 0 {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeUndoableUntilInvalid,
+					Field:   "spec.undoable_until.max_undo_window",
+					Message: fmt.Sprintf("max_undo_window %q must be a positive duration (e.g., 30m, 24h)", uu.MaxUndoWindow),
+				})
+			}
+		}
+		for idx, g := range uu.StateGuards {
+			if !HasPredicateConstraint(g) {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeUndoableUntilInvalid,
+					Field:   fmt.Sprintf("spec.undoable_until.state_guards[%d]", idx),
+					Message: fmt.Sprintf("state_guard %q must declare equals, not_equals, allowed_values, forbidden_values, or numeric bounds", g.Path),
+				})
+			}
+			for _, b := range []struct {
+				name string
+				val  any
+			}{{"gt", g.GT}, {"gte", g.GTE}, {"lt", g.LT}, {"lte", g.LTE}} {
+				if b.val != nil {
+					if _, ok := ToExactRat(b.val); !ok {
+						errs = append(errs, ValidationError{
+							File:    file,
+							Code:    CodeUndoableUntilInvalid,
+							Field:   fmt.Sprintf("spec.undoable_until.state_guards[%d].%s", idx, b.name),
+							Message: fmt.Sprintf("invalid numeric bound %v", b.val),
+						})
+					}
+				}
 			}
 		}
 	}

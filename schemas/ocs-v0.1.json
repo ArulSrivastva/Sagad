@@ -80,6 +80,8 @@
             "reason": { "type": "string" }
           }
         },
+        "undo_preflight": { "$ref": "#/$defs/UndoPreflight" },
+        "undoable_until": { "$ref": "#/$defs/UndoableUntil" },
         "leftovers": { "$ref": "#/$defs/LeftoverList" },
         "irreversible_side_effects": { "$ref": "#/$defs/LeftoverList" },
         "audit": {
@@ -149,6 +151,62 @@
           "suggested_remediation": { "type": "string" },
           "draft_template": { "type": "string" }
         }
+      }
+    },
+    "StateGuardPredicate": {
+      "type": "object",
+      "required": ["path"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "equals": {},
+        "not_equals": {},
+        "allowed_values": { "type": "array", "minItems": 1 },
+        "forbidden_values": { "type": "array", "minItems": 1 },
+        "gt": { "type": ["number", "string"] },
+        "gte": { "type": ["number", "string"] },
+        "lt": { "type": ["number", "string"] },
+        "lte": { "type": ["number", "string"] }
+      }
+    },
+    "UndoPreflight": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "driver": { "enum": ["http", "mcp"] },
+        "method": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
+        "url": { "type": "string" },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+        "bodyTemplate": { "type": "string" },
+        "expected_status": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "integer", "minimum": 100, "maximum": 599 }
+        },
+        "serverUrl": { "type": "string" },
+        "tool": { "type": "string" },
+        "toolName": { "type": "string" },
+        "arguments": { "type": "object" },
+        "argumentsTemplate": { "type": "string" },
+        "assertions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/StateGuardPredicate" }
+        },
+        "timeout": { "type": "string" },
+        "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 60000 }
+      }
+    },
+    "UndoableUntil": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_undo_window": { "type": "string", "minLength": 1 },
+        "state_guards": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/StateGuardPredicate" }
+        },
+        "remediation_hint": { "type": "string" },
+        "draft_template": { "type": "string" }
       }
     }
   }

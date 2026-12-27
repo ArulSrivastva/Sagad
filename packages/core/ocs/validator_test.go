@@ -430,3 +430,56 @@ spec:
 		t.Fatalf("expected validation error for invalid onViolation enum")
 	}
 }
+
+func TestUndoPreflightAndUndoableUntilValidation(t *testing.T) {
+	valid := `apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: order.cancel_window
+  version: 0.1.0
+spec:
+  reversibility: reversible
+  driver: http
+  inputSchema: { type: object }
+  preflight:
+    timeoutMs: 1000
+    method: GET
+    url: "https://example.com/order/{{ .input.id }}"
+  forward:
+    timeoutMs: 1000
+    method: POST
+    url: "https://example.com/order/{{ .input.id }}"
+  compensate:
+    timeoutMs: 1000
+    method: DELETE
+    url: "https://example.com/order/{{ .input.id }}"
+  undo_preflight:
+    method: GET
+    url: "https://example.com/order/{{ .input.id }}/undo-check"
+    expected_status: [200]
+    timeout: 2s
+    assertions:
+      - path: "$.reversible"
+        equals: true
+  undoable_until:
+    max_undo_window: 24h
+    state_guards:
+      - path: "$.status"
+        allowed_values: ["pending", "confirmed"]
+        forbidden_values: ["dispatched"]
+    remediation_hint: "Issue manual carrier intercept"
+`
+	if _, errs := ocs.ValidateBytes("valid_runtime_guards.yaml", []byte(valid)); len(errs) != 0 {
+		t.Fatalf("expected valid undo_preflight/undoable_until manifest, got %v", errs)
+	}
+
+	negWindow := strings.Replace(valid, "max_undo_window: 24h", "max_undo_window: -5m", 1)
+	if _, errs := ocs.ValidateBytes("neg_window.yaml", []byte(negWindow)); !hasCode(errs, ocs.CodeUndoableUntilInvalid) {
+		t.Fatalf("expected %s on negative max_undo_window, got %v", ocs.CodeUndoableUntilInvalid, errs)
+	}
+
+	badWindow := strings.Replace(valid, "max_undo_window: 24h", "max_undo_window: not_a_duration", 1)
+	if _, errs := ocs.ValidateBytes("bad_window.yaml", []byte(badWindow)); !hasCode(errs, ocs.CodeUndoableUntilInvalid) {
+		t.Fatalf("expected %s on bad max_undo_window, got %v", ocs.CodeUndoableUntilInvalid, errs)
+	}
+}

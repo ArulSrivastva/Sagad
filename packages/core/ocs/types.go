@@ -65,13 +65,54 @@ type Spec struct {
 	InputSchema   map[string]any `json:"inputSchema" yaml:"inputSchema"`
 	Preflight     *Operation     `json:"preflight,omitempty" yaml:"preflight,omitempty"`
 	Forward       *Operation     `json:"forward" yaml:"forward"`
-	Compensate         *Operation          `json:"compensate,omitempty" yaml:"compensate,omitempty"`
-	DriftCheck         *DriftCheck         `json:"driftCheck,omitempty" yaml:"driftCheck,omitempty"`
-	ReversibilityGuard      *ReversibilityGuard     `json:"reversibilityGuard,omitempty" yaml:"reversibilityGuard,omitempty"`
-	Leftovers               []LeftoverDeclaration   `json:"leftovers,omitempty" yaml:"leftovers,omitempty"`
-	IrreversibleSideEffects []LeftoverDeclaration   `json:"irreversible_side_effects,omitempty" yaml:"irreversible_side_effects,omitempty"`
-	Audit                   *AuditConfig            `json:"audit,omitempty" yaml:"audit,omitempty"`
-	Shadow                  *ShadowConfig           `json:"shadow,omitempty" yaml:"shadow,omitempty"`
+	Compensate              *Operation            `json:"compensate,omitempty" yaml:"compensate,omitempty"`
+	DriftCheck              *DriftCheck           `json:"driftCheck,omitempty" yaml:"driftCheck,omitempty"`
+	ReversibilityGuard      *ReversibilityGuard   `json:"reversibilityGuard,omitempty" yaml:"reversibilityGuard,omitempty"`
+	UndoPreflight           *UndoPreflightConfig  `json:"undo_preflight,omitempty" yaml:"undo_preflight,omitempty"`
+	UndoableUntil           *UndoableUntilConfig  `json:"undoable_until,omitempty" yaml:"undoable_until,omitempty"`
+	Leftovers               []LeftoverDeclaration `json:"leftovers,omitempty" yaml:"leftovers,omitempty"`
+	IrreversibleSideEffects []LeftoverDeclaration `json:"irreversible_side_effects,omitempty" yaml:"irreversible_side_effects,omitempty"`
+	Audit                   *AuditConfig          `json:"audit,omitempty" yaml:"audit,omitempty"`
+	Shadow                  *ShadowConfig         `json:"shadow,omitempty" yaml:"shadow,omitempty"`
+}
+
+// UndoPreflightConfig declares a pre-act viability probe executed before forward writes.
+type UndoPreflightConfig struct {
+	Driver            string                `json:"driver,omitempty" yaml:"driver,omitempty"`
+	Method            string                `json:"method,omitempty" yaml:"method,omitempty"`
+	URL               string                `json:"url,omitempty" yaml:"url,omitempty"`
+	Headers           map[string]string     `json:"headers,omitempty" yaml:"headers,omitempty"`
+	BodyTemplate      string                `json:"bodyTemplate,omitempty" yaml:"bodyTemplate,omitempty"`
+	ExpectedStatus    []int                 `json:"expected_status,omitempty" yaml:"expected_status,omitempty"`
+	ServerURL         string                `json:"serverUrl,omitempty" yaml:"serverUrl,omitempty"`
+	Tool              string                `json:"tool,omitempty" yaml:"tool,omitempty"`
+	ToolName          string                `json:"toolName,omitempty" yaml:"toolName,omitempty"`
+	Arguments         map[string]any        `json:"arguments,omitempty" yaml:"arguments,omitempty"`
+	ArgumentsTemplate string                `json:"argumentsTemplate,omitempty" yaml:"argumentsTemplate,omitempty"`
+	Assertions        []StateGuardPredicate `json:"assertions,omitempty" yaml:"assertions,omitempty"`
+	Timeout           string                `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	TimeoutMs         int                   `json:"timeoutMs,omitempty" yaml:"timeoutMs,omitempty"`
+}
+
+// UndoableUntilConfig defines time and state point-of-no-return boundaries for undo.
+type UndoableUntilConfig struct {
+	MaxUndoWindow   string                `json:"max_undo_window,omitempty" yaml:"max_undo_window,omitempty"`
+	StateGuards     []StateGuardPredicate `json:"state_guards,omitempty" yaml:"state_guards,omitempty"`
+	RemediationHint string                `json:"remediation_hint,omitempty" yaml:"remediation_hint,omitempty"`
+	DraftTemplate   string                `json:"draft_template,omitempty" yaml:"draft_template,omitempty"`
+}
+
+// StateGuardPredicate defines a strict, declarative JSON-path predicate without code eval.
+type StateGuardPredicate struct {
+	Path            string `json:"path" yaml:"path"`
+	Equals          any    `json:"equals,omitempty" yaml:"equals,omitempty"`
+	NotEquals       any    `json:"not_equals,omitempty" yaml:"not_equals,omitempty"`
+	AllowedValues   []any  `json:"allowed_values,omitempty" yaml:"allowed_values,omitempty"`
+	ForbiddenValues []any  `json:"forbidden_values,omitempty" yaml:"forbidden_values,omitempty"`
+	GT              any    `json:"gt,omitempty" yaml:"gt,omitempty"`
+	GTE             any    `json:"gte,omitempty" yaml:"gte,omitempty"`
+	LT              any    `json:"lt,omitempty" yaml:"lt,omitempty"`
+	LTE             any    `json:"lte,omitempty" yaml:"lte,omitempty"`
 }
 
 // LeftoverDeclaration describes an external side effect that remains after
@@ -175,4 +216,6 @@ const (
 	CodeRetryBackoffInversion  = "RETRY_BACKOFF_INVERSION"
 	CodeDriftCheckIncomplete    = "DRIFT_CHECK_INCOMPLETE"
 	CodeReversibilityGuard      = "REVERSIBILITY_GUARD_INVALID"
+	CodeUndoPreflightInvalid    = "UNDO_PREFLIGHT_INVALID"
+	CodeUndoableUntilInvalid    = "UNDOABLE_UNTIL_INVALID"
 )
