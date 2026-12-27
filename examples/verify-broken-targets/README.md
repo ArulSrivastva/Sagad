@@ -1,32 +1,42 @@
 # Broken-Undo Benchmark Suite (`examples/verify-broken-targets/`)
 
-Six self-contained, zero-dependency targets demonstrating what `sagactl verify --probe / --act / --undo` catches:
+Ten self-contained, zero-dependency benchmark targets demonstrating the real-world undo bugs that `sagactl verify --probe / --act / --undo --torture` catches:
 
-| Directory | Behavior | Expected Exit Code |
-| :--- | :--- | :--- |
-| `honest/` | Tracks `SAGAD_CALL_KEY`, truly reverts, idempotent undo | `0` (`PASS`) |
-| `lying-noop-undo/` | Exits `0` on undo while leaving balance untouched | `2` (`FAIL`) |
-| `partial-restore/` | Reverts only half the delta while exiting `0` | `2` (`FAIL`) |
-| `double-apply-retry/` | Ignores `SAGAD_CALL_KEY` and doubles mutation on retry | `2` (`FAIL`) |
-| `non-idempotent-undo/` | Subtracts again when undo is replayed | `2` (`FAIL`) |
-| `timeout-after-write/` | Commits mutation to state, then exits non-zero / times out | `2` (`FAIL`) |
+| Directory | Failure Mode | Expected Exit Code | Catching Phase |
+| :--- | :--- | :---: | :--- |
+| `01-honest/` | Delta compensation, idempotent key tracking, exact `int64`/UTF-8, fail-closed `UNDO_PERMISSION_DENIED` | `0` | All pass |
+| `02-lying-noop-undo/` | Undo returns `200 OK` / exit `0` while leaving state untouched | `2` | `HAPPY_PATH_ROUNDTRIP` |
+| `03-partial-restore/` | Undo reverts only 50% of the mutation while returning exit `0` | `2` | `HAPPY_PATH_ROUNDTRIP` |
+| `04-double-apply-retry/` | Act ignores `SAGAD_CALL_KEY` on retry and applies twice | `2` | `CLIENT_RETRY_DEDUP` |
+| `05-non-idempotent-undo/` | Undo subtracts again on replay, corrupting baseline negative | `2` | `IDEMPOTENT_UNDO_REPEAT` |
+| `06-timeout-after-write/` | Commits mutation before crashing/timing out mid-response | `2` | `HAPPY_PATH_ROUNDTRIP` |
+| `07-expired-key-double-undo/` | Cache key TTL expires and late replay subtracts a second time | `2` | `LATE_UNDO_REPLAY` |
+| `08-snapshot-clobbers-agent-b/` | Undo blindly restores stale `S0` snapshot, wiping Agent B's concurrent edit | `2` | `CONCURRENT_AGENT_SURVIVAL` |
+| `09-silent-auth-swallow/` | Undo swallows HTTP 401/403 and exits `0` leaving un-reverted state | `2` | `MIDFLIGHT_PERMISSION_REVOKE` |
+| `10-unicode-precision-corrupt/` | `float64` rounds `9007199254740993` -> `9007199254740992` & corrupts UTF-8 | `2` | `ODD_INPUTS_AND_CHAINS` |
+
+See [`CONTRIBUTING_TARGETS.md`](CONTRIBUTING_TARGETS.md) to contribute new real-world broken undo targets.
 
 ## Quick Run (Any OS)
 
 ```bash
 go build -o /tmp/verify-target ./examples/verify-broken-targets/target
 
-# Passes (exit 0) -- ignores volatile updated_at timestamp
+# 01-honest: Passes (exit 0) across happy path + retry + replay + odd inputs + concurrent B + auth revoke
 sagactl verify \
-  --probe "/tmp/verify-target -mode=honest -state=/tmp/s.json -op=probe" \
-  --act   "/tmp/verify-target -mode=honest -state=/tmp/s.json -op=act" \
-  --undo  "/tmp/verify-target -mode=honest -state=/tmp/s.json -op=undo" \
-  --ignore-fields updated_at
+  --probe "/tmp/verify-target -mode=01-honest -state=/tmp/s1.json -op=probe" \
+  --act   "/tmp/verify-target -mode=01-honest -state=/tmp/s1.json -op=act" \
+  --undo  "/tmp/verify-target -mode=01-honest -state=/tmp/s1.json -op=undo" \
+  --concurrent-act "/tmp/verify-target -mode=01-honest -state=/tmp/s1.json -op=concurrent_act" \
+  --ignore-fields updated_at \
+  --torture
 
-# Fails (exit 2) -- catches lying no-op undo
+# 08-snapshot-clobbers-agent-b: Fails (exit 2) catching silent concurrent overwrite
 sagactl verify \
-  --probe "/tmp/verify-target -mode=lying-noop-undo -state=/tmp/s2.json -op=probe" \
-  --act   "/tmp/verify-target -mode=lying-noop-undo -state=/tmp/s2.json -op=act" \
-  --undo  "/tmp/verify-target -mode=lying-noop-undo -state=/tmp/s2.json -op=undo" \
-  --ignore-fields updated_at
+  --probe "/tmp/verify-target -mode=08-snapshot-clobbers-agent-b -state=/tmp/s8.json -op=probe" \
+  --act   "/tmp/verify-target -mode=08-snapshot-clobbers-agent-b -state=/tmp/s8.json -op=act" \
+  --undo  "/tmp/verify-target -mode=08-snapshot-clobbers-agent-b -state=/tmp/s8.json -op=undo" \
+  --concurrent-act "/tmp/verify-target -mode=08-snapshot-clobbers-agent-b -state=/tmp/s8.json -op=concurrent_act" \
+  --ignore-fields updated_at \
+  --torture
 ```
