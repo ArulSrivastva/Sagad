@@ -161,6 +161,12 @@ func (c *Coordinator) RegisterStep(ctx context.Context, runID string, stepSeq in
 // RegisterStepTx derives deterministic forward and compensate idempotency keys
 // and persists the step in PENDING state inside the caller's active ledger.Tx.
 func (c *Coordinator) RegisterStepTx(ctx context.Context, tx ledger.Tx, runID string, stepSeq int, toolName, reversibility string, inputJSON []byte) (*ledger.Step, error) {
+	return c.RegisterStepWithCallKeyTx(ctx, tx, runID, stepSeq, toolName, reversibility, "", inputJSON)
+}
+
+// RegisterStepWithCallKeyTx persists a PENDING step with an optional client_call_key
+// for retry deduplication inside the caller's active ledger.Tx.
+func (c *Coordinator) RegisterStepWithCallKeyTx(ctx context.Context, tx ledger.Tx, runID string, stepSeq int, toolName, reversibility, clientCallKey string, inputJSON []byte) (*ledger.Step, error) {
 	fwdKey, err := DeriveIdempotencyKey(runID, stepSeq, PhaseForward)
 	if err != nil {
 		return nil, err
@@ -179,6 +185,7 @@ func (c *Coordinator) RegisterStepTx(ctx context.Context, tx ledger.Tx, runID st
 		State:                    string(StatePending),
 		ForwardIdempotencyKey:    fwdKey,
 		CompensateIdempotencyKey: cmpKey,
+		ClientCallKey:            clientCallKey,
 		InputJSON:                inputJSON,
 		CreatedAt:                now,
 		UpdatedAt:                now,
@@ -370,7 +377,7 @@ func (c *Coordinator) BuildRollbackPlan(ctx context.Context, runID string) ([]Ro
 					State:         state,
 					Action:        ActionCompensate,
 				})
-			case "irreversible":
+			case "irreversible", "delayed_recall":
 				plan = append(plan, RollbackAction{
 					StepSeq:       s.StepSeq,
 					ToolName:      s.ToolName,

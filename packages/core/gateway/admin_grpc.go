@@ -143,22 +143,22 @@ func RegisterAdminServer(s *grpc.Server, srv AdminService) {
 		ServiceName: adminServiceName,
 		HandlerType: (*AdminService)(nil),
 		Methods: []grpc.MethodDesc{
-			{MethodName: "ListRuns", Handler: unaryHandler(func(ctx context.Context, r *ListRunsRequest) (*ListRunsResponse, error) { return srv.ListRuns(ctx, r) })},
-			{MethodName: "GetRunDiff", Handler: unaryHandler(func(ctx context.Context, r *GetRunDiffRequest) (*GetRunDiffResponse, error) { return srv.GetRunDiff(ctx, r) })},
-			{MethodName: "ApproveStep", Handler: unaryHandler(func(ctx context.Context, r *StepDecisionRequest) (*StepDecisionResponse, error) { return srv.ApproveStep(ctx, r) })},
-			{MethodName: "RejectStep", Handler: unaryHandler(func(ctx context.Context, r *StepDecisionRequest) (*StepDecisionResponse, error) { return srv.RejectStep(ctx, r) })},
-			{MethodName: "RollbackRun", Handler: unaryHandler(func(ctx context.Context, r *RollbackRunRequest) (*RollbackRunResponse, error) { return srv.RollbackRun(ctx, r) })},
-			{MethodName: "ListDLQ", Handler: unaryHandler(func(ctx context.Context, r *ListDLQRequest) (*ListDLQResponse, error) { return srv.ListDLQ(ctx, r) })},
-			{MethodName: "RetryDLQStep", Handler: unaryHandler(func(ctx context.Context, r *RetryDLQStepRequest) (*RetryDLQStepResponse, error) { return srv.RetryDLQStep(ctx, r) })},
-			{MethodName: "ResolveDLQEntry", Handler: unaryHandler(func(ctx context.Context, r *ResolveDLQEntryRequest) (*ResolveDLQEntryResponse, error) { return srv.ResolveDLQEntry(ctx, r) })},
-			{MethodName: "VerifyAudit", Handler: unaryHandler(func(ctx context.Context, r *VerifyAuditRequest) (*VerifyAuditResponse, error) { return srv.VerifyAudit(ctx, r) })},
+			{MethodName: "ListRuns", Handler: unaryHandler("ListRuns", func(ctx context.Context, r *ListRunsRequest) (*ListRunsResponse, error) { return srv.ListRuns(ctx, r) })},
+			{MethodName: "GetRunDiff", Handler: unaryHandler("GetRunDiff", func(ctx context.Context, r *GetRunDiffRequest) (*GetRunDiffResponse, error) { return srv.GetRunDiff(ctx, r) })},
+			{MethodName: "ApproveStep", Handler: unaryHandler("ApproveStep", func(ctx context.Context, r *StepDecisionRequest) (*StepDecisionResponse, error) { return srv.ApproveStep(ctx, r) })},
+			{MethodName: "RejectStep", Handler: unaryHandler("RejectStep", func(ctx context.Context, r *StepDecisionRequest) (*StepDecisionResponse, error) { return srv.RejectStep(ctx, r) })},
+			{MethodName: "RollbackRun", Handler: unaryHandler("RollbackRun", func(ctx context.Context, r *RollbackRunRequest) (*RollbackRunResponse, error) { return srv.RollbackRun(ctx, r) })},
+			{MethodName: "ListDLQ", Handler: unaryHandler("ListDLQ", func(ctx context.Context, r *ListDLQRequest) (*ListDLQResponse, error) { return srv.ListDLQ(ctx, r) })},
+			{MethodName: "RetryDLQStep", Handler: unaryHandler("RetryDLQStep", func(ctx context.Context, r *RetryDLQStepRequest) (*RetryDLQStepResponse, error) { return srv.RetryDLQStep(ctx, r) })},
+			{MethodName: "ResolveDLQEntry", Handler: unaryHandler("ResolveDLQEntry", func(ctx context.Context, r *ResolveDLQEntryRequest) (*ResolveDLQEntryResponse, error) { return srv.ResolveDLQEntry(ctx, r) })},
+			{MethodName: "VerifyAudit", Handler: unaryHandler("VerifyAudit", func(ctx context.Context, r *VerifyAuditRequest) (*VerifyAuditResponse, error) { return srv.VerifyAudit(ctx, r) })},
 		},
 	}
 	s.RegisterService(&desc, srv)
 }
 
-func unaryHandler[Req any, Resp any](fn func(context.Context, *Req) (*Resp, error)) func(any, context.Context, func(any) error, grpc.UnaryServerInterceptor) (any, error) {
-	return func(_ any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+func unaryHandler[Req any, Resp any](methodName string, fn func(context.Context, *Req) (*Resp, error)) func(any, context.Context, func(any) error, grpc.UnaryServerInterceptor) (any, error) {
+	return func(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
 		in := new(Req)
 		if err := dec(in); err != nil {
 			return nil, err
@@ -166,7 +166,7 @@ func unaryHandler[Req any, Resp any](fn func(context.Context, *Req) (*Resp, erro
 		if interceptor == nil {
 			return fn(ctx, in)
 		}
-		info := &grpc.UnaryServerInfo{FullMethod: "/" + adminServiceName + "/"}
+		info := &grpc.UnaryServerInfo{Server: srv, FullMethod: "/" + adminServiceName + "/" + methodName}
 		return interceptor(ctx, in, info, func(ctx context.Context, req any) (any, error) {
 			return fn(ctx, req.(*Req))
 		})
@@ -245,7 +245,11 @@ func (s *AdminServer) RollbackRun(ctx context.Context, req *RollbackRunRequest) 
 	if strings.TrimSpace(req.OperatorID) == "" {
 		return nil, status.Error(codes.InvalidArgument, saga.ErrOperatorIDRequired.Error())
 	}
-	return s.exec.RollbackRun(ctx, req.RunID, req.OperatorID, req.Reason)
+	resp, err := s.exec.RollbackRun(ctx, req.RunID, req.OperatorID, req.Reason)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return resp, nil
 }
 
 func (s *AdminServer) ListDLQ(ctx context.Context, req *ListDLQRequest) (*ListDLQResponse, error) {

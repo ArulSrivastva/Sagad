@@ -121,3 +121,89 @@ jobs:
           sleep 0.3
           echo '{"charge_id":"ch_4401","amount_cents":120000,"reason":"requested_by_customer"}' > /tmp/refund_input.json
           /tmp/sagactl verify --manifest compensators/stripe/refund_create.yaml --input /tmp/refund_input.json --target-url http://127.0.0.1:9998 --markdown
+
+  test-quickstart-e2e:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: sagad
+          POSTGRES_PASSWORD: sagad_demo_password
+          POSTGRES_DB: sagad_demo
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python SDK and official MCP SDK
+        run: |
+          python -m pip install --upgrade pip "mcp>=1.25,<3" httpx
+      - name: Build sagad, sagactl, and quickstart mockserver
+        run: |
+          go build -o /tmp/sagad ./cmd/sagad
+          go build -o /tmp/sagactl ./cmd/sagactl
+          go build -o /tmp/mockserver ./examples/quickstart/mockserver
+      - name: Seed Postgres orders table
+        env:
+          PGPASSWORD: sagad_demo_password
+        run: |
+          psql -h 127.0.0.1 -U sagad -d sagad_demo -f examples/quickstart/seed.sql
+      - name: Run Quickstart 2 and Official MCP SDK e2e
+        env:
+          SAGAD_AUDIT_KEY: "demo-audit-signing-key-32-bytes-minimum!!"
+          SAGAD_AGENT_TOKEN: "quickstart-agent-token"
+          SAGAD_OPERATOR_TOKEN: "quickstart-operator-token"
+          SAGAD_SECRET_POSTGRES_ORDERS_RW_DSN: "postgres://sagad:sagad_demo_password@127.0.0.1:5432/sagad_demo?sslmode=disable"
+          SAGAD_SECRET_STRIPE_API_KEY_RESTRICTED_BALANCE: "demo_stripe_balance_key"
+          SAGAD_SECRET_STRIPE_API_KEY_RESTRICTED_REFUNDS: "demo_stripe_refunds_key"
+          PYTHONPATH: sdks/python/src
+          PGPASSWORD: sagad_demo_password
+        run: |
+          cp -r compensators /tmp/qs_manifests
+          sed -i 's|https://api.stripe.com|http://127.0.0.1:9999|g' /tmp/qs_manifests/stripe/*.yaml
+          sed -i 's|https://hooks.internal.example.com|http://127.0.0.1:9999|g' /tmp/qs_manifests/webhooks/*.yaml
+
+          /tmp/mockserver --addr 127.0.0.1:9999 >/tmp/mockserver.log 2>&1 &
+          MOCK_PID=$!
+          /tmp/sagad \
+            --db-driver=postgres \
+            --db-dsn="postgres://sagad:sagad_demo_password@127.0.0.1:5432/sagad_demo?sslmode=disable" \
+            --manifests=/tmp/qs_manifests \
+            --policy=examples/quickstart/sagad.policy.yaml \
+            --agent-addr=127.0.0.1:8080 \
+            --admin-addr=127.0.0.1:9090 \
+            --allow-private-network >/tmp/sagad.log 2>&1 &
+          SAGAD_PID=$!
+          trap 'kill $SAGAD_PID $MOCK_PID 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:9999/healthz >/dev/null && curl -sf http://127.0.0.1:8080/healthz >/dev/null && break
+            sleep 0.5
+          done
+
+          python examples/quickstart/agent/main.py
+          /tmp/sagactl diff run_quickstart_001 --admin-addr 127.0.0.1:9090
+          /tmp/sagactl reject run_quickstart_001 4 --admin-addr 127.0.0.1:9090 --reason "prompt injection"
+          /tmp/sagactl rollback run_quickstart_001 --admin-addr 127.0.0.1:9090 --operator ci-bot --reason "verify rollback"
+          /tmp/sagactl audit verify run_quickstart_001 --admin-addr 127.0.0.1:9090
+
+          STATUS=$(psql -h 127.0.0.1 -U sagad -d sagad_demo -tAc "SELECT status FROM orders WHERE id='ord_8821'")
+          echo "Restored order status: $STATUS"
+          test "$STATUS" = "delivered"
+
+          BAL=$(curl -sf http://127.0.0.1:9999/v1/customers/cus_9012 | python -c "import json,sys; print(json.load(sys.stdin)['balance'])")
+          echo "Restored Stripe balance: $BAL"
+          test "$BAL" = "0"
+
+          python tests/integration/test_official_mcp_sdk.py

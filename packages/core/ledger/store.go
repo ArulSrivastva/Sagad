@@ -43,10 +43,12 @@ type Step struct {
 	State                    string
 	ForwardIdempotencyKey    string
 	CompensateIdempotencyKey string
+	ClientCallKey            string
 	InputJSON                []byte
 	OutputJSON               []byte
 	LeaseOwner               string
 	LeaseExpiresAt           *time.Time
+	GateExpiresAt            *time.Time
 	CreatedAt                time.Time
 	UpdatedAt                time.Time
 }
@@ -123,8 +125,11 @@ type Tx interface {
 
 	CreateStep(ctx context.Context, s *Step) error
 	GetStep(ctx context.Context, runID string, stepSeq int) (*Step, error)
+	GetStepByClientCallKey(ctx context.Context, runID, clientCallKey string) (*Step, error)
 	ListSteps(ctx context.Context, runID string) ([]*Step, error)
 	UpdateStepState(ctx context.Context, runID string, stepSeq int, state string, outputJSON []byte, updatedAt time.Time) error
+	SetStepGateExpiry(ctx context.Context, runID string, stepSeq int, expiresAt *time.Time, updatedAt time.Time) error
+	ListExpiredGateSteps(ctx context.Context, now time.Time, limit int) ([]*Step, error)
 	AcquireStepLease(ctx context.Context, runID string, stepSeq int, owner string, now, leaseUntil time.Time) error
 	ClearStepLease(ctx context.Context, runID string, stepSeq int, owner string, updatedAt time.Time) error
 	ListExpiredStepLeases(ctx context.Context, states []string, now time.Time, limit int) ([]*Step, error)
@@ -153,6 +158,14 @@ type Tx interface {
 func nullableJSON(b []byte) any {
 	if len(b) == 0 {
 		return nil
+	}
+	return b
+}
+
+// nonEmptyJSON normalizes nil or empty byte slices to "{}" for NOT NULL JSONB columns.
+func nonEmptyJSON(b []byte) []byte {
+	if len(b) == 0 {
+		return []byte("{}")
 	}
 	return b
 }

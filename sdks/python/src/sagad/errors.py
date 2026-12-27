@@ -51,5 +51,25 @@ class HeaderMismatchError(SagadError):
     """Raised on JSON-RPC -32020 (HeaderMismatch)."""
 
 
+class RunFencedError(SagadError):
+    """Raised on JSON-RPC -32004 (RUN_FENCED)."""
+
+
+class RunOwnerMismatchError(SagadError):
+    """Raised on JSON-RPC -32005 (RUN_OWNER_MISMATCH)."""
+
+
+class DriverMisconfiguredError(SagadError):
+    """Raised on JSON-RPC -32006 (DRIVER_MISCONFIGURED)."""
+
+
+class ExecutionFailedError(SagadError):
+    """Raised on JSON-RPC -32007 (EXECUTION_FAILED)."""
+
+
+class OutcomeUnknownError(SagadError):
+    """Raised on JSON-RPC -32008 (OUTCOME_UNKNOWN)."""
+
+
 class AuthenticationError(SagadError):
     """Raised on HTTP 401 or 403 responses without a JSON-RPC error body."""

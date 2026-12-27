@@ -63,6 +63,10 @@ func VerifyRun(ctx context.Context, store ledger.LedgerStore, signingKey []byte,
 	}); err != nil {
 		return nil, err
 	}
+	return verifyEvents(signingKey, runID, events)
+}
+
+func verifyEvents(signingKey []byte, runID string, events []*ledger.AuditEvent) (*VerifyResult, error) {
 	if len(events) == 0 {
 		return &VerifyResult{
 			RunID:         runID,
@@ -123,20 +127,21 @@ func VerifyRun(ctx context.Context, store ledger.LedgerStore, signingKey []byte,
 	}, nil
 }
 
-// ExportReceipt verifies the run's hash chain and exports a signed portable receipt.
+// ExportReceipt verifies the run's hash chain and exports a signed portable receipt
+// from a single atomic database transaction snapshot (zero TOCTOU mismatch).
 func ExportReceipt(ctx context.Context, store ledger.LedgerStore, signingKey []byte, runID string) (*SignedReceipt, error) {
-	vr, err := VerifyRun(ctx, store, signingKey, runID)
-	if err != nil {
-		return nil, err
+	if len(signingKey) < MinSigningKeyBytes {
+		return nil, ErrInvalidSigningKey
 	}
-	if !vr.Valid {
-		return nil, fmt.Errorf("audit: cannot export receipt for invalid chain (seq %d: %s)", vr.FirstBrokenSeq, vr.FailureReason)
-	}
-
+	var events []*ledger.AuditEvent
 	var run *ledger.Run
 	var steps []*ledger.Step
 	if err := store.WithTx(ctx, func(tx ledger.Tx) error {
 		var txErr error
+		events, txErr = tx.ListAuditEvents(ctx, runID)
+		if txErr != nil {
+			return txErr
+		}
 		run, txErr = tx.GetRun(ctx, runID)
 		if txErr != nil {
 			return txErr
@@ -145,6 +150,13 @@ func ExportReceipt(ctx context.Context, store ledger.LedgerStore, signingKey []b
 		return txErr
 	}); err != nil {
 		return nil, err
+	}
+	vr, err := verifyEvents(signingKey, runID, events)
+	if err != nil {
+		return nil, err
+	}
+	if !vr.Valid {
+		return nil, fmt.Errorf("audit: cannot export receipt for invalid chain (seq %d: %s)", vr.FirstBrokenSeq, vr.FailureReason)
 	}
 
 	summaries := make([]StepSummary, len(steps))

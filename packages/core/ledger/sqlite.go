@@ -279,14 +279,14 @@ func (t *sqliteTx) CreateStep(ctx context.Context, s *Step) error {
 		ctx,
 		`INSERT INTO steps (
 			id, run_id, step_seq, tool_name, reversibility, state,
-			forward_idempotency_key, compensate_idempotency_key,
-			input_json, output_json, lease_owner, lease_expires_at,
+			forward_idempotency_key, compensate_idempotency_key, client_call_key,
+			input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		s.ID, s.RunID, s.StepSeq, s.ToolName, s.Reversibility, s.State,
-		s.ForwardIdempotencyKey, s.CompensateIdempotencyKey,
+		s.ForwardIdempotencyKey, s.CompensateIdempotencyKey, nullableString(s.ClientCallKey),
 		string(s.InputJSON), nullableJSONString(s.OutputJSON),
-		nullableString(s.LeaseOwner), nullableUnixNano(s.LeaseExpiresAt),
+		nullableString(s.LeaseOwner), nullableUnixNano(s.LeaseExpiresAt), nullableUnixNano(s.GateExpiresAt),
 		s.CreatedAt.UTC().UnixNano(), s.UpdatedAt.UTC().UnixNano(),
 	)
 	return mapSQLiteError(err)
@@ -296,11 +296,24 @@ func (t *sqliteTx) GetStep(ctx context.Context, runID string, stepSeq int) (*Ste
 	row := t.conn.QueryRowContext(
 		ctx,
 		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
-		        forward_idempotency_key, compensate_idempotency_key,
-		        input_json, output_json, lease_owner, lease_expires_at,
+		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
+		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
 		        created_at, updated_at
 		 FROM steps WHERE run_id = ? AND step_seq = ?`,
 		runID, stepSeq,
+	)
+	return scanSQLiteStep(row)
+}
+
+func (t *sqliteTx) GetStepByClientCallKey(ctx context.Context, runID, clientCallKey string) (*Step, error) {
+	row := t.conn.QueryRowContext(
+		ctx,
+		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
+		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
+		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
+		        created_at, updated_at
+		 FROM steps WHERE run_id = ? AND client_call_key = ?`,
+		runID, clientCallKey,
 	)
 	return scanSQLiteStep(row)
 }
@@ -309,8 +322,8 @@ func (t *sqliteTx) ListSteps(ctx context.Context, runID string) ([]*Step, error)
 	rows, err := t.conn.QueryContext(
 		ctx,
 		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
-		        forward_idempotency_key, compensate_idempotency_key,
-		        input_json, output_json, lease_owner, lease_expires_at,
+		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
+		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
 		        created_at, updated_at
 		 FROM steps WHERE run_id = ? ORDER BY step_seq ASC`,
 		runID,
@@ -320,6 +333,52 @@ func (t *sqliteTx) ListSteps(ctx context.Context, runID string) ([]*Step, error)
 	}
 	defer func() { _ = rows.Close() }()
 
+	var out []*Step
+	for rows.Next() {
+		s, err := scanSQLiteStep(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, mapSQLiteError(rows.Err())
+}
+
+func (t *sqliteTx) SetStepGateExpiry(ctx context.Context, runID string, stepSeq int, expiresAt *time.Time, updatedAt time.Time) error {
+	res, err := t.conn.ExecContext(
+		ctx,
+		`UPDATE steps SET gate_expires_at = ?, updated_at = ?
+		 WHERE run_id = ? AND step_seq = ?`,
+		nullableUnixNano(expiresAt), updatedAt.UTC().UnixNano(), runID, stepSeq,
+	)
+	if err != nil {
+		return mapSQLiteError(err)
+	}
+	return requireRowsAffected(res)
+}
+
+func (t *sqliteTx) ListExpiredGateSteps(ctx context.Context, now time.Time, limit int) ([]*Step, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := t.conn.QueryContext(
+		ctx,
+		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
+		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
+		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
+		        created_at, updated_at
+		 FROM steps
+		 WHERE state = 'AWAITING_GATE'
+		   AND gate_expires_at IS NOT NULL
+		   AND gate_expires_at <= ?
+		 ORDER BY gate_expires_at ASC
+		 LIMIT ?`,
+		now.UTC().UnixNano(), limit,
+	)
+	if err != nil {
+		return nil, mapSQLiteError(err)
+	}
+	defer func() { _ = rows.Close() }()
 	var out []*Step
 	for rows.Next() {
 		s, err := scanSQLiteStep(rows)
@@ -409,8 +468,8 @@ func (t *sqliteTx) ListExpiredStepLeases(ctx context.Context, states []string, n
 	// #nosec G201 -- placeholders contains only static "?" tokens; all values are bound as parameters.
 	query := fmt.Sprintf(
 		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
-		        forward_idempotency_key, compensate_idempotency_key,
-		        input_json, output_json, lease_owner, lease_expires_at,
+		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
+		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
 		        created_at, updated_at
 		 FROM steps
 		 WHERE state IN (%s)
@@ -744,19 +803,22 @@ type scanner interface {
 func scanSQLiteStep(row scanner) (*Step, error) {
 	var s Step
 	var input string
-	var output, leaseOwner sql.NullString
-	var leaseNs sql.NullInt64
+	var output, leaseOwner, clientCallKey sql.NullString
+	var leaseNs, gateNs sql.NullInt64
 	var createdNs, updatedNs int64
 	err := row.Scan(
 		&s.ID, &s.RunID, &s.StepSeq, &s.ToolName, &s.Reversibility, &s.State,
-		&s.ForwardIdempotencyKey, &s.CompensateIdempotencyKey,
-		&input, &output, &leaseOwner, &leaseNs, &createdNs, &updatedNs,
+		&s.ForwardIdempotencyKey, &s.CompensateIdempotencyKey, &clientCallKey,
+		&input, &output, &leaseOwner, &leaseNs, &gateNs, &createdNs, &updatedNs,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, mapSQLiteError(err)
+	}
+	if clientCallKey.Valid {
+		s.ClientCallKey = clientCallKey.String
 	}
 	s.InputJSON = []byte(input)
 	if output.Valid {
@@ -768,6 +830,10 @@ func scanSQLiteStep(row scanner) (*Step, error) {
 	if leaseNs.Valid {
 		ts := time.Unix(0, leaseNs.Int64).UTC()
 		s.LeaseExpiresAt = &ts
+	}
+	if gateNs.Valid {
+		ts := time.Unix(0, gateNs.Int64).UTC()
+		s.GateExpiresAt = &ts
 	}
 	s.CreatedAt = time.Unix(0, createdNs).UTC()
 	s.UpdatedAt = time.Unix(0, updatedNs).UTC()

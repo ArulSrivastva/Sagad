@@ -102,10 +102,17 @@ func (d *HTTPDriver) ExecuteForward(ctx context.Context, req ExecRequest) (*Exec
 	return d.do(ctx, req.Manifest, req.Operation, req.Context)
 }
 
-// ExecuteCompensate checks reversibilityGuard and strict_cas drift via preflight before dispatching compensate.
+// ExecuteCompensate checks reversibilityGuard and strict_cas drift before dispatching compensate.
+// For Stripe customer balance transactions, it performs a real paginated list
+// lookup (GET .../balance_transactions?limit=100&starting_after=...) and verifies
+// the original transaction exists and has not already been reversed, allowing
+// unrelated background balance traffic.
 func (d *HTTPDriver) ExecuteCompensate(ctx context.Context, req ExecRequest) (*ExecResult, error) {
-	needPreflight := (req.Manifest.Spec.DriftCheck != nil && req.Manifest.Spec.DriftCheck.Mode == "strict_cas") ||
-		req.Manifest.Spec.ReversibilityGuard != nil
+	stripeList := req.Manifest.Spec.DriftCheck != nil &&
+		req.Manifest.Spec.DriftCheck.Mode == "strict_cas" &&
+		isStripeBalanceTxnOp(req.Operation)
+	needPreflight := req.Manifest.Spec.ReversibilityGuard != nil ||
+		(req.Manifest.Spec.DriftCheck != nil && req.Manifest.Spec.DriftCheck.Mode == "strict_cas" && !stripeList)
 	var curr *ExecResult
 	if needPreflight {
 		if req.Manifest.Spec.Preflight == nil {
@@ -133,6 +140,12 @@ func (d *HTTPDriver) ExecuteCompensate(ctx context.Context, req ExecRequest) (*E
 			return nil, fmt.Errorf("%w: %s", ErrGuardViolation, reason)
 		}
 	}
+	if stripeList {
+		if err := d.verifyStripeBalanceTxnNotReversed(ctx, req); err != nil {
+			return nil, err
+		}
+		return d.do(ctx, req.Manifest, req.Operation, req.Context)
+	}
 	if req.Manifest.Spec.DriftCheck != nil && req.Manifest.Spec.DriftCheck.Mode == "strict_cas" {
 		ok, err := EvalConditionExpression(req.Manifest.Spec.DriftCheck.Expression, curr.Extracted, req.Context.Preflight, req.Context.Forward)
 		if err != nil {
@@ -143,6 +156,131 @@ func (d *HTTPDriver) ExecuteCompensate(ctx context.Context, req ExecRequest) (*E
 		}
 	}
 	return d.do(ctx, req.Manifest, req.Operation, req.Context)
+}
+
+func isStripeBalanceTxnOp(op *ocs.Operation) bool {
+	return op != nil && strings.Contains(op.URL, "/balance_transactions") && strings.Contains(op.BodyTemplate, "original_balance_txn_id")
+}
+
+// ReconcileStripeBalanceTxn paginates GET .../balance_transactions?limit=100 to
+// locate a forward transaction by metadata.sagad_forward_key (never using fake
+// query parameters). Returns (txn, found, err).
+func (d *HTTPDriver) ReconcileStripeBalanceTxn(ctx context.Context, listURL string, headers map[string]string, fwdKey string) (map[string]any, bool, error) {
+	txns, err := d.listStripeBalanceTxns(ctx, listURL, headers, 10)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, txn := range txns {
+		if meta, ok := txn["metadata"].(map[string]any); ok {
+			if fmt.Sprint(meta["sagad_forward_key"]) == fwdKey {
+				return txn, true, nil
+			}
+		}
+	}
+	return nil, false, nil
+}
+
+func (d *HTTPDriver) verifyStripeBalanceTxnNotReversed(ctx context.Context, req ExecRequest) error {
+	renderedURL, err := RenderTemplate(req.Operation.URL, req.Context)
+	if err != nil {
+		return fmt.Errorf("%w: render stripe list url: %v", ErrDriftDetected, err)
+	}
+	headers := make(map[string]string, len(req.Operation.Headers))
+	for k, v := range req.Operation.Headers {
+		if strings.EqualFold(k, "Idempotency-Key") || strings.EqualFold(k, "Content-Type") {
+			continue
+		}
+		if rv, rErr := RenderTemplate(v, req.Context); rErr == nil {
+			headers[k] = rv
+		}
+	}
+	txns, err := d.listStripeBalanceTxns(ctx, renderedURL, headers, 10)
+	if err != nil {
+		return err
+	}
+	origID := fmt.Sprint(req.Context.Forward["balance_txn_id"])
+	if origID == "<nil>" {
+		origID = ""
+	}
+	fwdKey := req.Context.Tx.ForwardIdempotencyKey
+	cmpKey := req.Context.Tx.CompensateIdempotencyKey
+
+	foundOrig := false
+	for _, txn := range txns {
+		id := fmt.Sprint(txn["id"])
+		meta, _ := txn["metadata"].(map[string]any)
+		if (origID != "" && id == origID) || (fwdKey != "" && fmt.Sprint(meta["sagad_forward_key"]) == fwdKey) {
+			foundOrig = true
+			if origID == "" {
+				origID = id
+			}
+		}
+		if cmpKey != "" && fmt.Sprint(meta["sagad_compensate_key"]) == cmpKey {
+			return fmt.Errorf("%w: balance transaction %s already reversed by %s", ErrDriftDetected, origID, cmpKey)
+		}
+		if origID != "" && fmt.Sprint(meta["original_balance_txn_id"]) == origID {
+			return fmt.Errorf("%w: balance transaction %s already has reversal %s", ErrDriftDetected, origID, id)
+		}
+	}
+	if !foundOrig {
+		return fmt.Errorf("%w: original balance transaction %q not found", ErrDriftDetected, origID)
+	}
+	return nil
+}
+
+func (d *HTTPDriver) listStripeBalanceTxns(ctx context.Context, baseURL string, headers map[string]string, maxPages int) ([]map[string]any, error) {
+	if maxPages <= 0 {
+		maxPages = 10
+	}
+	var all []map[string]any
+	startingAfter := ""
+	for page := 0; page < maxPages; page++ {
+		pageURL := baseURL + "?limit=100"
+		if startingAfter != "" {
+			pageURL += "&starting_after=" + startingAfter
+		}
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrNonRetryable, err)
+		}
+		for k, v := range headers {
+			httpReq.Header.Set(k, v)
+		}
+		resp, err := d.client.Do(httpReq)
+		if err != nil {
+			var dnsErr *net.DNSError
+			if errors.Is(err, ErrSSRFBlocked) || errors.As(err, &dnsErr) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: %w", ErrIndeterminateOutcome, err)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHTTPResponseBytes+1))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("%w: read stripe list: %w", ErrIndeterminateOutcome, readErr)
+		}
+		if resp.StatusCode >= 400 {
+			return nil, fmt.Errorf("%w: http %d from GET %s", ErrNonRetryable, resp.StatusCode, pageURL)
+		}
+		var envelope struct {
+			Object  string           `json:"object"`
+			Data    []map[string]any `json:"data"`
+			HasMore bool             `json:"has_more"`
+		}
+		if err := json.Unmarshal(body, &envelope); err != nil {
+			return nil, fmt.Errorf("%w: decode stripe list: %v", ErrDriftDetected, err)
+		}
+		all = append(all, envelope.Data...)
+		if !envelope.HasMore || len(envelope.Data) == 0 {
+			break
+		}
+		lastID := fmt.Sprint(envelope.Data[len(envelope.Data)-1]["id"])
+		if lastID == "" || lastID == "<nil>" || lastID == startingAfter {
+			break
+		}
+		startingAfter = lastID
+	}
+	return all, nil
 }
 
 func (d *HTTPDriver) do(ctx context.Context, m *ocs.Manifest, op *ocs.Operation, tc TemplateContext) (*ExecResult, error) {

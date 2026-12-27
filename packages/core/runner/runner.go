@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -102,16 +103,25 @@ func (r *Runner) WithSleepFunc(fn SleepFunc) *Runner {
 
 // RunPreflight executes manifest.Spec.Preflight with retries and secret isolation.
 func (r *Runner) RunPreflight(ctx context.Context, m *ocs.Manifest, tc TemplateContext) (*ExecResult, error) {
+	if m == nil {
+		return nil, fmt.Errorf("%w: nil manifest for preflight", ErrNonRetryable)
+	}
 	return r.execute(ctx, m, m.Spec.Preflight, tc, "preflight")
 }
 
 // RunForward executes manifest.Spec.Forward with retries and secret isolation.
 func (r *Runner) RunForward(ctx context.Context, m *ocs.Manifest, tc TemplateContext) (*ExecResult, error) {
+	if m == nil {
+		return nil, fmt.Errorf("%w: nil manifest for forward", ErrNonRetryable)
+	}
 	return r.execute(ctx, m, m.Spec.Forward, tc, "forward")
 }
 
 // RunCompensate executes manifest.Spec.Compensate with retries, drift checks, and secret isolation.
 func (r *Runner) RunCompensate(ctx context.Context, m *ocs.Manifest, tc TemplateContext) (*ExecResult, error) {
+	if m == nil {
+		return nil, fmt.Errorf("%w: nil manifest for compensate", ErrNonRetryable)
+	}
 	return r.execute(ctx, m, m.Spec.Compensate, tc, "compensate")
 }
 
@@ -160,6 +170,9 @@ func (r *Runner) execute(ctx context.Context, m *ocs.Manifest, op *ocs.Operation
 		if attempt > 0 {
 			backoff := fullJitterBackoff(attempt-1, baseBackoff, maxBackoff)
 			if err := r.sleepFn(ctx, backoff); err != nil {
+				if lastErr != nil {
+					return nil, scrubErr(lastErr, secretVal)
+				}
 				return nil, scrubErr(err, secretVal)
 			}
 		}
@@ -190,6 +203,12 @@ func scrubErr(err error, secretVal string) error {
 	msg := err.Error()
 	if secretVal != "" {
 		msg = strings.ReplaceAll(msg, secretVal, "[REDACTED]")
+		if escaped := url.QueryEscape(secretVal); escaped != "" && escaped != secretVal {
+			msg = strings.ReplaceAll(msg, escaped, "[REDACTED]")
+		}
+		if pathEscaped := url.PathEscape(secretVal); pathEscaped != "" && pathEscaped != secretVal {
+			msg = strings.ReplaceAll(msg, pathEscaped, "[REDACTED]")
+		}
 	}
 	msg = string(audit.ScrubSecrets([]byte(msg)))
 	// Preserve sentinel errors for errors.Is checks while guaranteeing scrubbed text.

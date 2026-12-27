@@ -109,24 +109,65 @@ func (s *mockState) handleGetCustomer(w http.ResponseWriter, r *http.Request) {
 
 func (s *mockState) handleLookupBalanceTxn(w http.ResponseWriter, r *http.Request) {
 	custID := r.PathValue("id")
-	fwdKey := strings.TrimSpace(r.URL.Query().Get("sagad_forward_key"))
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, t := range s.balanceTxns {
-		if t.CustomerID == custID && fwdKey != "" && t.Metadata["sagad_forward_key"] == fwdKey {
-			writeJSON(w, http.StatusOK, map[string]any{
-				"applied":        true,
-				"id":             t.ID,
-				"amount":         t.Amount,
-				"ending_balance": t.EndingBalance,
-				"metadata":       t.Metadata,
+	// Real Stripe strictly rejects unknown query parameters (e.g. sagad_forward_key).
+	allowedParams := map[string]bool{
+		"limit":          true,
+		"starting_after": true,
+		"ending_before":  true,
+		"created":        true,
+		"invoice":        true,
+	}
+	for param := range r.URL.Query() {
+		if !allowedParams[param] {
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": map[string]any{
+					"type":    "invalid_request_error",
+					"code":    "parameter_unknown",
+					"param":   param,
+					"message": fmt.Sprintf("Received unknown parameter: %s", param),
+				},
 			})
 			return
 		}
 	}
+
+	limit := 10
+	if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
+		if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 && parsed <= 100 {
+			limit = parsed
+		}
+	}
+	startingAfter := r.URL.Query().Get("starting_after")
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var matched []balanceTxn
+	skip := startingAfter != ""
+	for _, t := range s.balanceTxns {
+		if t.CustomerID != custID {
+			continue
+		}
+		if skip {
+			if t.ID == startingAfter {
+				skip = false
+			}
+			continue
+		}
+		matched = append(matched, t)
+	}
+	hasMore := false
+	if len(matched) > limit {
+		hasMore = true
+		matched = matched[:limit]
+	}
+	if matched == nil {
+		matched = []balanceTxn{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"applied":  false,
-		"metadata": map[string]string{"reversed": "false"},
+		"object":   "list",
+		"data":     matched,
+		"has_more": hasMore,
 	})
 }
 
@@ -196,6 +237,9 @@ func (s *mockState) handleBalanceTxn(w http.ResponseWriter, r *http.Request) {
 	}
 	if fwdKey := vals.Get("metadata[sagad_forward_key]"); fwdKey != "" {
 		meta["sagad_forward_key"] = fwdKey
+	}
+	if cmpKey := vals.Get("metadata[sagad_compensate_key]"); cmpKey != "" {
+		meta["sagad_compensate_key"] = cmpKey
 	}
 	if cmpKey := vals.Get("metadata[compensate_idempotency_key]"); cmpKey != "" {
 		meta["compensate_idempotency_key"] = cmpKey

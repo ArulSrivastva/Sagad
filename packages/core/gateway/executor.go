@@ -24,16 +24,22 @@ var (
 	ErrPolicyDenied = errors.New("POLICY_DENIED")
 	// ErrAwaitingGate is returned when a tool call pauses at a commit gate (-32003).
 	ErrAwaitingGate = errors.New("AWAITING_GATE")
+	// ErrIdempotencyConflict is returned when a client_call_key is reused with different tool/arguments.
+	ErrIdempotencyConflict = errors.New("IDEMPOTENCY_CONFLICT")
 )
 
-const defaultMaxCompAttempts = 3
+const (
+	defaultMaxCompAttempts = 3
+	defaultGateTimeout     = 15 * time.Minute
+)
 
 // GateError carries structured metadata for JSON-RPC -32003 responses.
 type GateError struct {
-	RunID    string `json:"run_id"`
-	StepSeq  int    `json:"step_seq"`
-	ToolName string `json:"tool_name"`
-	Reason   string `json:"reason"`
+	RunID     string `json:"run_id"`
+	StepSeq   int    `json:"step_seq"`
+	ToolName  string `json:"tool_name"`
+	Reason    string `json:"reason"`
+	ExpiresAt string `json:"expires_at,omitempty"`
 }
 
 func (e *GateError) Error() string {
@@ -42,12 +48,25 @@ func (e *GateError) Error() string {
 
 func (e *GateError) Unwrap() error { return ErrAwaitingGate }
 
+// OutcomeUnknownError carries structured metadata for JSON-RPC -32008 responses.
+type OutcomeUnknownError struct {
+	RunID   string `json:"run_id"`
+	StepSeq int    `json:"step_seq"`
+	State   string `json:"state"`
+	Detail  string `json:"detail"`
+}
+
+func (e *OutcomeUnknownError) Error() string {
+	return fmt.Sprintf("OUTCOME_UNKNOWN: %s:%d (%s): %s", e.RunID, e.StepSeq, e.State, e.Detail)
+}
+
 // CallRequest represents a normalized agent tool call entering the gateway.
 type CallRequest struct {
-	RunID    string
-	AgentID  string
-	ToolName string
-	Input    map[string]any
+	RunID         string
+	AgentID       string
+	ToolName      string
+	ClientCallKey string
+	Input         map[string]any
 }
 
 // CallResult summarizes the outcome of a live tool call.
@@ -90,7 +109,7 @@ func NewExecutor(
 		runner:    r,
 		gateSvc:   gateSvc,
 		manifests: manifests,
-		workerID:  "sagad-exec-1",
+		workerID:  GenerateWorkerID(),
 		leaseTTL:  30 * time.Second,
 		nowFn:     func() time.Time { return time.Now().UTC() },
 	}
@@ -108,6 +127,14 @@ func NewExecutor(
 func (e *Executor) WithLeaseTTL(ttl time.Duration) *Executor {
 	if ttl > 0 {
 		e.leaseTTL = ttl
+	}
+	return e
+}
+
+// WithWorkerID overrides the unique per-instance worker ID used for step leases.
+func (e *Executor) WithWorkerID(id string) *Executor {
+	if strings.TrimSpace(id) != "" {
+		e.workerID = strings.TrimSpace(id)
 	}
 	return e
 }
@@ -131,9 +158,12 @@ func (e *Executor) ExecuteToolCall(ctx context.Context, req CallRequest) (*CallR
 		rev = "unknown"
 	}
 
-	step, err := e.ensureRunCheckFenceAndRegisterStep(ctx, req.RunID, req.AgentID, req.ToolName, rev, inputJSON)
+	step, existing, err := e.ensureRunCheckFenceAndRegisterStep(ctx, req.RunID, req.AgentID, req.ToolName, rev, req.ClientCallKey, inputJSON)
 	if err != nil {
 		return nil, err
+	}
+	if existing != nil {
+		return replayExistingStep(existing)
 	}
 	stepSeq := step.StepSeq
 
@@ -192,7 +222,20 @@ func (e *Executor) ExecuteToolCall(ctx context.Context, req CallRequest) (*CallR
 	switch dec.Action {
 	case policy.ActionGateApproval:
 		gateBytes, _ := json.Marshal(map[string]any{"rule_id": dec.RuleID, "reason": dec.Reason})
-		if err := e.coord.TransitionStep(ctx, req.RunID, stepSeq, saga.StateAwaitingGate, gateBytes); err != nil {
+		expiresAt := e.nowFn().Add(parseGateTimeout(manifest))
+		if err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
+			run, txErr := tx.GetRun(ctx, req.RunID)
+			if txErr != nil {
+				return txErr
+			}
+			if saga.IsFencedRunStatus(saga.RunStatus(run.Status)) {
+				return fmt.Errorf("%w: run %s is in status %s", saga.ErrRunFenced, req.RunID, run.Status)
+			}
+			if err := e.coord.TransitionStepTx(ctx, tx, req.RunID, stepSeq, saga.StateAwaitingGate, gateBytes); err != nil {
+				return err
+			}
+			return tx.SetStepGateExpiry(ctx, req.RunID, stepSeq, &expiresAt, e.nowFn())
+		}); err != nil {
 			return nil, err
 		}
 		if e.gateSvc != nil {
@@ -207,10 +250,11 @@ func (e *Executor) ExecuteToolCall(ctx context.Context, req CallRequest) (*CallR
 			})
 		}
 		return nil, &GateError{
-			RunID:    req.RunID,
-			StepSeq:  stepSeq,
-			ToolName: req.ToolName,
-			Reason:   dec.Reason,
+			RunID:     req.RunID,
+			StepSeq:   stepSeq,
+			ToolName:  req.ToolName,
+			Reason:    dec.Reason,
+			ExpiresAt: expiresAt.UTC().Format(time.RFC3339),
 		}
 
 	case policy.ActionDelayOutbox:
@@ -260,6 +304,7 @@ func referencedForwardKeys(op *ocs.Operation) []string {
 		return nil
 	}
 	sources := []string{op.URL, op.BodyTemplate}
+	sources = append(sources, op.Params...)
 	for _, v := range op.Headers {
 		sources = append(sources, v)
 	}
@@ -345,6 +390,29 @@ func (e *Executor) executeApprovedStep(ctx context.Context, runID string, stepSe
 			CompensateIdempotencyKey: step.CompensateIdempotencyKey,
 		},
 	}
+	// Re-verify pre-snapshot before executing an approved step to catch drift while gated.
+	if manifest.Spec.Preflight != nil && !preflightNeedsForwardOutput(manifest.Spec.Preflight) && len(pre) > 0 {
+		currPre, preErr := e.runner.RunPreflight(ctx, manifest, tc)
+		if preErr != nil {
+			driftPayload, _ := json.Marshal(map[string]any{
+				"error":                 preErr.Error(),
+				"reason":                "pre_snapshot_recheck_failed",
+				"proven_non_dispatched": true,
+			})
+			_ = e.coord.TransitionStep(context.WithoutCancel(ctx), runID, stepSeq, saga.StateFailed, driftPayload)
+			return fmt.Errorf("%w: pre-snapshot recheck failed: %v", runner.ErrDriftDetected, preErr)
+		}
+		origCanon, _ := json.Marshal(pre)
+		currCanon, _ := json.Marshal(currPre.Extracted)
+		if string(origCanon) != string(currCanon) {
+			driftPayload, _ := json.Marshal(map[string]any{
+				"reason":                "pre_snapshot_drifted_while_gated",
+				"proven_non_dispatched": true,
+			})
+			_ = e.coord.TransitionStep(context.WithoutCancel(ctx), runID, stepSeq, saga.StateFailed, driftPayload)
+			return fmt.Errorf("%w: pre_snapshot_drifted_while_gated", runner.ErrDriftDetected)
+		}
+	}
 	_, err := e.executeForwardWithLease(ctx, manifest, step, tc)
 	return err
 }
@@ -376,21 +444,22 @@ func (e *Executor) executeForwardWithLease(ctx context.Context, manifest *ocs.Ma
 	defer func() { _ = e.coord.ReleaseLease(context.WithoutCancel(ctx), step.RunID, step.StepSeq, e.workerID) }()
 
 	res, err := e.runner.RunForward(ctx, manifest, tc)
+	persistCtx := context.WithoutCancel(ctx)
 	if err != nil {
 		if !runner.IsProvenNonDispatchedError(err) {
 			errBytes, _ := json.Marshal(map[string]any{"error": err.Error()})
-			_ = e.coord.TransitionStep(ctx, step.RunID, step.StepSeq, saga.StateUnknown, errBytes)
+			_ = e.coord.TransitionStep(persistCtx, step.RunID, step.StepSeq, saga.StateUnknown, errBytes)
 			return nil, err
 		}
 		errBytes, _ := json.Marshal(map[string]any{
 			"error":                 err.Error(),
 			"proven_non_dispatched": true,
 		})
-		_ = e.coord.TransitionStep(ctx, step.RunID, step.StepSeq, saga.StateFailed, errBytes)
+		_ = e.coord.TransitionStep(persistCtx, step.RunID, step.StepSeq, saga.StateFailed, errBytes)
 		return nil, err
 	}
 	outBytes, _ := json.Marshal(res.Extracted)
-	if err := e.coord.TransitionStep(ctx, step.RunID, step.StepSeq, saga.StateCommitted, outBytes); err != nil {
+	if err := e.coord.TransitionStep(persistCtx, step.RunID, step.StepSeq, saga.StateCommitted, outBytes); err != nil {
 		return nil, err
 	}
 	return &CallResult{
@@ -757,12 +826,13 @@ func (e *Executor) compensateStep(ctx context.Context, runID string, stepSeq int
 	}
 
 	compRes, compErr := e.runner.RunCompensate(ctx, manifest, tc)
+	persistCtx := context.WithoutCancel(ctx)
 	if compErr != nil {
 		dlqReason := "compensation_failed"
 		if errors.Is(compErr, runner.ErrDriftDetected) {
 			dlqReason = "drift_detected"
 		}
-		if err := e.recordCompensationDLQ(ctx, step, dlqReason, compErr.Error()); err != nil {
+		if err := e.recordCompensationDLQ(persistCtx, step, dlqReason, compErr.Error()); err != nil {
 			return err
 		}
 		if resp != nil {
@@ -842,10 +912,23 @@ func (e *Executor) computeFinalRollbackStatus(ctx context.Context, runID string)
 }
 
 // ReapExpiredLeases finds crashed EXECUTING and stuck COMPENSATING steps with
-// expired leases. EXECUTING steps transition to UNKNOWN and reconcile against the
-// target; COMPENSATING steps retry with compensate_idempotency_key up to maxAttempts
-// before routing to COMPENSATION_FAILED_DLQ.
+// expired leases, plus overdue AWAITING_GATE steps past gate_expires_at.
 func (e *Executor) ReapExpiredLeases(ctx context.Context) error {
+	var expiredGates []*ledger.Step
+	_ = e.store.WithTx(ctx, func(tx ledger.Tx) error {
+		var txErr error
+		expiredGates, txErr = tx.ListExpiredGateSteps(ctx, e.nowFn(), 20)
+		return txErr
+	})
+	for _, g := range expiredGates {
+		expPayload, _ := json.Marshal(map[string]any{
+			"operator_id": e.workerID,
+			"reason":      "gate_timeout_expired",
+			"decision":    "reject",
+		})
+		_ = e.coord.TransitionStep(ctx, g.RunID, g.StepSeq, saga.StateRejected, expPayload)
+	}
+
 	expired, err := e.coord.FindExpiredLeases(ctx, []saga.StepState{saga.StateExecuting, saga.StateCompensating}, 10)
 	if err != nil {
 		return err
@@ -869,7 +952,10 @@ func (e *Executor) ReapExpiredLeases(ctx context.Context) error {
 				_ = e.recordCompensationDLQ(ctx, s, "compensation_max_attempts", fmt.Sprintf("stuck in COMPENSATING after %d attempts", attempts-1))
 				continue
 			}
-			s.OutputJSON = writeCompAttempts(s.OutputJSON, attempts)
+			updatedOutput := writeCompAttempts(s.OutputJSON, attempts)
+			if err := e.coord.TransitionStep(ctx, s.RunID, s.StepSeq, saga.StateCompensating, updatedOutput); err != nil {
+				continue
+			}
 			_ = e.compensateStep(ctx, s.RunID, s.StepSeq, s.ToolName, "reaper", nil)
 		}
 	}
@@ -900,8 +986,9 @@ func writeCompAttempts(raw []byte, attempts int) []byte {
 	return b
 }
 
-func (e *Executor) ensureRunCheckFenceAndRegisterStep(ctx context.Context, runID, agentID, toolName, reversibility string, inputJSON []byte) (*ledger.Step, error) {
+func (e *Executor) ensureRunCheckFenceAndRegisterStep(ctx context.Context, runID, agentID, toolName, reversibility, clientCallKey string, inputJSON []byte) (*ledger.Step, *ledger.Step, error) {
 	var step *ledger.Step
+	var existing *ledger.Step
 	err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
 		run, err := tx.GetRun(ctx, runID)
 		if errors.Is(err, ledger.ErrNotFound) {
@@ -918,14 +1005,92 @@ func (e *Executor) ensureRunCheckFenceAndRegisterStep(ctx context.Context, runID
 				return fmt.Errorf("%w: run %s is in status %s", saga.ErrRunFenced, runID, run.Status)
 			}
 		}
+		if clientCallKey != "" {
+			prev, prevErr := tx.GetStepByClientCallKey(ctx, runID, clientCallKey)
+			if prevErr == nil {
+				if prev.ToolName != toolName || !canonicalJSONEqual(prev.InputJSON, inputJSON) {
+					return fmt.Errorf("%w: client_call_key %q reused with different tool or arguments", ErrIdempotencyConflict, clientCallKey)
+				}
+				existing = prev
+				return nil
+			}
+			if !errors.Is(prevErr, ledger.ErrNotFound) {
+				return prevErr
+			}
+		}
 		seq, err := tx.AllocateNextStepSeq(ctx, runID, e.nowFn())
 		if err != nil {
 			return err
 		}
-		step, err = e.coord.RegisterStepTx(ctx, tx, runID, seq, toolName, reversibility, inputJSON)
+		step, err = e.coord.RegisterStepWithCallKeyTx(ctx, tx, runID, seq, toolName, reversibility, clientCallKey, inputJSON)
 		return err
 	})
-	return step, err
+	return step, existing, err
+}
+
+func replayExistingStep(step *ledger.Step) (*CallResult, error) {
+	switch saga.StepState(step.State) {
+	case saga.StateCommitted:
+		var extracted map[string]any
+		if len(step.OutputJSON) > 0 {
+			_ = json.Unmarshal(step.OutputJSON, &extracted)
+		}
+		return &CallResult{
+			RunID:     step.RunID,
+			StepSeq:   step.StepSeq,
+			State:     saga.StateCommitted,
+			Extracted: extracted,
+			Message:   "replayed from idempotency key",
+		}, nil
+	case saga.StateAwaitingGate:
+		exp := ""
+		if step.GateExpiresAt != nil {
+			exp = step.GateExpiresAt.UTC().Format(time.RFC3339)
+		}
+		return nil, &GateError{
+			RunID:     step.RunID,
+			StepSeq:   step.StepSeq,
+			ToolName:  step.ToolName,
+			Reason:    "awaiting operator approval",
+			ExpiresAt: exp,
+		}
+	case saga.StateOutboxHeld:
+		return &CallResult{
+			RunID:   step.RunID,
+			StepSeq: step.StepSeq,
+			State:   saga.StateOutboxHeld,
+			Message: "replayed held outbox step",
+		}, nil
+	default:
+		return nil, &OutcomeUnknownError{
+			RunID:   step.RunID,
+			StepSeq: step.StepSeq,
+			State:   step.State,
+			Detail:  "step with same client_call_key is already in progress or unresolved",
+		}
+	}
+}
+
+func canonicalJSONEqual(a, b []byte) bool {
+	var va, vb any
+	if len(a) > 0 && json.Unmarshal(a, &va) != nil {
+		return string(a) == string(b)
+	}
+	if len(b) > 0 && json.Unmarshal(b, &vb) != nil {
+		return string(a) == string(b)
+	}
+	ca, _ := json.Marshal(va)
+	cb, _ := json.Marshal(vb)
+	return string(ca) == string(cb)
+}
+
+func parseGateTimeout(m *ocs.Manifest) time.Duration {
+	if m != nil && m.Spec.GatePolicy != nil && m.Spec.GatePolicy.Timeout != "" {
+		if d, err := time.ParseDuration(m.Spec.GatePolicy.Timeout); err == nil && d > 0 {
+			return d
+		}
+	}
+	return defaultGateTimeout
 }
 
 func parseRecallWindow(raw string) time.Duration {

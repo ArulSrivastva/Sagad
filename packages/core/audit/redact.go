@@ -23,13 +23,13 @@ func RedactPayload(rawJSON []byte, redactPaths []string) ([]byte, error) {
 	if len(rawJSON) == 0 {
 		return []byte("{}"), nil
 	}
-	if len(redactPaths) == 0 {
-		return rawJSON, nil
-	}
 	var root any
 	if err := json.Unmarshal(rawJSON, &root); err != nil {
 		// If payload is not valid JSON, still return it so ScrubSecrets runs downstream.
 		return rawJSON, err
+	}
+	if len(redactPaths) == 0 {
+		return rawJSON, nil
 	}
 	for _, p := range redactPaths {
 		trimmed := strings.TrimSpace(p)
@@ -57,7 +57,7 @@ func redactAtPath(node any, segments []string) {
 		}
 		if len(segments) == 1 {
 			obj[k] = redactedMarker
-			return
+			continue
 		}
 		redactAtPath(v, segments[1:])
 	}

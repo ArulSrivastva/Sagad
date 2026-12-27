@@ -478,6 +478,11 @@ func walkTemplateNode(node parse.Node) error {
 			return err
 		}
 		return walkTemplateNode(n.ElseList)
+	case *parse.ChainNode:
+		if n == nil {
+			return nil
+		}
+		return walkTemplateNode(n.Node)
 	case *parse.TemplateNode:
 		return walkTemplateNode(n.Pipe)
 	}

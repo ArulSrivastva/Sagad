@@ -30,4 +30,9 @@ var schemaMigrations = []migration{
 		up:      "0003_correctness_hardening.up.sql",
 		down:    "0003_correctness_hardening.down.sql",
 	},
+	{
+		version: 4,
+		up:      "0004_pr16_dedup_and_gates.up.sql",
+		down:    "0004_pr16_dedup_and_gates.down.sql",
+	},
 }

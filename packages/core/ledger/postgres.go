@@ -288,14 +288,14 @@ func (t *postgresTx) CreateStep(ctx context.Context, s *Step) error {
 		ctx,
 		`INSERT INTO steps (
 			id, run_id, step_seq, tool_name, reversibility, state,
-			forward_idempotency_key, compensate_idempotency_key,
-			input_json, output_json, lease_owner, lease_expires_at,
+			forward_idempotency_key, compensate_idempotency_key, client_call_key,
+			input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
 			created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
 		s.ID, s.RunID, s.StepSeq, s.ToolName, s.Reversibility, s.State,
-		s.ForwardIdempotencyKey, s.CompensateIdempotencyKey,
-		s.InputJSON, nullableJSON(s.OutputJSON),
-		nullableString(s.LeaseOwner), nullableTimePtr(s.LeaseExpiresAt),
+		s.ForwardIdempotencyKey, s.CompensateIdempotencyKey, nullableString(s.ClientCallKey),
+		nonEmptyJSON(s.InputJSON), nullableJSON(s.OutputJSON),
+		nullableString(s.LeaseOwner), nullableTimePtr(s.LeaseExpiresAt), nullableTimePtr(s.GateExpiresAt),
 		s.CreatedAt.UTC(), s.UpdatedAt.UTC(),
 	)
 	return mapPGError(err)
@@ -305,11 +305,24 @@ func (t *postgresTx) GetStep(ctx context.Context, runID string, stepSeq int) (*S
 	row := t.tx.QueryRow(
 		ctx,
 		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
-		        forward_idempotency_key, compensate_idempotency_key,
-		        input_json, output_json, lease_owner, lease_expires_at,
+		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
+		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
 		        created_at, updated_at
 		 FROM steps WHERE run_id = $1 AND step_seq = $2`,
 		runID, stepSeq,
+	)
+	return scanPGStep(row)
+}
+
+func (t *postgresTx) GetStepByClientCallKey(ctx context.Context, runID, clientCallKey string) (*Step, error) {
+	row := t.tx.QueryRow(
+		ctx,
+		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
+		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
+		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
+		        created_at, updated_at
+		 FROM steps WHERE run_id = $1 AND client_call_key = $2`,
+		runID, clientCallKey,
 	)
 	return scanPGStep(row)
 }
@@ -318,8 +331,8 @@ func (t *postgresTx) ListSteps(ctx context.Context, runID string) ([]*Step, erro
 	rows, err := t.tx.Query(
 		ctx,
 		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
-		        forward_idempotency_key, compensate_idempotency_key,
-		        input_json, output_json, lease_owner, lease_expires_at,
+		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
+		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
 		        created_at, updated_at
 		 FROM steps WHERE run_id = $1 ORDER BY step_seq ASC`,
 		runID,
@@ -329,6 +342,55 @@ func (t *postgresTx) ListSteps(ctx context.Context, runID string) ([]*Step, erro
 	}
 	defer rows.Close()
 
+	var out []*Step
+	for rows.Next() {
+		s, err := scanPGStep(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, mapPGError(rows.Err())
+}
+
+func (t *postgresTx) SetStepGateExpiry(ctx context.Context, runID string, stepSeq int, expiresAt *time.Time, updatedAt time.Time) error {
+	tag, err := t.tx.Exec(
+		ctx,
+		`UPDATE steps SET gate_expires_at = $1, updated_at = $2
+		 WHERE run_id = $3 AND step_seq = $4`,
+		nullableTimePtr(expiresAt), updatedAt.UTC(), runID, stepSeq,
+	)
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (t *postgresTx) ListExpiredGateSteps(ctx context.Context, now time.Time, limit int) ([]*Step, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := t.tx.Query(
+		ctx,
+		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
+		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
+		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
+		        created_at, updated_at
+		 FROM steps
+		 WHERE state = 'AWAITING_GATE'
+		   AND gate_expires_at IS NOT NULL
+		   AND gate_expires_at <= $1
+		 ORDER BY gate_expires_at ASC
+		 LIMIT $2`,
+		now.UTC(), limit,
+	)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	defer rows.Close()
 	var out []*Step
 	for rows.Next() {
 		s, err := scanPGStep(rows)
@@ -405,8 +467,8 @@ func (t *postgresTx) ListExpiredStepLeases(ctx context.Context, states []string,
 	rows, err := t.tx.Query(
 		ctx,
 		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
-		        forward_idempotency_key, compensate_idempotency_key,
-		        input_json, output_json, lease_owner, lease_expires_at,
+		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
+		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
 		        created_at, updated_at
 		 FROM steps
 		 WHERE state = ANY($1)
@@ -437,7 +499,7 @@ func (t *postgresTx) SavePreSnapshot(ctx context.Context, snap *PreSnapshot) err
 		ctx,
 		`INSERT INTO pre_snapshots (id, run_id, step_seq, payload_json, captured_at)
 		 VALUES ($1, $2, $3, $4, $5)`,
-		snap.ID, snap.RunID, snap.StepSeq, snap.PayloadJSON, snap.CapturedAt.UTC(),
+		snap.ID, snap.RunID, snap.StepSeq, nonEmptyJSON(snap.PayloadJSON), snap.CapturedAt.UTC(),
 	)
 	return mapPGError(err)
 }
@@ -692,7 +754,7 @@ func (t *postgresTx) AppendAuditEvent(ctx context.Context, ev *AuditEvent) error
 			payload_json, prev_hash, event_hash, created_at
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
 		ev.ID, ev.RunID, ev.Seq, ev.StepSeq, ev.StateFrom, ev.StateTo,
-		ev.PayloadJSON, ev.PrevHash, ev.EventHash, ev.CreatedAt.UTC(),
+		nonEmptyJSON(ev.PayloadJSON), ev.PrevHash, ev.EventHash, ev.CreatedAt.UTC(),
 	)
 	return mapPGError(err)
 }
@@ -736,11 +798,11 @@ func (t *postgresTx) ListAuditEvents(ctx context.Context, runID string) ([]*Audi
 
 func scanPGStep(row scanner) (*Step, error) {
 	var s Step
-	var leaseOwner *string
+	var leaseOwner, clientCallKey *string
 	err := row.Scan(
 		&s.ID, &s.RunID, &s.StepSeq, &s.ToolName, &s.Reversibility, &s.State,
-		&s.ForwardIdempotencyKey, &s.CompensateIdempotencyKey,
-		&s.InputJSON, &s.OutputJSON, &leaseOwner, &s.LeaseExpiresAt,
+		&s.ForwardIdempotencyKey, &s.CompensateIdempotencyKey, &clientCallKey,
+		&s.InputJSON, &s.OutputJSON, &leaseOwner, &s.LeaseExpiresAt, &s.GateExpiresAt,
 		&s.CreatedAt, &s.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -749,12 +811,19 @@ func scanPGStep(row scanner) (*Step, error) {
 	if err != nil {
 		return nil, mapPGError(err)
 	}
+	if clientCallKey != nil {
+		s.ClientCallKey = *clientCallKey
+	}
 	if leaseOwner != nil {
 		s.LeaseOwner = *leaseOwner
 	}
 	if s.LeaseExpiresAt != nil {
 		u := s.LeaseExpiresAt.UTC()
 		s.LeaseExpiresAt = &u
+	}
+	if s.GateExpiresAt != nil {
+		u := s.GateExpiresAt.UTC()
+		s.GateExpiresAt = &u
 	}
 	s.CreatedAt = s.CreatedAt.UTC()
 	s.UpdatedAt = s.UpdatedAt.UTC()

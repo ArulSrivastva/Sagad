@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -49,7 +50,10 @@ func main() {
 	agentAddr := flag.String("agent-addr", envOr("SAGAD_AGENT_ADDR", "127.0.0.1:8080"), "Agent MCP HTTP listen address")
 	adminAddr := flag.String("admin-addr", envOr("SAGAD_ADMIN_ADDR", "127.0.0.1:9090"), "Admin gRPC listen address (or unix:///path)")
 	signingKeyEnv := flag.String("signing-key-env", "SAGAD_AUDIT_KEY", "Env var containing >=32-byte HMAC audit signing key")
-	agentTokenEnv := flag.String("agent-token-env", "SAGAD_AGENT_TOKEN", "Env var containing agent bearer token")
+	agentTokenEnv := flag.String("agent-token-env", "SAGAD_AGENT_TOKEN", "Env var containing single legacy agent bearer token")
+	agentTokensEnv := flag.String("agent-tokens", envOr("SAGAD_AGENT_TOKENS", ""), "Comma-separated agent_id=token pairs")
+	agentTokensFile := flag.String("agent-tokens-file", envOr("SAGAD_AGENT_TOKENS_FILE", ""), "Optional file containing comma/newline-separated agent_id=token pairs")
+	workerIDFlag := flag.String("worker-id", envOr("SAGAD_WORKER_ID", ""), "Optional unique worker ID (defaults to hostname-pid-rand)")
 	operatorTokenEnv := flag.String("operator-token-env", "SAGAD_OPERATOR_TOKEN", "Env var containing operator bearer token")
 	devInsecure := flag.Bool("dev-insecure-no-auth", false, "Disable bearer auth for local development only")
 	allowPrivate := flag.Bool("allow-private-network", false, "Allow private/loopback HTTP targets (local dev/tests only)")
@@ -68,8 +72,31 @@ func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 
+	rawAgentTokens := *agentTokensEnv
+	if *agentTokensFile != "" {
+		clean := filepath.Clean(*agentTokensFile)
+		root, err := os.OpenRoot(filepath.Dir(clean))
+		if err != nil {
+			logger.Error("failed to open agent tokens dir", "path", *agentTokensFile, "error", err)
+			os.Exit(1)
+		}
+		data, readErr := root.ReadFile(filepath.Base(clean))
+		_ = root.Close()
+		if readErr != nil {
+			logger.Error("failed to read agent tokens file", "path", *agentTokensFile, "error", readErr)
+			os.Exit(1)
+		}
+		rawAgentTokens = strings.ReplaceAll(string(data), "\n", ",")
+	}
+	parsedAgentTokens, err := gateway.ParseAgentTokens(rawAgentTokens)
+	if err != nil {
+		logger.Error("invalid agent tokens config", "error", err)
+		os.Exit(1)
+	}
+
 	authCfg := gateway.AuthConfig{
 		AgentToken:        os.Getenv(*agentTokenEnv),
+		AgentTokens:       parsedAgentTokens,
 		OperatorToken:     os.Getenv(*operatorTokenEnv),
 		DevInsecureNoAuth: *devInsecure,
 	}
@@ -129,9 +156,16 @@ func main() {
 		os.Exit(1)
 	}
 
+	workerID := *workerIDFlag
+	if workerID == "" {
+		workerID = gateway.GenerateWorkerID()
+	}
 	coord := saga.NewCoordinator(store, rec)
 	compRunner := runner.NewRunner(runner.EnvSecretProvider{})
 	compRunner.RegisterDriver(ocs.DriverHTTP, runner.NewHTTPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: *allowPrivate}))
+	pgDriver := runner.NewPostgresDriverManager()
+	defer pgDriver.Close()
+	compRunner.RegisterDriver(ocs.DriverPostgres, pgDriver)
 
 	gateSvc := gate.NewService(gate.Config{
 		WebhookURL:          *webhookURL,
@@ -139,8 +173,8 @@ func main() {
 		AllowPrivateNetwork: *allowPrivate,
 	}, store, coord)
 
-	exec := gateway.NewExecutor(store, coord, pe, compRunner, gateSvc, manifests).WithLeaseTTL(*leaseTTL)
-	worker := outbox.NewWorker(outbox.Config{WorkerID: "sagad-outbox-1", Logger: logger}, store, coord, compRunner, manifests)
+	exec := gateway.NewExecutor(store, coord, pe, compRunner, gateSvc, manifests).WithLeaseTTL(*leaseTTL).WithWorkerID(workerID)
+	worker := outbox.NewWorker(outbox.Config{WorkerID: workerID + "-outbox", Logger: logger}, store, coord, compRunner, manifests)
 
 	var origins []string
 	if *allowedOrigins != "" {

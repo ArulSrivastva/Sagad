@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -73,6 +74,9 @@ func validateConfig(cfg *Config) error {
 		seenIDs[r.ID] = true
 		if strings.TrimSpace(r.Tool) == "" {
 			return fmt.Errorf("policy: rule %q missing tool pattern", r.ID)
+		}
+		if _, err := path.Match(r.Tool, ""); err != nil {
+			return fmt.Errorf("policy: rule %q has invalid tool glob %q: %w", r.ID, r.Tool, err)
 		}
 		if !validActions[r.Action] {
 			return fmt.Errorf("policy: rule %q has invalid action %q", r.ID, r.Action)

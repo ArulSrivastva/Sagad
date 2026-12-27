@@ -10,12 +10,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
@@ -54,10 +57,60 @@ type Client struct {
 	httpClient *http.Client
 }
 
-// NewClient creates a registry Client with a 15-second HTTP timeout.
+var registryBlockedCIDRs = []netip.Prefix{
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("ff00::/8"),
+	netip.MustParsePrefix("0.0.0.0/32"),
+	netip.MustParsePrefix("::/128"),
+}
+
+func registrySSRFControl(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("registry: invalid destination address %q", address)
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("registry: unparseable IP %q", host)
+	}
+	addr = addr.Unmap()
+	for _, p := range registryBlockedCIDRs {
+		if p.Contains(addr) {
+			return fmt.Errorf("registry: destination %s blocked by SSRF guard", addr)
+		}
+	}
+	if addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return fmt.Errorf("registry: destination %s is non-routable", addr)
+	}
+	return nil
+}
+
+// NewClient creates a registry Client with a 15-second HTTP timeout, SSRF dialer
+// guard, and HTTPS-only redirect validation.
 func NewClient(httpClient *http.Client) *Client {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultTimeout}
+		dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second, Control: registrySSRFControl}
+		httpClient = &http.Client{
+			Timeout:   defaultTimeout,
+			Transport: &http.Transport{DialContext: dialer.DialContext},
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return errors.New("registry: too many redirects")
+				}
+				if req.URL.Scheme != "https" {
+					return fmt.Errorf("registry: redirect to non-https scheme %q rejected", req.URL.Scheme)
+				}
+				return nil
+			},
+		}
 	}
 	return &Client{httpClient: httpClient}
 }
@@ -198,7 +251,14 @@ func (c *Client) httpGetLimited(ctx context.Context, rawURL string) ([]byte, err
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxManifestBytes {
+		return nil, fmt.Errorf("registry: response from %s exceeds %d byte limit", rawURL, maxManifestBytes)
+	}
+	return data, nil
 }
 
 func classifySource(source string) (bool, error) {
@@ -245,12 +305,20 @@ func safeJoinLocal(baseDir, relPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	target := filepath.Clean(filepath.Join(cleanBase, filepath.FromSlash(relPath)))
-	rel, err := filepath.Rel(cleanBase, target)
+	resolvedBase, err := filepath.EvalSymlinks(cleanBase)
+	if err != nil {
+		resolvedBase = cleanBase
+	}
+	target := filepath.Clean(filepath.Join(resolvedBase, filepath.FromSlash(relPath)))
+	resolvedTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return "", fmt.Errorf("registry: resolve local manifest path %q: %w", relPath, err)
+	}
+	rel, err := filepath.Rel(resolvedBase, resolvedTarget)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("registry: path traversal rejected for %q", relPath)
 	}
-	return target, nil
+	return resolvedTarget, nil
 }
 
 func readFileLimited(path string) ([]byte, error) {

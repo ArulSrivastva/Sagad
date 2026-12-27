@@ -63,3 +63,8 @@ During `RollbackRun`, `saga-coord` walks steps in strict reverse `step_seq` orde
 - Unbound mutating tools, ledger outages, and invalid policy/OCS files fail closed (`-32001 LEDGER_UNAVAILABLE`, `-32002 POLICY_DENIED`, `-32003 AWAITING_GATE`, `-32020 HeaderMismatch`).
 - Separate bearer tokens protect the Agent HTTP listener (`:8080`) and Admin gRPC listener (`:9090` / Unix socket); startup fails if both tokens are identical or missing (unless `--dev-insecure-no-auth` is explicitly passed).
 - Outbound HTTP requests block loopback, RFC 1918, link-local, CGNAT, multicast, and unspecified IPs inside `net.Dialer.Control` unless `--allow-private-network` is enabled for local development/testing.
+
+## Drift Detection Guarantee Boundaries (`strict_cas`)
+
+- **PostgreSQL (`driver: postgres`):** Compensation executes inside an atomic SQL `UPDATE ... WHERE` statement checking the expected pre/post state, guaranteeing zero TOCTOU race window.
+- **HTTP APIs (`driver: http`):** Because third-party SaaS APIs such as Stripe Balance Transactions do not expose conditional write headers (`If-Match`) on all mutating endpoints, `strict_cas` performs a read-then-write lookup (paginated list verification keyed by `metadata.sagad_forward_key` / `metadata.sagad_compensate_key`). This eliminates false drift from unrelated concurrent balance changes and blocks double-reversal, but carries a narrow read-then-write TOCTOU window inherent to non-CAS HTTP APIs.
