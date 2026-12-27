@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
@@ -27,6 +28,12 @@ func newVerifyCmd() *cobra.Command {
 		actionTool       string
 		undoTool         string
 		probeTool        string
+		probeCmd         string
+		actCmd           string
+		undoCmd          string
+		ignoreFieldsRaw  string
+		settleMs         int
+		cmdTimeout       time.Duration
 		stamp            bool
 		asJSON           bool
 		asMarkdown       bool
@@ -84,6 +91,31 @@ func newVerifyCmd() *cobra.Command {
 				}
 			}
 
+			hasScript := probeCmd != "" || actCmd != "" || undoCmd != ""
+			hasManifest := manifestPath != ""
+			hasMCP := mcpURL != ""
+			modeCount := 0
+			if hasScript {
+				modeCount++
+			}
+			if hasManifest {
+				modeCount++
+			}
+			if hasMCP {
+				modeCount++
+			}
+			if modeCount > 1 {
+				return errors.New("script mode (--probe/--act/--undo), --manifest, and --mcp-url are mutually exclusive")
+			}
+			var ignoreFields []string
+			if ignoreFieldsRaw != "" {
+				for _, f := range strings.Split(ignoreFieldsRaw, ",") {
+					if t := strings.TrimSpace(f); t != "" {
+						ignoreFields = append(ignoreFields, t)
+					}
+				}
+			}
+
 			opts := verify.Options{
 				ManifestPath:     manifestPath,
 				Input:            inputMap,
@@ -95,13 +127,22 @@ func newVerifyCmd() *cobra.Command {
 				ActionTool:       actionTool,
 				UndoTool:         undoTool,
 				ProbeTool:        probeTool,
+				ProbeCmd:         probeCmd,
+				ActCmd:           actCmd,
+				UndoCmd:          undoCmd,
+				IgnoreFields:     ignoreFields,
+				SettleMs:         settleMs,
+				Timeout:          cmdTimeout,
 			}
-			if mcpURL != "" {
+			switch {
+			case hasScript:
+				opts.Mode = verify.ModeScript
+			case hasMCP:
 				opts.Mode = verify.ModeMCP
-			} else if manifestPath != "" {
+			case hasManifest:
 				opts.Mode = verify.ModeManifest
-			} else {
-				return errors.New("specify either --manifest <path.yaml> or --mcp-url <url>")
+			default:
+				return errors.New("specify --probe/--act/--undo (script mode), --manifest <path.yaml>, or --mcp-url <url>")
 			}
 
 			report, err := verify.Run(cmd.Context(), opts)
@@ -109,6 +150,11 @@ func newVerifyCmd() *cobra.Command {
 				return err
 			}
 
+			if reportOut != "" {
+				if err := os.WriteFile(filepath.Clean(reportOut), []byte(report.FormatMarkdown()), 0o600); err != nil {
+					return fmt.Errorf("write report-out %s: %w", reportOut, err)
+				}
+			}
 			switch {
 			case asJSON:
 				b, err := report.FormatJSON()
@@ -160,6 +206,12 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&actionTool, "action-tool", "", "Action tool name (mcp mode)")
 	cmd.Flags().StringVar(&undoTool, "undo-tool", "", "Undo tool name (mcp mode)")
 	cmd.Flags().StringVar(&probeTool, "probe-tool", "", "Optional read-only probe tool name (mcp mode)")
+	cmd.Flags().StringVar(&probeCmd, "probe", "", "Read-only state probe command printing JSON or text to stdout (script mode)")
+	cmd.Flags().StringVar(&actCmd, "act", "", "Forward mutation command receiving SAGAD_CALL_KEY and SAGAD_PHASE (script mode)")
+	cmd.Flags().StringVar(&undoCmd, "undo", "", "Undo command receiving SAGAD_CALL_KEY, SAGAD_PHASE, and SAGAD_ACT_STDOUT (script mode)")
+	cmd.Flags().StringVar(&ignoreFieldsRaw, "ignore-fields", "", "Comma-separated JSON keys to ignore during S0/S1/S2 comparison (script mode)")
+	cmd.Flags().IntVar(&settleMs, "settle-ms", 0, "Wait milliseconds before probing S1/S2 for eventually consistent APIs (script mode)")
+	cmd.Flags().DurationVar(&cmdTimeout, "timeout", 30*time.Second, "Per-command execution timeout (script mode)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON report")
 	cmd.Flags().BoolVar(&asMarkdown, "markdown", false, "Emit GitHub PR comment / step summary markdown report")
 	cmd.Flags().BoolVar(&asJUnit, "junit", false, "Emit JUnit XML report for CI test tabs")

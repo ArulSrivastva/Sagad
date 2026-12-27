@@ -37,6 +37,22 @@ inputs:
     description: "Optional probe tool name for MCP tool-pair mode"
     required: false
     default: ""
+  probe-cmd:
+    description: "Optional read-only state probe command (script mode)"
+    required: false
+    default: ""
+  act-cmd:
+    description: "Optional forward mutation command (script mode)"
+    required: false
+    default: ""
+  undo-cmd:
+    description: "Optional undo command (script mode)"
+    required: false
+    default: ""
+  ignore-fields:
+    description: "Optional comma-separated JSON keys to ignore during S0/S1/S2 comparison (script mode)"
+    required: false
+    default: ""
   junit-out:
     description: "Optional output path (relative to workspace or absolute) for JUnit XML report"
     required: false
@@ -111,7 +127,7 @@ runs:
 
     - name: Run sagactl verify
       id: run-verify
-      if: ${{ inputs.verify-manifest != '' || inputs.mcp-url != '' }}
+      if: ${{ inputs.verify-manifest != '' || inputs.mcp-url != '' || inputs.probe-cmd != '' || inputs.act-cmd != '' || inputs.undo-cmd != '' }}
       shell: bash
       run: |
         resolve_path() {
@@ -151,6 +167,22 @@ runs:
         if [ -n "${{ inputs.probe-tool }}" ]; then
           ARGS+=(--probe-tool "${{ inputs.probe-tool }}")
           BASE_ARGS+=(--probe-tool "${{ inputs.probe-tool }}")
+        fi
+        if [ -n "${{ inputs.probe-cmd }}" ]; then
+          ARGS+=(--probe "${{ inputs.probe-cmd }}")
+          BASE_ARGS+=(--probe "${{ inputs.probe-cmd }}")
+        fi
+        if [ -n "${{ inputs.act-cmd }}" ]; then
+          ARGS+=(--act "${{ inputs.act-cmd }}")
+          BASE_ARGS+=(--act "${{ inputs.act-cmd }}")
+        fi
+        if [ -n "${{ inputs.undo-cmd }}" ]; then
+          ARGS+=(--undo "${{ inputs.undo-cmd }}")
+          BASE_ARGS+=(--undo "${{ inputs.undo-cmd }}")
+        fi
+        if [ -n "${{ inputs.ignore-fields }}" ]; then
+          ARGS+=(--ignore-fields "${{ inputs.ignore-fields }}")
+          BASE_ARGS+=(--ignore-fields "${{ inputs.ignore-fields }}")
         fi
         REPORT=$("${{ runner.temp }}/sagactl" "${ARGS[@]}")
         echo "$REPORT" >> "$GITHUB_STEP_SUMMARY"

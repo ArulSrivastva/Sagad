@@ -40,21 +40,33 @@ type Options struct {
 	ActionTool string
 	UndoTool   string
 	ProbeTool  string
+	// Language-agnostic script mode fields.
+	ProbeCmd     string
+	ActCmd       string
+	UndoCmd      string
+	IgnoreFields []string
+	SettleMs     int
+	Timeout      time.Duration
 }
 
-// Run executes the deterministic 6-phase fault matrix and returns a Report.
+// Run executes the deterministic fault matrix and returns a Report.
 func Run(ctx context.Context, opts Options) (*Report, error) {
 	if opts.Input == nil {
 		opts.Input = map[string]any{}
 	}
 	if opts.Mode == "" {
-		if opts.MCPURL != "" {
+		switch {
+		case opts.ProbeCmd != "" || opts.ActCmd != "" || opts.UndoCmd != "":
+			opts.Mode = ModeScript
+		case opts.MCPURL != "":
 			opts.Mode = ModeMCP
-		} else {
+		default:
 			opts.Mode = ModeManifest
 		}
 	}
 	switch opts.Mode {
+	case ModeScript:
+		return runScriptMode(ctx, opts)
 	case ModeMCP:
 		return runMCPMode(ctx, opts)
 	case ModeManifest:

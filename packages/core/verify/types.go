@@ -15,13 +15,15 @@ type Mode string
 const (
 	ModeManifest Mode = "manifest"
 	ModeMCP      Mode = "mcp"
+	ModeScript   Mode = "script"
 )
 
-// PhaseName identifies one phase in the deterministic 6-phase fault matrix.
+// PhaseName identifies one phase in the deterministic fault matrix.
 type PhaseName string
 
 const (
 	PhaseHappyPathRoundtrip    PhaseName = "HAPPY_PATH_ROUNDTRIP"
+	PhaseIdempotentUndoRepeat  PhaseName = "IDEMPOTENT_UNDO_REPEAT"
 	PhaseClientRetryDedup      PhaseName = "CLIENT_RETRY_DEDUP"
 	PhaseMidForwardTimeout     PhaseName = "MID_FORWARD_TIMEOUT_UNKNOWN"
 	PhaseConcurrentDriftCAS    PhaseName = "CONCURRENT_DRIFT_CAS"

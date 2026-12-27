@@ -49,10 +49,22 @@ Summary: 5 passed, 0 failed, 1 skipped (194ms)
 
 ---
 
+## Verify Any Script in 30 Seconds (Zero YAML)
+
+Test any undo in Bash, Python, Node, Go, `psql`, or `curl` without running `sagad` or writing OCS YAML:
+
+```bash
+sagactl verify --probe ./read.sh --act ./change.sh --undo ./revert.sh --ignore-fields updated_at
+```
+
+`--act` receives `SAGAD_CALL_KEY` and `SAGAD_PHASE`; `--undo` also receives `SAGAD_ACT_STDOUT`. Verifies `HAPPY_PATH_ROUNDTRIP` (`S0 -> S1 != S0 -> S2 == S0`), `IDEMPOTENT_UNDO_REPEAT`, and `CLIENT_RETRY_DEDUP` (duplicate call with identical `SAGAD_CALL_KEY`). See [`examples/verify-broken-targets/`](examples/verify-broken-targets/) for 6 runnable benchmark targets (`honest` + 5 broken modes).
+
+---
+
 ## Add to GitHub Actions in 5 Lines
 
 ```yaml
-- uses: ArulSrivastva/Sagad@v0.1.2
+- uses: ArulSrivastva/Sagad@v0.2.0
   with:
     manifests: compensators/
     verify-manifest: compensators/stripe/customer_balance_credit.yaml

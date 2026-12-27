@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sagad"
-version = "0.1.2"
+version = "0.2.0"
 description = "Zero-dependency Python client SDK for Sagad MCP 2026-07-28 gateway"
 readme = "README.md"
 requires-python = ">=3.10"
