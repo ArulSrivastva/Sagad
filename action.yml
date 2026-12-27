@@ -69,6 +69,30 @@ inputs:
     description: "Optional output path (relative to workspace or absolute) for JUnit XML report"
     required: false
     default: ""
+  leftovers-out:
+    description: "Optional output path for JSON Leftovers Report when residual state remains"
+    required: false
+    default: ""
+  concurrent-act-cmd:
+    description: "Optional concurrent Agent B mutation command for CONCURRENT_AGENT_SURVIVAL (script mode)"
+    required: false
+    default: ""
+  torture:
+    description: "Enable nastier torture phases (LATE_UNDO_REPLAY, ODD_INPUTS_AND_CHAINS, MIDFLIGHT_PERMISSION_REVOKE)"
+    required: false
+    default: "false"
+  comment-on-pr:
+    description: "Post or update a sticky PR comment summarizing verify results on pull_request events"
+    required: false
+    default: "false"
+  github-token:
+    description: "GitHub token used when comment-on-pr is true (e.g. ${{ github.token }})"
+    required: false
+    default: ""
+  scan-unverified-actions:
+    description: "Warn in the PR comment when changed files contain mutating handlers without verified undo contracts"
+    required: false
+    default: "false"
 
 outputs:
   report-markdown:
@@ -208,17 +232,69 @@ runs:
           ARGS+=(--timeout "${{ inputs.timeout }}")
           BASE_ARGS+=(--timeout "${{ inputs.timeout }}")
         fi
+        if [ -n "${{ inputs.concurrent-act-cmd }}" ]; then
+          ARGS+=(--concurrent-act "${{ inputs.concurrent-act-cmd }}")
+          BASE_ARGS+=(--concurrent-act "${{ inputs.concurrent-act-cmd }}")
+        fi
+        if [ "${{ inputs.torture }}" = "true" ]; then
+          ARGS+=(--torture)
+          BASE_ARGS+=(--torture)
+        fi
+        LPATH=""
+        if [ -n "${{ inputs.leftovers-out }}" ]; then
+          LPATH="$(resolve_path "${{ inputs.leftovers-out }}")"
+          mkdir -p "$(dirname "$LPATH")"
+          ARGS+=(--leftovers-out "$LPATH")
+          BASE_ARGS+=(--leftovers-out "$LPATH")
+        fi
+
+        set +e
         REPORT=$("${{ runner.temp }}/sagactl" "${ARGS[@]}")
-        echo "$REPORT" >> "$GITHUB_STEP_SUMMARY"
+        VERIFY_EC=$?
+        set -e
+
+        REPORT_FILE="${{ runner.temp }}/sagad-verify-report.md"
+        printf "%s\n" "$REPORT" > "$REPORT_FILE"
+        cat "$REPORT_FILE" >> "$GITHUB_STEP_SUMMARY"
         {
           echo "report<<EOF"
-          echo "$REPORT"
+          cat "$REPORT_FILE"
           echo "EOF"
+          echo "report_file=${REPORT_FILE}"
+          if [ -n "$LPATH" ] && [ -f "$LPATH" ]; then
+            echo "leftovers_file=${LPATH}"
+          fi
         } >> "$GITHUB_OUTPUT"
 
         if [ -n "${{ inputs.junit-out }}" ]; then
           JPATH="$(resolve_path "${{ inputs.junit-out }}")"
           mkdir -p "$(dirname "$JPATH")"
+          set +e
           "${{ runner.temp }}/sagactl" "${BASE_ARGS[@]}" --junit > "$JPATH"
+          set -e
           echo "junit_path=${JPATH}" >> "$GITHUB_OUTPUT"
         fi
+        exit "$VERIFY_EC"
+
+    - name: Comment on PR (sticky report + unverified write scan)
+      if: ${{ always() && inputs.comment-on-pr == 'true' && github.event_name == 'pull_request' && inputs.github-token != '' }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        PR_NUM="${{ github.event.pull_request.number }}"
+        CHANGED=""
+        if [ "${{ inputs.scan-unverified-actions }}" = "true" ] && command -v gh >/dev/null 2>&1; then
+          CHANGED="$(gh pr diff "$PR_NUM" --name-only || true)"
+        fi
+        CMT_ARGS=(pr-comment --pr "$PR_NUM" --repo "${{ github.repository }}")
+        if [ -f "${{ steps.run-verify.outputs.report_file }}" ]; then
+          CMT_ARGS+=(--report-file "${{ steps.run-verify.outputs.report_file }}")
+        fi
+        if [ -n "${{ steps.run-verify.outputs.leftovers_file }}" ] && [ -f "${{ steps.run-verify.outputs.leftovers_file }}" ]; then
+          CMT_ARGS+=(--leftovers-file "${{ steps.run-verify.outputs.leftovers_file }}")
+        fi
+        if [ "${{ inputs.scan-unverified-actions }}" = "true" ]; then
+          CMT_ARGS+=(--scan-unverified --changed-files "$CHANGED")
+        fi
+        "${{ runner.temp }}/sagactl" "${CMT_ARGS[@]}"

@@ -79,6 +79,7 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 	root.AddCommand(newRollbackCmd())
 	root.AddCommand(newDLQCmd())
 	root.AddCommand(newWatchCmd())
+	root.AddCommand(newPRCommentCmd())
 	return root
 }
 
