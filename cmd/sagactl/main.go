@@ -80,6 +80,8 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 	root.AddCommand(newDLQCmd())
 	root.AddCommand(newWatchCmd())
 	root.AddCommand(newPRCommentCmd())
+	root.AddCommand(newScoreCmd())
+	root.AddCommand(newToolCmd())
 	return root
 }
 
