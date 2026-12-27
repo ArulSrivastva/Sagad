@@ -20,6 +20,11 @@ func ComputeManifestHash(m *Manifest) (string, error) {
 		return "", fmt.Errorf("ocs: nil manifest")
 	}
 	cp := *m
+	if cp.Spec.InputSchema == nil {
+		cp.Spec.InputSchema = map[string]any{}
+	} else {
+		cp.Spec.InputSchema = normalizeMap(cp.Spec.InputSchema)
+	}
 	if len(m.Metadata.Annotations) > 0 {
 		clean := make(map[string]string, len(m.Metadata.Annotations))
 		for k, v := range m.Metadata.Annotations {

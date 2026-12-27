@@ -2,19 +2,12 @@ package audit
 
 import (
 	"encoding/json"
-	"regexp"
 	"strings"
+
+	"github.com/ArulSrivastva/Sagad/packages/core/redact"
 )
 
-const redactedMarker = "[REDACTED]"
-
-var secretScrubPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`Bearer\s+[A-Za-z0-9._~+/=-]+`),
-	regexp.MustCompile(`sk_(live|test)_[A-Za-z0-9]+`),
-	regexp.MustCompile(`rk_(live|test)_[A-Za-z0-9]+`),
-	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`),
-	regexp.MustCompile(`postgres(?:ql)?://[^\s"'\\]+`),
-}
+const redactedMarker = redact.Marker
 
 // RedactPayload replaces JSON leaf values matching manifest spec.audit.redactFields
 // (e.g., "$.headers.Authorization", "$.input.card_number") with "[REDACTED]" prior
@@ -66,9 +59,5 @@ func redactAtPath(node any, segments []string) {
 // ScrubSecrets defensively replaces common secret token patterns inside serialized
 // JSON or error strings with "[REDACTED]".
 func ScrubSecrets(data []byte) []byte {
-	out := data
-	for _, re := range secretScrubPatterns {
-		out = re.ReplaceAll(out, []byte(redactedMarker))
-	}
-	return out
+	return redact.ScrubBytes(data)
 }

@@ -67,9 +67,20 @@ type Spec struct {
 	Forward       *Operation     `json:"forward" yaml:"forward"`
 	Compensate         *Operation          `json:"compensate,omitempty" yaml:"compensate,omitempty"`
 	DriftCheck         *DriftCheck         `json:"driftCheck,omitempty" yaml:"driftCheck,omitempty"`
-	ReversibilityGuard *ReversibilityGuard `json:"reversibilityGuard,omitempty" yaml:"reversibilityGuard,omitempty"`
-	Audit              *AuditConfig        `json:"audit,omitempty" yaml:"audit,omitempty"`
-	Shadow        *ShadowConfig  `json:"shadow,omitempty" yaml:"shadow,omitempty"`
+	ReversibilityGuard      *ReversibilityGuard     `json:"reversibilityGuard,omitempty" yaml:"reversibilityGuard,omitempty"`
+	Leftovers               []LeftoverDeclaration   `json:"leftovers,omitempty" yaml:"leftovers,omitempty"`
+	IrreversibleSideEffects []LeftoverDeclaration   `json:"irreversible_side_effects,omitempty" yaml:"irreversible_side_effects,omitempty"`
+	Audit                   *AuditConfig            `json:"audit,omitempty" yaml:"audit,omitempty"`
+	Shadow                  *ShadowConfig           `json:"shadow,omitempty" yaml:"shadow,omitempty"`
+}
+
+// LeftoverDeclaration describes an external side effect that remains after
+// rollback or cannot be undone automatically.
+type LeftoverDeclaration struct {
+	Kind                 string `json:"kind" yaml:"kind"`
+	Description          string `json:"description" yaml:"description"`
+	SuggestedRemediation string `json:"suggested_remediation,omitempty" yaml:"suggested_remediation,omitempty"`
+	DraftTemplate        string `json:"draft_template,omitempty" yaml:"draft_template,omitempty"`
 }
 
 // ShadowConfig defines deterministic in-memory state overlay simulation metadata.
