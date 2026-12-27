@@ -57,6 +57,21 @@ Test any undo in Bash, Python, Node, Go, `psql`, or `curl` without running `saga
 sagactl verify --probe ./read.sh --act ./change.sh --undo ./revert.sh --ignore-fields updated_at --torture
 ```
 
+Grade any agent run on residual sandbox state:
+
+```bash
+sagactl score --probe ./read.sh --task ./run_agent.sh --ignore-fields updated_at --min-score 100
+```
+
+Or wrap ordinary Python functions with zero YAML using `@undoable`:
+
+```python
+from sagad import UndoContext, undoable
+
+@undoable(revert=revoke_credit, probe=get_balance, on_leftover="Adjust invoice manually")
+def grant_credit(customer_id: str, amount: int): ...
+```
+
 Or observe live HTTP/MCP traffic non-blockingly first in **Watch-Only Shadow Mode** to find which write endpoints lack verified undo:
 
 ```bash
@@ -71,7 +86,7 @@ sagactl watch report --db sagad-watch.db --since 7d
 ## Add to GitHub Actions in 5 Lines
 
 ```yaml
-- uses: ArulSrivastva/Sagad@v0.2.0
+- uses: ArulSrivastva/Sagad@v0.3.0
   with:
     manifests: compensators/
     verify-manifest: compensators/stripe/customer_balance_credit.yaml
@@ -120,7 +135,7 @@ sagactl verify --manifest ./manifests/issues_create.yaml --input sample.json --s
 sagad --manifests ./manifests --require-verified-manifests
 ```
 
-For full daemon configuration (TLS 1.3, server-verified per-approver tokens, off-server audit anchors, Prometheus `/metrics`, `cumulativeLimit` policy caps, quickstarts, and benchmarks), see [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md).
+For full daemon configuration (`undo_preflight`, `undoable_until`, `sagactl tool status|reset`, TLS 1.3, per-approver tokens, audit anchors, Prometheus `/metrics`, `cumulativeLimit`, and quickstarts), see [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md).
 
 ---
 

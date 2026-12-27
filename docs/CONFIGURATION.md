@@ -48,6 +48,7 @@ See [`architecture.md`](architecture.md) and [`ocs-v0.1.md`](ocs-v0.1.md) for th
 | `--watch-only` | `SAGAD_WATCH_ONLY` (`false`) | Run transparent non-blocking Watch-Only Shadow Mode proxy. |
 | `--watch-upstream` | `SAGAD_WATCH_UPSTREAM` | Upstream HTTP/MCP URL observed in Watch-Only mode. |
 | `--watch-db` | `SAGAD_WATCH_DB` (`sagad-watch.db`) | SQLite WAL telemetry path for Watch-Only mode. |
+| `--undo-breaker-threshold` | `SAGAD_UNDO_BREAKER_THRESHOLD` (`3`) | Consecutive undo failures before tripping tool circuit breaker (`>= 1`). |
 | `--version` | — | Print version and exit. |
 
 ---
@@ -75,6 +76,36 @@ Additional `sagactl verify` options for deeper fault hardening and CI triage:
 - `--concurrent-act <cmd>`: interleaves an Agent B mutation between Agent A act and undo (`CONCURRENT_AGENT_SURVIVAL`) to detect stale snapshot overwrites.
 - `--leftovers-out <path>`: writes a scrubbed JSON Leftovers Report (`ResidualDiffs`, `Undone`, declared `spec.leftovers` / `spec.irreversible_side_effects`, and recommendations) on failure or `UNDO_PERMISSION_DENIED`.
 - `sagactl pr-comment`: posts or updates a sticky `<!-- sagad-verify-pr-comment -->` summary on GitHub PRs and optionally flags changed mutating handlers (`--scan-unverified`).
+
+### Agent Cleanliness Scorer (`sagactl score`)
+
+Score any AI agent task from `0` to `100` on unintended sandbox mutations (exits `0` if `score >= --min-score`, `2` if dirty/below threshold, `1` on probe error):
+
+```bash
+sagactl score --probe ./read.sh --task ./run_agent.sh \
+  --control-probe ./read_ctrl.sh --ignore-fields updated_at,etag \
+  --expected-diff expected.json --min-score 100 --timeout 5m \
+  --junit score.xml --report-out score.json
+```
+
+### Runtime Undo Guards & Circuit Breakers
+
+- **Pre-act `spec.undo_preflight`:** Probes HTTP/MCP undo viability (permissions + `assertions`) before dispatching the forward write; errors, `401`/`403`, or timeouts fail closed into `AWAITING_GATE` (`UNDO_PRECHECK_FAILED`).
+- **Point of no return `spec.undoable_until`:** Persists `undo_deadline_at` (`max_undo_window`) on forward commit and evaluates `state_guards` before compensation; boundary violations halt undo cleanly into `UNDO_WINDOW_EXPIRED` with a redacted Leftovers Report.
+- **Repeated-failure circuit breaker:** Trips tools to `OPEN_REQUIRE_APPROVAL` after `SAGAD_UNDO_BREAKER_THRESHOLD` consecutive undo failures (default `3`). Manage breakers offline or against live ledgers:
+  - `sagactl tool status [--db sagad.db] [--format text|json]`
+  - `sagactl tool reset <tool-name> --reason "<why>" [--verify-manifest <path> | --force]`
+
+### Python `@undoable(revert=...)` & Verify Bridge
+
+Use `UndoContext` / `AsyncUndoContext` (backed by `contextvars.ContextVar` for async isolation) and test Python functions directly with `sagactl verify`:
+
+```bash
+sagactl verify \
+  --probe "python -m sagad.verify mypkg:grant_credit --mode probe --args-json '{\"id\":\"c1\"}'" \
+  --act   "python -m sagad.verify mypkg:grant_credit --mode act   --args-json '{\"id\":\"c1\"}'" \
+  --undo  "python -m sagad.verify mypkg:grant_credit --mode undo  --args-json '{\"id\":\"c1\"}'"
+```
 
 ### Server-Verified Per-Approver Tokens
 
