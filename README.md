@@ -49,15 +49,22 @@ Summary: 5 passed, 0 failed, 1 skipped (194ms)
 
 ---
 
-## Verify Any Script in 30 Seconds (Zero YAML)
+## Verify Any Script or Watch Live Traffic (Zero YAML)
 
 Test any undo in Bash, Python, Node, Go, `psql`, or `curl` without running `sagad` or writing OCS YAML:
 
 ```bash
-sagactl verify --probe ./read.sh --act ./change.sh --undo ./revert.sh --ignore-fields updated_at
+sagactl verify --probe ./read.sh --act ./change.sh --undo ./revert.sh --ignore-fields updated_at --torture
 ```
 
-`--act` receives `SAGAD_CALL_KEY` and `SAGAD_PHASE`; `--undo` also receives `SAGAD_ACT_STDOUT`. Works for both AI-agent tools and non-agent rollbacks (DB migrations, microservice payments, restore drills, MCP server vetting). See [`examples/verify-broken-targets/`](examples/verify-broken-targets/), [`examples/support-ops-starter/`](examples/support-ops-starter/), and [`examples/audit-postgres-undo/third-party-tools/`](examples/audit-postgres-undo/third-party-tools/).
+Or observe live HTTP/MCP traffic non-blockingly first in **Watch-Only Shadow Mode** to find which write endpoints lack verified undo:
+
+```bash
+sagad --watch-only --watch-upstream http://localhost:3000 --watch-db sagad-watch.db
+sagactl watch report --db sagad-watch.db --since 7d
+```
+
+`--act` receives `SAGAD_CALL_KEY` and `SAGAD_PHASE`; `--undo` also receives `SAGAD_ACT_STDOUT`. Works for both **AI-agent tools and non-agent rollbacks** (DB migrations, billing compensations, restore drills, MCP server vetting). Explore the 10-target benchmark suite [`examples/verify-broken-targets/`](examples/verify-broken-targets/), [`examples/support-ops-starter/`](examples/support-ops-starter/), and [`examples/audit-postgres-undo/`](examples/audit-postgres-undo/).
 
 ---
 
@@ -69,10 +76,14 @@ sagactl verify --probe ./read.sh --act ./change.sh --undo ./revert.sh --ignore-f
     manifests: compensators/
     verify-manifest: compensators/stripe/customer_balance_credit.yaml
     input-file: test/sample_input.json
+    torture: true
+    leftovers-out: reports/leftovers.json
     junit-out: reports/sagad-verify.xml
+    comment-on-pr: true
+    github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
-For standalone upstream MCP servers without OCS YAML, pass `mcp-url`, `action-tool`, `undo-tool`, and optional `probe-tool`. Outputs: `report-markdown` (also appended to `$GITHUB_STEP_SUMMARY`) and `junit-path` (when `junit-out` is set). See [`action.yml`](action.yml) for all inputs.
+For standalone upstream MCP servers without OCS YAML, pass `mcp-url`, `action-tool`, `undo-tool`, and optional `probe-tool`. For zero-YAML shell/REST testing, pass `probe-cmd`, `act-cmd`, `undo-cmd`, and optional `concurrent-act-cmd`. See [`action.yml`](action.yml) for all inputs and outputs.
 
 ---
 
@@ -86,8 +97,12 @@ For standalone upstream MCP servers without OCS YAML, pass `mcp-url`, `action-to
 | `CONCURRENT_DRIFT_CAS` | Out-of-band target edits trigger `strict_cas` / `dlq_entries` without silent overwrite. |
 | `MID_COMPENSATE_CRASH_RECOVERY` | Crashes during rollback recover cleanly via lease reaping with zero double-reversal. |
 | `GUARD_OR_GATE_BOUNDARY` | `reversibilityGuard` violations and `irreversible` tools escalate instead of claiming `COMPENSATED`. |
+| `LATE_UNDO_REPLAY` | `--torture`: Replays undo after key expiry (`SAGAD_REPLAY_EXPIRED_KEY=1`) to catch double-reversals. |
+| `ODD_INPUTS_AND_CHAINS` | `--torture`: Tests `9007199254740993` (`int64` vs `float64`), `0`, `-1`, Unicode/emojis, and seeded LIFO chains. |
+| `CONCURRENT_AGENT_SURVIVAL` | `--concurrent-act`: Interleaves Agent B writes to catch blind `S0` snapshot overwrites. |
+| `MIDFLIGHT_PERMISSION_REVOKE` | `--torture`: Injects HTTP 401/403 (`SAGAD_SIMULATE_REVOKE_AUTH=1`) to catch silent swallows vs `UNDO_PERMISSION_DENIED` + Leftovers Report. |
 
-Exit codes: `0` (all applicable phases passed), `2` (safety invariant failed), `1` (CLI/config/transport error). Use `--suite examples/verify-suite/suite.yaml --report-out report.md` to benchmark multiple APIs in one run. Verified nightly/manually against real `postgres:16` and Stripe Sandbox via [`sandbox-verify.yml`](.github/workflows/sandbox-verify.yml).
+Exit codes: `0` (all applicable phases passed), `2` (safety invariant failed + optional `--leftovers-out`), `1` (CLI/config/transport error). Use `--suite examples/verify-suite/suite.yaml --report-out report.md` to benchmark multiple APIs in one run. Verified nightly/manually against real `postgres:16`, Stripe Sandbox, and GitHub REST API via [`sandbox-verify.yml`](.github/workflows/sandbox-verify.yml) and [`nightly-verify.yml`](.github/workflows/nightly-verify.yml).
 
 ---
 

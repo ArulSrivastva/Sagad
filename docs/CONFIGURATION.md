@@ -45,11 +45,36 @@ See [`architecture.md`](architecture.md) and [`ocs-v0.1.md`](ocs-v0.1.md) for th
 | `--gate-webhook-secret-env` | `SAGAD_GATE_WEBHOOK_SECRET` | Env var containing gate webhook HMAC secret. |
 | `--allow-private-network` | `false` | Allow private/loopback HTTP targets (local dev/tests only). |
 | `--dev-insecure-no-auth` | `false` | Disable bearer auth for local development only. |
+| `--watch-only` | `SAGAD_WATCH_ONLY` (`false`) | Run transparent non-blocking Watch-Only Shadow Mode proxy. |
+| `--watch-upstream` | `SAGAD_WATCH_UPSTREAM` | Upstream HTTP/MCP URL observed in Watch-Only mode. |
+| `--watch-db` | `SAGAD_WATCH_DB` (`sagad-watch.db`) | SQLite WAL telemetry path for Watch-Only mode. |
 | `--version` | — | Print version and exit. |
 
 ---
 
 ## Security & Operations Details
+
+### Watch-Only Shadow Mode & Readiness Reports
+
+Deploy non-blocking observation ahead of any existing HTTP or MCP endpoint without breaking or blocking traffic:
+
+```bash
+sagad --watch-only --watch-upstream http://127.0.0.1:3000 --agent-addr 127.0.0.1:8080 --watch-db sagad-watch.db
+# or via sagactl:
+sagactl watch proxy --listen 127.0.0.1:8080 --upstream http://127.0.0.1:3000 --manifests ./compensators --db sagad-watch.db
+# inspect coverage over the last 7 days:
+sagactl watch report --db sagad-watch.db --since 7d --format text
+```
+
+All telemetry in `watch_events` scrubs bearer tokens, API keys, and DSN credentials via `packages/core/redact` before writing to SQLite.
+
+### Verify Torture Mode, Leftovers Report & PR Comments
+
+Additional `sagactl verify` options for deeper fault hardening and CI triage:
+- `--torture` (alias `--nastier`): adds `LATE_UNDO_REPLAY`, `ODD_INPUTS_AND_CHAINS` (exact `9007199254740993` `json.Number` vs `float64`, `0`, `-1`, Unicode/emojis, seeded LIFO chains via `--seed`), and `MIDFLIGHT_PERMISSION_REVOKE` (`UNDO_PERMISSION_DENIED` check).
+- `--concurrent-act <cmd>`: interleaves an Agent B mutation between Agent A act and undo (`CONCURRENT_AGENT_SURVIVAL`) to detect stale snapshot overwrites.
+- `--leftovers-out <path>`: writes a scrubbed JSON Leftovers Report (`ResidualDiffs`, `Undone`, declared `spec.leftovers` / `spec.irreversible_side_effects`, and recommendations) on failure or `UNDO_PERMISSION_DENIED`.
+- `sagactl pr-comment`: posts or updates a sticky `<!-- sagad-verify-pr-comment -->` summary on GitHub PRs and optionally flags changed mutating handlers (`--scan-unverified`).
 
 ### Server-Verified Per-Approver Tokens
 
@@ -102,6 +127,7 @@ Active ledger states counted toward the cap: `COMMITTED`, `EXECUTING`, `AWAITING
 - On HTTP APIs without conditional write headers, `strict_cas` is a read-then-write check and cannot prevent a concurrent write arriving between `preflight` and `forward`/`compensate`.
 - For APIs supporting optimistic concurrency, configure `driftCheck.etagPath` and `driftCheck.ifMatchHeader` so HTTP `412 Precondition Failed` maps directly to `ErrDriftDetected` and routes to DLQ.
 - Use `spec.reversibilityGuard` (`condition`, `onViolation: escalate_gate | route_dlq`, `reason`) for conditional reversibility (such as Stripe credits already consumed by a finalized invoice).
+- Optionally declare `spec.leftovers` or `spec.irreversible_side_effects` (`kind`, `description`, `suggested_remediation`, `draft_template`) so partial compensation or `UNDO_PERMISSION_DENIED` rollbacks emit actionable Leftovers Reports.
 
 See [`../schemas/ocs-v0.1.json`](../schemas/ocs-v0.1.json) for the full schema.
 
