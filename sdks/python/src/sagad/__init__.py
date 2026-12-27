@@ -2,8 +2,8 @@
 
 from .client import RunContext, SagadClient, ToolResult, encode_mcp_name
 from .errors import (
-    AwaitingGateError,
     AuthenticationError,
+    AwaitingGateError,
     DriverMisconfiguredError,
     ExecutionFailedError,
     HeaderMismatchError,
@@ -14,8 +14,13 @@ from .errors import (
     RunOwnerMismatchError,
     SagadError,
 )
+from .redact import MARKER, scrub_any, scrub_text
+from .undoable import AsyncUndoContext, LeftoversReport, SagaRollbackError, UndoContext, undoable
+
+__version__ = "0.3.0"
 
 __all__ = [
+    "__version__",
     "SagadClient",
     "RunContext",
     "ToolResult",
@@ -31,4 +36,12 @@ __all__ = [
     "OutcomeUnknownError",
     "HeaderMismatchError",
     "AuthenticationError",
+    "undoable",
+    "UndoContext",
+    "AsyncUndoContext",
+    "SagaRollbackError",
+    "LeftoversReport",
+    "MARKER",
+    "scrub_text",
+    "scrub_any",
 ]
