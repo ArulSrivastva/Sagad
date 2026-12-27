@@ -319,6 +319,13 @@ func (d *HTTPDriver) do(ctx context.Context, m *ocs.Manifest, op *ocs.Operation,
 		}
 		httpReq.Header.Set(k, renderedVal)
 	}
+	if dc := m.Spec.DriftCheck; dc != nil && dc.ETagPath != "" && dc.IfMatchHeader != "" && op != m.Spec.Preflight {
+		if etag, err := ExtractDotPath(tc.Preflight, dc.ETagPath); err == nil && etag != nil {
+			if s := fmt.Sprint(etag); s != "" {
+				httpReq.Header.Set(dc.IfMatchHeader, s)
+			}
+		}
+	}
 
 	resp, err := d.client.Do(httpReq)
 	if err != nil {
@@ -339,6 +346,9 @@ func (d *HTTPDriver) do(ctx context.Context, m *ocs.Manifest, op *ocs.Operation,
 		return nil, fmt.Errorf("%w: response exceeded %d byte limit", ErrNonRetryable, maxHTTPResponseBytes)
 	}
 
+	if resp.StatusCode == http.StatusPreconditionFailed {
+		return nil, fmt.Errorf("%w: http 412 precondition failed from %s %s", ErrDriftDetected, op.Method, renderedURL)
+	}
 	if resp.StatusCode >= 400 {
 		if isRetryableHTTPStatus(m, resp.StatusCode) {
 			return nil, &retryableStatusError{

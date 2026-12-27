@@ -21,15 +21,27 @@ type Config struct {
 	Rules         []Rule `yaml:"rules" json:"rules"`
 }
 
+// CumulativeLimit enforces a rolling spend/count cap across a run or entity
+// inside policy.sagad.io/v1alpha1 before allowing the next mutation.
+type CumulativeLimit struct {
+	Field        string  `yaml:"field" json:"field"`
+	MaxTotal     float64 `yaml:"maxTotal" json:"maxTotal"`
+	Scope        string  `yaml:"scope" json:"scope"` // "run" or "entity"
+	GroupByField string  `yaml:"groupByField,omitempty" json:"groupByField,omitempty"`
+	Window       string  `yaml:"window,omitempty" json:"window,omitempty"`
+	Action       Action  `yaml:"action" json:"action"` // "GATE_APPROVAL" or "DENY"
+}
+
 // Rule defines a single ordered deterministic policy rule.
 type Rule struct {
-	ID            string      `yaml:"id" json:"id"`
-	Tool          string      `yaml:"tool" json:"tool"`
-	Reversibility string      `yaml:"reversibility,omitempty" json:"reversibility,omitempty"`
-	Mode          string      `yaml:"mode,omitempty" json:"mode,omitempty"`
-	When          []Predicate `yaml:"when,omitempty" json:"when,omitempty"`
-	Action        Action      `yaml:"action" json:"action"`
-	Reason        string      `yaml:"reason,omitempty" json:"reason,omitempty"`
+	ID              string           `yaml:"id" json:"id"`
+	Tool            string           `yaml:"tool" json:"tool"`
+	Reversibility   string           `yaml:"reversibility,omitempty" json:"reversibility,omitempty"`
+	Mode            string           `yaml:"mode,omitempty" json:"mode,omitempty"`
+	When            []Predicate      `yaml:"when,omitempty" json:"when,omitempty"`
+	CumulativeLimit *CumulativeLimit `yaml:"cumulativeLimit,omitempty" json:"cumulativeLimit,omitempty"`
+	Action          Action           `yaml:"action" json:"action"`
+	Reason          string           `yaml:"reason,omitempty" json:"reason,omitempty"`
 }
 
 // Predicate evaluates a deterministic condition against a tool call's input map.
@@ -48,11 +60,12 @@ type EvalRequest struct {
 
 // EvalDecision captures the deterministic policy outcome.
 type EvalDecision struct {
-	Action        Action
-	RuleID        string
-	Reason        string
-	Reversibility string
-	Manifest      *ocs.Manifest
+	Action           Action
+	RuleID           string
+	Reason           string
+	Reversibility    string
+	Manifest         *ocs.Manifest
+	CumulativeLimits []CumulativeLimit
 }
 
 // DefaultFailClosedPolicy returns the built-in fail-closed policy when no

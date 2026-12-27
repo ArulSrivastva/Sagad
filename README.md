@@ -247,6 +247,10 @@ See [`docs/ocs-v0.1.md`](docs/ocs-v0.1.md) and [`schemas/ocs-v0.1.json`](schemas
 
 ### Built-in TLS 1.3, Off-Server Audit Anchors & Metrics
 
+- **Server-verified per-approver tokens:** Pass `--operator-tokens alice=tok_a,bob=tok_b` (`SAGAD_OPERATOR_TOKENS`) or `--operator-tokens-file <path>` (`SAGAD_OPERATOR_TOKENS_FILE`). Admin gRPC derives `operator_id` strictly from the authenticated token and rejects spoofed `--operator` claims with `PermissionDenied`.
+- **Honest `sagactl plan`:** Offline runs stamp initial before-states with `[SYNTHETIC]` (`"state_source": "synthetic"` in `--json`). Pass `--live-preflight` (and `--allow-private-network` for local targets) to seed initial state from read-only `preflight` probes without executing `forward` or `compensate`.
+- **Cumulative policy caps:** Rules in `policy.sagad.io/v1alpha1` support optional `cumulativeLimit` (`field`, `maxTotal`, `scope: "run" | "entity"`, `groupByField`, `window`, `action: "GATE_APPROVAL" | "DENY"`).
+- **HTTP CAS TOCTOU note:** Over HTTP APIs without conditional write headers, `strict_cas` is a read-then-write check and cannot prevent a concurrent write arriving between `preflight` and `forward`/`compensate`. Prefer Postgres SQL `WHERE` CAS or set `driftCheck.etagPath` + `driftCheck.ifMatchHeader` on APIs supporting `If-Match` / HTTP `412 Precondition Failed`.
 - **TLS 1.3:** Enable built-in TLS on the Agent MCP HTTP listener (`--tls-cert` / `--tls-key`, or `SAGAD_TLS_CERT` / `SAGAD_TLS_KEY`) and the Admin gRPC listener (`--admin-tls-cert` / `--admin-tls-key`, or `SAGAD_ADMIN_TLS_CERT` / `SAGAD_ADMIN_TLS_KEY`). Both enforce `tls.VersionTLS13` minimum and fail closed if only one of cert/key is supplied.
 - **Custom CA verification:** Pass `--ca-cert <pem>` (or `SAGAD_CA_CERT`) to `sagactl`, or `ca_cert="<pem>"` to `SagadClient(...)` in Python.
 - **Off-server audit hash anchors:** Configure `--audit-anchor-file <path>` (`SAGAD_AUDIT_ANCHOR_FILE`) and/or `--audit-anchor-webhook <https-url>` (`SAGAD_AUDIT_ANCHOR_WEBHOOK`) to emit signed terminal-state checkpoints. Verify against them with:
@@ -259,8 +263,9 @@ See [`docs/ocs-v0.1.md`](docs/ocs-v0.1.md) and [`schemas/ocs-v0.1.json`](schemas
 ### Wrapping Existing MCP Servers (`driver: mcp`) & Verify-Gated Drafting
 
 ```bash
-# Draft conservative, unverified OCS v0.1 manifests from an upstream MCP server
+# Draft conservative, unverified OCS v0.1 manifests from an upstream MCP server or OpenAPI spec
 sagactl draft --mcp-url https://mcp.example.com/mcp --out ./manifests
+sagactl draft --openapi ./openapi.yaml --out ./manifests
 
 # Run the 6-phase fault verifier and stamp manifest SHA-256 on full pass
 sagactl verify --manifest ./manifests/issues_create.yaml --input sample.json --stamp

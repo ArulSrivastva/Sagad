@@ -65,7 +65,9 @@
           "additionalProperties": false,
           "properties": {
             "mode": { "enum": ["strict_cas", "warn_only", "none"] },
-            "expression": { "type": "string" }
+            "expression": { "type": "string" },
+            "etagPath": { "type": "string" },
+            "ifMatchHeader": { "type": "string" }
           }
         },
         "reversibilityGuard": {

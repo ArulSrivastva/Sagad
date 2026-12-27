@@ -16,6 +16,7 @@ import (
 	"github.com/ArulSrivastva/Sagad/packages/core/ledger"
 	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
 	"github.com/ArulSrivastva/Sagad/packages/core/policy"
+	"github.com/ArulSrivastva/Sagad/packages/core/runner"
 	"github.com/ArulSrivastva/Sagad/packages/core/saga"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
@@ -38,6 +39,7 @@ type PlanStep struct {
 type PlanReport struct {
 	RunID          string             `json:"run_id"`
 	Mode           string             `json:"mode"`
+	StateSource    string             `json:"state_source"`
 	Steps          []PlanStep         `json:"steps"`
 	OverlayDiff    []OverlayDiffEntry `json:"overlay_diff,omitempty"`
 	UnguardedLeaks int                `json:"unguarded_leaks"`
@@ -46,7 +48,14 @@ type PlanReport struct {
 // FormatDiff renders a Terraform-style unified shadow diff.
 func (r *PlanReport) FormatDiff() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Shadow Plan: %s (mode=%s)\n", r.RunID, r.Mode)
+	source := r.StateSource
+	if source == "" {
+		source = "synthetic"
+	}
+	fmt.Fprintf(&b, "Shadow Plan: %s (mode=%s, state_source=%s)\n", r.RunID, r.Mode, source)
+	if source != "live_preflight" {
+		b.WriteString("NOTE: [SYNTHETIC] No live target was queried; initial before-states are derived from YAML initialValue/seed.\n")
+	}
 	for _, s := range r.Steps {
 		symbol := "~"
 		switch s.State {
@@ -59,7 +68,11 @@ func (r *PlanReport) FormatDiff() string {
 		}
 		fmt.Fprintf(&b, "  %s [step %02d] %-34s %-16s %s", symbol, s.StepSeq, s.Tool, s.State, s.Reversibility)
 		if s.ResourceKey != "" && s.Field != "" {
-			fmt.Fprintf(&b, " (%s.%s: %v -> %v)", s.ResourceKey, s.Field, s.Before, s.After)
+			if source != "live_preflight" {
+				fmt.Fprintf(&b, " (%s.%s: [SYNTHETIC] %v -> %v)", s.ResourceKey, s.Field, s.Before, s.After)
+			} else {
+				fmt.Fprintf(&b, " (%s.%s: %v -> %v)", s.ResourceKey, s.Field, s.Before, s.After)
+			}
 		}
 		if s.Reason != "" {
 			fmt.Fprintf(&b, " [%s]", s.Reason)
@@ -97,13 +110,63 @@ type shadowMeta struct {
 // StateOverlay while persisting real shadow runs, steps, snapshots, outbox rows,
 // and DLQ entries inside run-ledger.
 type ShadowEngine struct {
-	store     ledger.LedgerStore
-	coord     *saga.Coordinator
-	policyEng *policy.Engine
-	manifests map[string]*ocs.Manifest
-	schemas   map[string]*jsonschema.Schema
-	overlay   *StateOverlay
-	nowFn     func() time.Time
+	store       ledger.LedgerStore
+	coord       *saga.Coordinator
+	policyEng   *policy.Engine
+	manifests   map[string]*ocs.Manifest
+	schemas     map[string]*jsonschema.Schema
+	overlay     *StateOverlay
+	stateSource string
+	nowFn       func() time.Time
+}
+
+// WithStateSource sets the reported state source ("synthetic" or "live_preflight").
+func (e *ShadowEngine) WithStateSource(source string) *ShadowEngine {
+	if source != "" {
+		e.stateSource = source
+	}
+	return e
+}
+
+// SeedFromLivePreflight executes only read-only preflight queries via compRunner
+// against live targets to seed the StateOverlay before simulation. It never calls
+// forward or compensate operations.
+func (e *ShadowEngine) SeedFromLivePreflight(ctx context.Context, compRunner *runner.Runner, trace []TraceCall) error {
+	if compRunner == nil {
+		return fmt.Errorf("sim: live preflight requires non-nil runner")
+	}
+	for i, call := range trace {
+		m, ok := e.manifests[call.Tool]
+		if !ok || m.Spec.Preflight == nil {
+			continue
+		}
+		tc := runner.TemplateContext{
+			Input: call.Input,
+			Tx:    runner.TxMeta{RunID: "shadow_preflight", StepID: fmt.Sprintf("shadow_preflight:%d", i+1), StepSeq: i + 1},
+		}
+		res, err := compRunner.RunPreflight(ctx, m, tc)
+		if err != nil {
+			return fmt.Errorf("sim: live preflight for %s (step %d) failed: %w", call.Tool, i+1, err)
+		}
+		if m.Spec.Shadow != nil && m.Spec.Shadow.ResourceKey != "" {
+			rKey, err := runner.RenderTemplate(m.Spec.Shadow.ResourceKey, tc)
+			if err != nil {
+				rKey = m.Spec.Shadow.ResourceKey
+			}
+			for k, v := range res.Extracted {
+				e.overlay.Seed(rKey, k, v)
+				if m.Spec.Shadow.Field != "" && len(res.Extracted) == 1 {
+					e.overlay.Seed(rKey, m.Spec.Shadow.Field, v)
+				}
+			}
+		} else {
+			for k, v := range res.Extracted {
+				e.overlay.Seed(call.Tool, k, v)
+			}
+		}
+	}
+	e.stateSource = "live_preflight"
+	return nil
 }
 
 // WithAuditRecorder attaches an audit recorder (e.g., audit.ChainRecorder) to the
@@ -185,9 +248,14 @@ func (e *ShadowEngine) RunPlan(ctx context.Context, runID string, trace []TraceC
 		return nil, fmt.Errorf("sim: start shadow run: %w", err)
 	}
 
+	stateSource := e.stateSource
+	if stateSource == "" {
+		stateSource = "synthetic"
+	}
 	report := &PlanReport{
-		RunID: runID,
-		Mode:  "shadow",
+		RunID:       runID,
+		Mode:        "shadow",
+		StateSource: stateSource,
 	}
 
 	for i, call := range trace {

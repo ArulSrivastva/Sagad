@@ -56,7 +56,9 @@ func main() {
 	agentTokensEnv := flag.String("agent-tokens", envOr("SAGAD_AGENT_TOKENS", ""), "Comma-separated agent_id=token pairs")
 	agentTokensFile := flag.String("agent-tokens-file", envOr("SAGAD_AGENT_TOKENS_FILE", ""), "Optional file containing comma/newline-separated agent_id=token pairs")
 	workerIDFlag := flag.String("worker-id", envOr("SAGAD_WORKER_ID", ""), "Optional unique worker ID (defaults to hostname-pid-rand)")
-	operatorTokenEnv := flag.String("operator-token-env", "SAGAD_OPERATOR_TOKEN", "Env var containing operator bearer token")
+	operatorTokenEnv := flag.String("operator-token-env", "SAGAD_OPERATOR_TOKEN", "Env var containing single legacy operator bearer token")
+	operatorTokensEnv := flag.String("operator-tokens", envOr("SAGAD_OPERATOR_TOKENS", ""), "Comma-separated operator_id=token pairs")
+	operatorTokensFile := flag.String("operator-tokens-file", envOr("SAGAD_OPERATOR_TOKENS_FILE", ""), "Optional file containing comma/newline-separated operator_id=token pairs")
 	devInsecure := flag.Bool("dev-insecure-no-auth", false, "Disable bearer auth for local development only")
 	allowPrivate := flag.Bool("allow-private-network", false, "Allow private/loopback HTTP targets (local dev/tests only)")
 	allowedOrigins := flag.String("allowed-origins", envOr("SAGAD_ALLOWED_ORIGINS", ""), "Comma-separated browser Origin allowlist")
@@ -104,10 +106,33 @@ func main() {
 		os.Exit(1)
 	}
 
+	rawOperatorTokens := *operatorTokensEnv
+	if *operatorTokensFile != "" {
+		clean := filepath.Clean(*operatorTokensFile)
+		root, rootErr := os.OpenRoot(filepath.Dir(clean))
+		if rootErr != nil {
+			logger.Error("failed to open operator tokens dir", "path", *operatorTokensFile, "error", rootErr)
+			os.Exit(1)
+		}
+		data, readErr := root.ReadFile(filepath.Base(clean))
+		_ = root.Close()
+		if readErr != nil {
+			logger.Error("failed to read operator tokens file", "path", *operatorTokensFile, "error", readErr)
+			os.Exit(1)
+		}
+		rawOperatorTokens = strings.ReplaceAll(string(data), "\n", ",")
+	}
+	parsedOperatorTokens, err := gateway.ParseOperatorTokens(rawOperatorTokens)
+	if err != nil {
+		logger.Error("invalid operator tokens config", "error", err)
+		os.Exit(1)
+	}
+
 	authCfg := gateway.AuthConfig{
 		AgentToken:        os.Getenv(*agentTokenEnv),
 		AgentTokens:       parsedAgentTokens,
 		OperatorToken:     os.Getenv(*operatorTokenEnv),
+		OperatorTokens:    parsedOperatorTokens,
 		DevInsecureNoAuth: *devInsecure,
 	}
 	if err := authCfg.Validate(); err != nil {

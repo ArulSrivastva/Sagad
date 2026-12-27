@@ -114,9 +114,13 @@ func (e *Engine) Evaluate(req EvalRequest) EvalDecision {
 	bestReason := defaultReason
 	matchedAny := false
 
+	var limits []CumulativeLimit
 	for _, rule := range e.cfg.Rules {
 		if !ruleMatches(rule, req, rev) {
 			continue
+		}
+		if rule.CumulativeLimit != nil {
+			limits = append(limits, *rule.CumulativeLimit)
 		}
 		if !matchedAny {
 			matchedAny = true
@@ -145,11 +149,12 @@ func (e *Engine) Evaluate(req EvalRequest) EvalDecision {
 	}
 
 	return EvalDecision{
-		Action:        bestAction,
-		RuleID:        bestRuleID,
-		Reason:        bestReason,
-		Reversibility: rev,
-		Manifest:      manifest,
+		Action:           bestAction,
+		RuleID:           bestRuleID,
+		Reason:           bestReason,
+		Reversibility:    rev,
+		Manifest:         manifest,
+		CumulativeLimits: limits,
 	}
 }
 

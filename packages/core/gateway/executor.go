@@ -214,6 +214,18 @@ func (e *Executor) ExecuteToolCall(ctx context.Context, req CallRequest) (*CallR
 	}
 	stepSeq := step.StepSeq
 
+	if len(dec.CumulativeLimits) > 0 && dec.Action != policy.ActionDeny {
+		limAction, limReason, limErr := e.evaluateCumulativeLimits(ctx, req.RunID, stepSeq, req.ToolName, req.Input, dec.CumulativeLimits)
+		if limErr != nil {
+			return nil, limErr
+		}
+		if limAction != "" {
+			dec.Action = limAction
+			dec.RuleID = "policy.cumulative_limit"
+			dec.Reason = limReason
+		}
+	}
+
 	if dec.Action == policy.ActionDeny {
 		denyPayload, _ := json.Marshal(map[string]any{"rule_id": dec.RuleID, "reason": dec.Reason})
 		if err := e.coord.TransitionStep(ctx, req.RunID, stepSeq, saga.StateDenied, denyPayload); err != nil {
@@ -339,6 +351,121 @@ func (e *Executor) ExecuteToolCall(ctx context.Context, req CallRequest) (*CallR
 
 	default: // ActionAllow
 		return e.executeForwardWithLease(ctx, manifest, step, tc)
+	}
+}
+
+func (e *Executor) evaluateCumulativeLimits(ctx context.Context, runID string, currentSeq int, toolName string, input map[string]any, limits []policy.CumulativeLimit) (policy.Action, string, error) {
+	activeStates := map[string]bool{
+		string(saga.StateCommitted):    true,
+		string(saga.StateExecuting):    true,
+		string(saga.StateAwaitingGate): true,
+		string(saga.StateOutboxHeld):   true,
+		string(saga.StateUnknown):      true,
+	}
+	now := e.nowFn()
+	var triggered policy.Action
+	var triggeredReason string
+	err := e.store.WithTx(ctx, func(tx ledger.Tx) error {
+		for _, lim := range limits {
+			currVal, ok := numericField(input, lim.Field)
+			if !ok {
+				continue
+			}
+			var cutoff time.Time
+			if lim.Window != "" {
+				if d, err := time.ParseDuration(lim.Window); err == nil && d > 0 {
+					cutoff = now.Add(-d)
+				}
+			}
+			var sum float64
+			switch lim.Scope {
+			case "run":
+				steps, err := tx.ListSteps(ctx, runID)
+				if err != nil {
+					return err
+				}
+				for _, s := range steps {
+					if s.StepSeq == currentSeq || s.ToolName != toolName || !activeStates[s.State] {
+						continue
+					}
+					if !cutoff.IsZero() && s.CreatedAt.Before(cutoff) {
+						continue
+					}
+					var prevIn map[string]any
+					if json.Unmarshal(s.InputJSON, &prevIn) == nil {
+						if v, vok := numericField(prevIn, lim.Field); vok {
+							sum += v
+						}
+					}
+				}
+			case "entity":
+				groupVal := fmt.Sprint(input[lim.GroupByField])
+				runs, err := tx.ListRuns(ctx, 500)
+				if err != nil {
+					return err
+				}
+				for _, r := range runs {
+					steps, err := tx.ListSteps(ctx, r.RunID)
+					if err != nil {
+						return err
+					}
+					for _, s := range steps {
+						if (r.RunID == runID && s.StepSeq == currentSeq) || s.ToolName != toolName || !activeStates[s.State] {
+							continue
+						}
+						if !cutoff.IsZero() && s.CreatedAt.Before(cutoff) {
+							continue
+						}
+						var prevIn map[string]any
+						if json.Unmarshal(s.InputJSON, &prevIn) == nil {
+							if fmt.Sprint(prevIn[lim.GroupByField]) != groupVal {
+								continue
+							}
+							if v, vok := numericField(prevIn, lim.Field); vok {
+								sum += v
+							}
+						}
+					}
+				}
+			}
+			if sum+currVal > lim.MaxTotal {
+				reason := fmt.Sprintf("cumulativeLimit exceeded for %s: %.2f + %.2f > %.2f (scope=%s)", lim.Field, sum, currVal, lim.MaxTotal, lim.Scope)
+				if lim.Action == policy.ActionDeny {
+					triggered = policy.ActionDeny
+					triggeredReason = reason
+					return nil
+				}
+				if triggered == "" {
+					triggered = policy.ActionGateApproval
+					triggeredReason = reason
+				}
+			}
+		}
+		return nil
+	})
+	return triggered, triggeredReason, err
+}
+
+func numericField(m map[string]any, key string) (float64, bool) {
+	if m == nil {
+		return 0, false
+	}
+	v, ok := m[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	default:
+		return 0, false
 	}
 }
 

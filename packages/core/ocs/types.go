@@ -113,8 +113,10 @@ type Operation struct {
 
 // DriftCheck configures post-forward drift detection during rollback.
 type DriftCheck struct {
-	Mode       string `json:"mode" yaml:"mode"`
-	Expression string `json:"expression,omitempty" yaml:"expression,omitempty"`
+	Mode          string `json:"mode" yaml:"mode"`
+	Expression    string `json:"expression,omitempty" yaml:"expression,omitempty"`
+	ETagPath      string `json:"etagPath,omitempty" yaml:"etagPath,omitempty"`
+	IfMatchHeader string `json:"ifMatchHeader,omitempty" yaml:"ifMatchHeader,omitempty"`
 }
 
 // ReversibilityGuard declares a conditional reversibility predicate evaluated

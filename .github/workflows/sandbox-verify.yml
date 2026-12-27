@@ -1,0 +1,46 @@
+name: Sandbox Verify
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  sandbox-verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: sagad
+          POSTGRES_PASSWORD: sagad_test_password
+          POSTGRES_DB: sagad_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Verify against real postgres:16
+        env:
+          SAGAD_TEST_POSTGRES_DSN: "postgres://sagad:sagad_test_password@127.0.0.1:5432/sagad_test?sslmode=disable"
+        run: |
+          go test -v -count=1 ./packages/core/verify/... -run TestVerifyPostgresIntegration
+      - name: Verify against real Stripe Sandbox (when configured)
+        env:
+          SAGAD_STRIPE_TEST_KEY: ${{ secrets.SAGAD_STRIPE_TEST_KEY }}
+        run: |
+          if [ -z "$SAGAD_STRIPE_TEST_KEY" ]; then
+            echo "SKIP: SAGAD_STRIPE_TEST_KEY secret is not configured on this repository/fork."
+            exit 0
+          fi
+          go test -v -count=1 ./packages/core/verify/... -run TestVerifyStripeTestMode

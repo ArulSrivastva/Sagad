@@ -227,25 +227,53 @@ func (s *AdminServer) GetRunDiff(ctx context.Context, req *GetRunDiffRequest) (*
 	return &GetRunDiffResponse{RunID: run.RunID, Status: run.Status, Steps: views}, nil
 }
 
+func resolveVerifiedOperatorID(ctx context.Context, claimed string) (string, error) {
+	verified := strings.TrimSpace(OperatorIDFromContext(ctx))
+	claimed = strings.TrimSpace(claimed)
+	if verified != "" {
+		// Enforce strict identity matching on named per-approver tokens;
+		// for legacy single-token mode ("default-operator"), always record the
+		// server-verified identity without breaking existing callers.
+		if verified != "default-operator" && verified != "dev-operator" && claimed != "" && claimed != "cli-operator" && claimed != verified {
+			return "", status.Errorf(codes.PermissionDenied, "%s: claimed %q, authenticated %q", ErrOperatorIdentityMismatch.Error(), claimed, verified)
+		}
+		return verified, nil
+	}
+	// Fallback only when AdminServer is invoked directly without the gRPC interceptor (unit tests).
+	if claimed == "" {
+		return "", status.Error(codes.InvalidArgument, saga.ErrOperatorIDRequired.Error())
+	}
+	return claimed, nil
+}
+
 func (s *AdminServer) ApproveStep(ctx context.Context, req *StepDecisionRequest) (*StepDecisionResponse, error) {
-	if err := s.gateSvc.ApproveStep(ctx, req.RunID, int(req.StepSeq), req.OperatorID, req.Reason); err != nil {
+	opID, err := resolveVerifiedOperatorID(ctx, req.OperatorID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.gateSvc.ApproveStep(ctx, req.RunID, int(req.StepSeq), opID, req.Reason); err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
 	return &StepDecisionResponse{OK: true, Message: "approved"}, nil
 }
 
 func (s *AdminServer) RejectStep(ctx context.Context, req *StepDecisionRequest) (*StepDecisionResponse, error) {
-	if err := s.gateSvc.RejectStep(ctx, req.RunID, int(req.StepSeq), req.OperatorID, req.Reason); err != nil {
+	opID, err := resolveVerifiedOperatorID(ctx, req.OperatorID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.gateSvc.RejectStep(ctx, req.RunID, int(req.StepSeq), opID, req.Reason); err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
 	return &StepDecisionResponse{OK: true, Message: "rejected"}, nil
 }
 
 func (s *AdminServer) RollbackRun(ctx context.Context, req *RollbackRunRequest) (*RollbackRunResponse, error) {
-	if strings.TrimSpace(req.OperatorID) == "" {
-		return nil, status.Error(codes.InvalidArgument, saga.ErrOperatorIDRequired.Error())
+	opID, err := resolveVerifiedOperatorID(ctx, req.OperatorID)
+	if err != nil {
+		return nil, err
 	}
-	resp, err := s.exec.RollbackRun(ctx, req.RunID, req.OperatorID, req.Reason)
+	resp, err := s.exec.RollbackRun(ctx, req.RunID, opID, req.Reason)
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
@@ -269,8 +297,9 @@ func (s *AdminServer) ListDLQ(ctx context.Context, req *ListDLQRequest) (*ListDL
 }
 
 func (s *AdminServer) RetryDLQStep(ctx context.Context, req *RetryDLQStepRequest) (*RetryDLQStepResponse, error) {
-	if strings.TrimSpace(req.OperatorID) == "" {
-		return nil, status.Error(codes.InvalidArgument, saga.ErrOperatorIDRequired.Error())
+	opID, err := resolveVerifiedOperatorID(ctx, req.OperatorID)
+	if err != nil {
+		return nil, err
 	}
 	var entry *ledger.DLQEntry
 	if err := s.store.WithTx(ctx, func(tx ledger.Tx) error {
@@ -280,7 +309,7 @@ func (s *AdminServer) RetryDLQStep(ctx context.Context, req *RetryDLQStepRequest
 	}); err != nil {
 		return nil, status.Error(codes.NotFound, err.Error())
 	}
-	note := fmt.Sprintf("retry requested by %s (ignore_drift=%v)", req.OperatorID, req.IgnoreDrift)
+	note := fmt.Sprintf("retry requested by %s (ignore_drift=%v)", opID, req.IgnoreDrift)
 	if err := s.store.WithTx(ctx, func(tx ledger.Tx) error {
 		return tx.ResolveDLQEntry(ctx, entry.ID, time.Now().UTC(), note)
 	}); err != nil {
@@ -290,10 +319,11 @@ func (s *AdminServer) RetryDLQStep(ctx context.Context, req *RetryDLQStepRequest
 }
 
 func (s *AdminServer) ResolveDLQEntry(ctx context.Context, req *ResolveDLQEntryRequest) (*ResolveDLQEntryResponse, error) {
-	if strings.TrimSpace(req.OperatorID) == "" {
-		return nil, status.Error(codes.InvalidArgument, saga.ErrOperatorIDRequired.Error())
+	opID, err := resolveVerifiedOperatorID(ctx, req.OperatorID)
+	if err != nil {
+		return nil, err
 	}
-	note := fmt.Sprintf("%s (operator_id=%s)", req.Note, req.OperatorID)
+	note := fmt.Sprintf("%s (operator_id=%s)", req.Note, opID)
 	if err := s.store.WithTx(ctx, func(tx ledger.Tx) error {
 		return tx.ResolveDLQEntry(ctx, req.DLQID, time.Now().UTC(), note)
 	}); err != nil {

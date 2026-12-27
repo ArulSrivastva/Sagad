@@ -18,6 +18,11 @@ import (
 )
 
 type agentIDContextKey struct{}
+type operatorIDContextKey struct{}
+
+// ErrOperatorIdentityMismatch is returned when an Admin gRPC caller supplies an
+// operator_id that differs from the server-verified token identity.
+var ErrOperatorIdentityMismatch = errors.New("gateway: operator_id does not match authenticated token")
 
 // AgentIDFromContext returns the authenticated agent principal ID attached by AgentAuthMiddleware.
 func AgentIDFromContext(ctx context.Context) string {
@@ -30,6 +35,24 @@ func AgentIDFromContext(ctx context.Context) string {
 // WithAgentID attaches an explicit agent ID to ctx (useful in tests and internal callers).
 func WithAgentID(ctx context.Context, agentID string) context.Context {
 	return context.WithValue(ctx, agentIDContextKey{}, agentID)
+}
+
+// OperatorIDFromContext returns the authenticated operator principal ID attached by AdminUnaryInterceptor.
+func OperatorIDFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(operatorIDContextKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
+// WithOperatorID attaches an explicit operator ID to ctx (useful in tests and internal callers).
+func WithOperatorID(ctx context.Context, operatorID string) context.Context {
+	return context.WithValue(ctx, operatorIDContextKey{}, operatorID)
+}
+
+// ParseOperatorTokens parses comma-separated "operator_id=token" pairs.
+func ParseOperatorTokens(raw string) (map[string]string, error) {
+	return parseIDTokenPairs(raw, "operator")
 }
 
 // GenerateWorkerID returns a unique per-instance worker identifier in the form
@@ -46,6 +69,10 @@ func GenerateWorkerID() string {
 
 // ParseAgentTokens parses comma-separated "agent_id=token" pairs.
 func ParseAgentTokens(raw string) (map[string]string, error) {
+	return parseIDTokenPairs(raw, "agent")
+}
+
+func parseIDTokenPairs(raw, role string) (map[string]string, error) {
 	out := make(map[string]string)
 	if strings.TrimSpace(raw) == "" {
 		return out, nil
@@ -57,27 +84,29 @@ func ParseAgentTokens(raw string) (map[string]string, error) {
 		}
 		parts := strings.SplitN(trimmed, "=", 2)
 		if len(parts) != 2 {
-			return nil, fmt.Errorf("gateway: invalid agent token entry %q (expected agent_id=token)", trimmed)
+			return nil, fmt.Errorf("gateway: invalid %s token entry %q (expected %s_id=token)", role, trimmed, role)
 		}
-		agentID := strings.TrimSpace(parts[0])
+		id := strings.TrimSpace(parts[0])
 		tok := strings.TrimSpace(parts[1])
-		if agentID == "" || tok == "" {
-			return nil, fmt.Errorf("gateway: invalid agent token entry %q (empty id or token)", trimmed)
+		if id == "" || tok == "" {
+			return nil, fmt.Errorf("gateway: invalid %s token entry %q (empty id or token)", role, trimmed)
 		}
-		if _, dup := out[agentID]; dup {
-			return nil, fmt.Errorf("gateway: duplicate agent id %q", agentID)
+		if _, dup := out[id]; dup {
+			return nil, fmt.Errorf("gateway: duplicate %s id %q", role, id)
 		}
-		out[agentID] = tok
+		out[id] = tok
 	}
 	return out, nil
 }
 
 // AuthConfig enforces strict principal separation between Agent (:8080) and Operator (:9090).
-// Supports either legacy single AgentToken (mapped to "default") or named AgentTokens.
+// Supports legacy single AgentToken ("default") / OperatorToken ("default-operator")
+// as well as named AgentTokens and OperatorTokens maps.
 type AuthConfig struct {
 	AgentToken        string
 	AgentTokens       map[string]string
 	OperatorToken     string
+	OperatorTokens    map[string]string
 	DevInsecureNoAuth bool
 }
 
@@ -96,27 +125,54 @@ func (c AuthConfig) resolvedAgentTokens() map[string]string {
 	return out
 }
 
-// Validate fails closed if tokens are missing, duplicated, or identical to OperatorToken
+func (c AuthConfig) resolvedOperatorTokens() map[string]string {
+	out := make(map[string]string, len(c.OperatorTokens)+1)
+	for id, tok := range c.OperatorTokens {
+		if id != "" && tok != "" {
+			out[id] = tok
+		}
+	}
+	if c.OperatorToken != "" {
+		if _, exists := out["default-operator"]; !exists {
+			out["default-operator"] = c.OperatorToken
+		}
+	}
+	return out
+}
+
+// Validate fails closed if tokens are missing, duplicated within a role, or shared across roles
 // (unless DevInsecureNoAuth is true).
 func (c AuthConfig) Validate() error {
 	if c.DevInsecureNoAuth {
 		return nil
 	}
 	agents := c.resolvedAgentTokens()
-	if len(agents) == 0 || c.OperatorToken == "" {
+	operators := c.resolvedOperatorTokens()
+	if len(agents) == 0 || len(operators) == 0 {
 		return errors.New("gateway: agent and operator tokens are required (or pass --dev-insecure-no-auth)")
 	}
-	seen := make([]string, 0, len(agents))
+	seenAgents := make([]string, 0, len(agents))
 	for id, tok := range agents {
-		if subtle.ConstantTimeCompare([]byte(tok), []byte(c.OperatorToken)) == 1 {
-			return fmt.Errorf("gateway: agent token for %q must differ from operator token", id)
+		for opID, opTok := range operators {
+			if subtle.ConstantTimeCompare([]byte(tok), []byte(opTok)) == 1 {
+				return fmt.Errorf("gateway: agent token for %q must differ from operator token for %q", id, opID)
+			}
 		}
-		for _, prev := range seen {
+		for _, prev := range seenAgents {
 			if subtle.ConstantTimeCompare([]byte(tok), []byte(prev)) == 1 {
 				return fmt.Errorf("gateway: duplicate agent token detected for %q", id)
 			}
 		}
-		seen = append(seen, tok)
+		seenAgents = append(seenAgents, tok)
+	}
+	seenOps := make([]string, 0, len(operators))
+	for id, tok := range operators {
+		for _, prev := range seenOps {
+			if subtle.ConstantTimeCompare([]byte(tok), []byte(prev)) == 1 {
+				return fmt.Errorf("gateway: duplicate operator token detected for %q", id)
+			}
+		}
+		seenOps = append(seenOps, tok)
 	}
 	return nil
 }
@@ -153,11 +209,13 @@ func (c AuthConfig) AgentAuthMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// AdminUnaryInterceptor enforces Operator-only Bearer token authentication on Admin gRPC.
+// AdminUnaryInterceptor enforces Operator-only Bearer token authentication on Admin gRPC
+// and attaches the server-verified operator_id to the request context.
 func (c AuthConfig) AdminUnaryInterceptor() grpc.UnaryServerInterceptor {
+	operators := c.resolvedOperatorTokens()
 	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		if c.DevInsecureNoAuth {
-			return handler(ctx, req)
+			return handler(WithOperatorID(ctx, "dev-operator"), req)
 		}
 		md, ok := metadata.FromIncomingContext(ctx)
 		if !ok {
@@ -171,10 +229,17 @@ func (c AuthConfig) AdminUnaryInterceptor() grpc.UnaryServerInterceptor {
 		if tok == "" {
 			return nil, status.Error(codes.Unauthenticated, "invalid authorization scheme")
 		}
-		if subtle.ConstantTimeCompare([]byte(tok), []byte(c.OperatorToken)) != 1 {
+		// Compare against all configured operator tokens without early exit.
+		matchedID := ""
+		for id, expected := range operators {
+			if subtle.ConstantTimeCompare([]byte(tok), []byte(expected)) == 1 {
+				matchedID = id
+			}
+		}
+		if matchedID == "" {
 			return nil, status.Error(codes.PermissionDenied, "operator role required")
 		}
-		return handler(ctx, req)
+		return handler(WithOperatorID(ctx, matchedID), req)
 	}
 }
 

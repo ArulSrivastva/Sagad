@@ -19,6 +19,7 @@ import (
 	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
 	"github.com/ArulSrivastva/Sagad/packages/core/policy"
 	"github.com/ArulSrivastva/Sagad/packages/core/registry"
+	"github.com/ArulSrivastva/Sagad/packages/core/runner"
 	"github.com/ArulSrivastva/Sagad/packages/core/sim"
 	"github.com/spf13/cobra"
 )
@@ -164,7 +165,7 @@ func newAddCmd() *cobra.Command {
 
 func newPlanCmd() *cobra.Command {
 	var tracePath, manifestsDir, seedPath, dbPath, policyPath, keyEnv, keyFile string
-	var asJSON bool
+	var asJSON, livePreflight, allowPrivate bool
 	cmd := &cobra.Command{
 		Use:   "plan",
 		Short: "Simulate an agent JSONL trace against an in-memory Copy-on-Write overlay",
@@ -221,6 +222,17 @@ func newPlanCmd() *cobra.Command {
 				return err
 			}
 			eng.WithPolicyEngine(pe).WithAuditRecorder(rec)
+			if livePreflight {
+				compRunner := runner.NewRunner(runner.EnvSecretProvider{})
+				compRunner.RegisterDriver(ocs.DriverHTTP, runner.NewHTTPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: allowPrivate}))
+				compRunner.RegisterDriver(ocs.DriverMCP, runner.NewMCPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: allowPrivate}))
+				pgDriver := runner.NewPostgresDriverManager()
+				defer pgDriver.Close()
+				compRunner.RegisterDriver(ocs.DriverPostgres, pgDriver)
+				if err := eng.SeedFromLivePreflight(ctx, compRunner, trace); err != nil {
+					return err
+				}
+			}
 
 			report, err := eng.RunPlan(ctx, "shadow_plan", trace)
 			if err != nil {
@@ -242,6 +254,8 @@ func newPlanCmd() *cobra.Command {
 	cmd.Flags().StringVar(&policyPath, "policy", "", "Optional sagad.policy.yaml file")
 	cmd.Flags().StringVar(&keyEnv, "signing-key-env", "SAGAD_AUDIT_KEY", "Environment variable containing the >=32-byte HMAC signing key")
 	cmd.Flags().StringVar(&keyFile, "signing-key-file", "", "File containing the >=32-byte HMAC signing key")
+	cmd.Flags().BoolVar(&livePreflight, "live-preflight", false, "Query real read-only preflight endpoints to seed before-states (never runs forward/compensate)")
+	cmd.Flags().BoolVar(&allowPrivate, "allow-private-network", false, "Allow private/loopback preflight URLs when using --live-preflight (local dev/tests only)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON plan report")
 	_ = cmd.MarkFlagRequired("trace")
 	_ = cmd.MarkFlagRequired("manifests")
