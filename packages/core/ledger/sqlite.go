@@ -281,13 +281,13 @@ func (t *sqliteTx) CreateStep(ctx context.Context, s *Step) error {
 			id, run_id, step_seq, tool_name, reversibility, state,
 			forward_idempotency_key, compensate_idempotency_key, client_call_key,
 			input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
-			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			undo_deadline_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		s.ID, s.RunID, s.StepSeq, s.ToolName, s.Reversibility, s.State,
 		s.ForwardIdempotencyKey, s.CompensateIdempotencyKey, nullableString(s.ClientCallKey),
 		string(s.InputJSON), nullableJSONString(s.OutputJSON),
 		nullableString(s.LeaseOwner), nullableUnixNano(s.LeaseExpiresAt), nullableUnixNano(s.GateExpiresAt),
-		s.CreatedAt.UTC().UnixNano(), s.UpdatedAt.UTC().UnixNano(),
+		nullableUnixNano(s.UndoDeadlineAt), s.CreatedAt.UTC().UnixNano(), s.UpdatedAt.UTC().UnixNano(),
 	)
 	return mapSQLiteError(err)
 }
@@ -298,7 +298,7 @@ func (t *sqliteTx) GetStep(ctx context.Context, runID string, stepSeq int) (*Ste
 		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
 		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
 		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
-		        created_at, updated_at
+		        undo_deadline_at, created_at, updated_at
 		 FROM steps WHERE run_id = ? AND step_seq = ?`,
 		runID, stepSeq,
 	)
@@ -311,7 +311,7 @@ func (t *sqliteTx) GetStepByClientCallKey(ctx context.Context, runID, clientCall
 		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
 		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
 		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
-		        created_at, updated_at
+		        undo_deadline_at, created_at, updated_at
 		 FROM steps WHERE run_id = ? AND client_call_key = ?`,
 		runID, clientCallKey,
 	)
@@ -324,7 +324,7 @@ func (t *sqliteTx) ListSteps(ctx context.Context, runID string) ([]*Step, error)
 		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
 		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
 		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
-		        created_at, updated_at
+		        undo_deadline_at, created_at, updated_at
 		 FROM steps WHERE run_id = ? ORDER BY step_seq ASC`,
 		runID,
 	)
@@ -357,6 +357,19 @@ func (t *sqliteTx) SetStepGateExpiry(ctx context.Context, runID string, stepSeq 
 	return requireRowsAffected(res)
 }
 
+func (t *sqliteTx) SetStepUndoDeadline(ctx context.Context, runID string, stepSeq int, deadline *time.Time, updatedAt time.Time) error {
+	res, err := t.conn.ExecContext(
+		ctx,
+		`UPDATE steps SET undo_deadline_at = ?, updated_at = ?
+		 WHERE run_id = ? AND step_seq = ?`,
+		nullableUnixNano(deadline), updatedAt.UTC().UnixNano(), runID, stepSeq,
+	)
+	if err != nil {
+		return mapSQLiteError(err)
+	}
+	return requireRowsAffected(res)
+}
+
 func (t *sqliteTx) ListExpiredGateSteps(ctx context.Context, now time.Time, limit int) ([]*Step, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -366,7 +379,7 @@ func (t *sqliteTx) ListExpiredGateSteps(ctx context.Context, now time.Time, limi
 		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
 		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
 		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
-		        created_at, updated_at
+		        undo_deadline_at, created_at, updated_at
 		 FROM steps
 		 WHERE state = 'AWAITING_GATE'
 		   AND gate_expires_at IS NOT NULL
@@ -470,7 +483,7 @@ func (t *sqliteTx) ListExpiredStepLeases(ctx context.Context, states []string, n
 		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
 		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
 		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
-		        created_at, updated_at
+		        undo_deadline_at, created_at, updated_at
 		 FROM steps
 		 WHERE state IN (%s)
 		   AND lease_expires_at IS NOT NULL
@@ -800,16 +813,132 @@ type scanner interface {
 	Scan(dest ...any) error
 }
 
+func (t *sqliteTx) GetToolBreaker(ctx context.Context, toolName string) (*ToolBreaker, error) {
+	row := t.conn.QueryRowContext(
+		ctx,
+		`SELECT tool_name, state, consecutive_undo_failures, threshold, tripped_at, last_error_redacted, updated_at
+		 FROM tool_circuit_breakers WHERE tool_name = ?`,
+		toolName,
+	)
+	return scanSQLiteBreaker(row)
+}
+
+func (t *sqliteTx) UpsertToolBreaker(ctx context.Context, b *ToolBreaker) error {
+	_, err := t.conn.ExecContext(
+		ctx,
+		`INSERT INTO tool_circuit_breakers (
+			tool_name, state, consecutive_undo_failures, threshold, tripped_at, last_error_redacted, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(tool_name) DO UPDATE SET
+			state = excluded.state,
+			consecutive_undo_failures = excluded.consecutive_undo_failures,
+			threshold = excluded.threshold,
+			tripped_at = excluded.tripped_at,
+			last_error_redacted = excluded.last_error_redacted,
+			updated_at = excluded.updated_at`,
+		b.ToolName, b.State, b.ConsecutiveUndoFailures, b.Threshold,
+		nullableUnixNano(b.TrippedAt), b.LastErrorRedacted, b.UpdatedAt.UTC().UnixNano(),
+	)
+	return mapSQLiteError(err)
+}
+
+func (t *sqliteTx) ListToolBreakers(ctx context.Context) ([]*ToolBreaker, error) {
+	rows, err := t.conn.QueryContext(
+		ctx,
+		`SELECT tool_name, state, consecutive_undo_failures, threshold, tripped_at, last_error_redacted, updated_at
+		 FROM tool_circuit_breakers ORDER BY tool_name ASC`,
+	)
+	if err != nil {
+		return nil, mapSQLiteError(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []*ToolBreaker
+	for rows.Next() {
+		b, scanErr := scanSQLiteBreaker(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, b)
+	}
+	return out, mapSQLiteError(rows.Err())
+}
+
+func (t *sqliteTx) RecordToolBreakerReset(ctx context.Context, entry *ToolBreakerAudit) error {
+	forcedInt := 0
+	if entry.Forced {
+		forcedInt = 1
+	}
+	_, err := t.conn.ExecContext(
+		ctx,
+		`INSERT INTO tool_breaker_audit (
+			id, tool_name, reset_at, actor, reason, verified_by_manifest, forced
+		) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		entry.ID, entry.ToolName, entry.ResetAt.UTC().UnixNano(),
+		entry.Actor, entry.Reason, entry.VerifiedByManifest, forcedInt,
+	)
+	return mapSQLiteError(err)
+}
+
+func (t *sqliteTx) ListToolBreakerAudits(ctx context.Context, toolName string) ([]*ToolBreakerAudit, error) {
+	query := `SELECT id, tool_name, reset_at, actor, reason, verified_by_manifest, forced FROM tool_breaker_audit`
+	var args []any
+	if toolName != "" {
+		query += ` WHERE tool_name = ?`
+		args = append(args, toolName)
+	}
+	query += ` ORDER BY reset_at DESC`
+	rows, err := t.conn.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, mapSQLiteError(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []*ToolBreakerAudit
+	for rows.Next() {
+		var a ToolBreakerAudit
+		var resetNs int64
+		var forcedInt int
+		if err := rows.Scan(&a.ID, &a.ToolName, &resetNs, &a.Actor, &a.Reason, &a.VerifiedByManifest, &forcedInt); err != nil {
+			return nil, mapSQLiteError(err)
+		}
+		a.ResetAt = time.Unix(0, resetNs).UTC()
+		a.Forced = forcedInt != 0
+		out = append(out, &a)
+	}
+	return out, mapSQLiteError(rows.Err())
+}
+
+func scanSQLiteBreaker(row scanner) (*ToolBreaker, error) {
+	var b ToolBreaker
+	var trippedNs sql.NullInt64
+	var updatedNs int64
+	err := row.Scan(
+		&b.ToolName, &b.State, &b.ConsecutiveUndoFailures, &b.Threshold,
+		&trippedNs, &b.LastErrorRedacted, &updatedNs,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, mapSQLiteError(err)
+	}
+	if trippedNs.Valid {
+		ts := time.Unix(0, trippedNs.Int64).UTC()
+		b.TrippedAt = &ts
+	}
+	b.UpdatedAt = time.Unix(0, updatedNs).UTC()
+	return &b, nil
+}
+
 func scanSQLiteStep(row scanner) (*Step, error) {
 	var s Step
 	var input string
 	var output, leaseOwner, clientCallKey sql.NullString
-	var leaseNs, gateNs sql.NullInt64
+	var leaseNs, gateNs, undoDeadlineNs sql.NullInt64
 	var createdNs, updatedNs int64
 	err := row.Scan(
 		&s.ID, &s.RunID, &s.StepSeq, &s.ToolName, &s.Reversibility, &s.State,
 		&s.ForwardIdempotencyKey, &s.CompensateIdempotencyKey, &clientCallKey,
-		&input, &output, &leaseOwner, &leaseNs, &gateNs, &createdNs, &updatedNs,
+		&input, &output, &leaseOwner, &leaseNs, &gateNs, &undoDeadlineNs, &createdNs, &updatedNs,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -834,6 +963,10 @@ func scanSQLiteStep(row scanner) (*Step, error) {
 	if gateNs.Valid {
 		ts := time.Unix(0, gateNs.Int64).UTC()
 		s.GateExpiresAt = &ts
+	}
+	if undoDeadlineNs.Valid {
+		ts := time.Unix(0, undoDeadlineNs.Int64).UTC()
+		s.UndoDeadlineAt = &ts
 	}
 	s.CreatedAt = time.Unix(0, createdNs).UTC()
 	s.UpdatedAt = time.Unix(0, updatedNs).UTC()

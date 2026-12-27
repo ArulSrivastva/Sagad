@@ -49,8 +49,31 @@ type Step struct {
 	LeaseOwner               string
 	LeaseExpiresAt           *time.Time
 	GateExpiresAt            *time.Time
+	UndoDeadlineAt           *time.Time
 	CreatedAt                time.Time
 	UpdatedAt                time.Time
+}
+
+// ToolBreaker represents a persisted row in tool_circuit_breakers.
+type ToolBreaker struct {
+	ToolName                string     `json:"tool_name"`
+	State                   string     `json:"state"`
+	ConsecutiveUndoFailures int        `json:"consecutive_undo_failures"`
+	Threshold               int        `json:"threshold"`
+	TrippedAt               *time.Time `json:"tripped_at,omitempty"`
+	LastErrorRedacted       string     `json:"last_error_redacted,omitempty"`
+	UpdatedAt               time.Time  `json:"updated_at"`
+}
+
+// ToolBreakerAudit records an operator manual reset of a tripped circuit breaker.
+type ToolBreakerAudit struct {
+	ID                 string    `json:"id"`
+	ToolName           string    `json:"tool_name"`
+	ResetAt            time.Time `json:"reset_at"`
+	Actor              string    `json:"actor"`
+	Reason             string    `json:"reason"`
+	VerifiedByManifest string    `json:"verified_by_manifest,omitempty"`
+	Forced             bool      `json:"forced"`
 }
 
 // PreSnapshot represents a row in the pre_snapshots table.
@@ -129,10 +152,17 @@ type Tx interface {
 	ListSteps(ctx context.Context, runID string) ([]*Step, error)
 	UpdateStepState(ctx context.Context, runID string, stepSeq int, state string, outputJSON []byte, updatedAt time.Time) error
 	SetStepGateExpiry(ctx context.Context, runID string, stepSeq int, expiresAt *time.Time, updatedAt time.Time) error
+	SetStepUndoDeadline(ctx context.Context, runID string, stepSeq int, deadline *time.Time, updatedAt time.Time) error
 	ListExpiredGateSteps(ctx context.Context, now time.Time, limit int) ([]*Step, error)
 	AcquireStepLease(ctx context.Context, runID string, stepSeq int, owner string, now, leaseUntil time.Time) error
 	ClearStepLease(ctx context.Context, runID string, stepSeq int, owner string, updatedAt time.Time) error
 	ListExpiredStepLeases(ctx context.Context, states []string, now time.Time, limit int) ([]*Step, error)
+
+	GetToolBreaker(ctx context.Context, toolName string) (*ToolBreaker, error)
+	UpsertToolBreaker(ctx context.Context, b *ToolBreaker) error
+	ListToolBreakers(ctx context.Context) ([]*ToolBreaker, error)
+	RecordToolBreakerReset(ctx context.Context, entry *ToolBreakerAudit) error
+	ListToolBreakerAudits(ctx context.Context, toolName string) ([]*ToolBreakerAudit, error)
 
 	SavePreSnapshot(ctx context.Context, snap *PreSnapshot) error
 	GetPreSnapshot(ctx context.Context, runID string, stepSeq int) (*PreSnapshot, error)

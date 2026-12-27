@@ -35,4 +35,9 @@ var schemaMigrations = []migration{
 		up:      "0004_pr16_dedup_and_gates.up.sql",
 		down:    "0004_pr16_dedup_and_gates.down.sql",
 	},
+	{
+		version: 5,
+		up:      "0005_runtime_guards.up.sql",
+		down:    "0005_runtime_guards.down.sql",
+	},
 }

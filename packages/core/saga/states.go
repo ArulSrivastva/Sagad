@@ -48,6 +48,7 @@ const (
 	RunCompensating         RunStatus = "COMPENSATING"
 	RunCompensated          RunStatus = "COMPENSATED"
 	RunPartiallyCompensated RunStatus = "PARTIALLY_COMPENSATED"
+	RunUndoWindowExpired    RunStatus = "UNDO_WINDOW_EXPIRED"
 	RunFailed               RunStatus = "FAILED"
 	RunAborted              RunStatus = "ABORTED"
 )
@@ -80,6 +81,7 @@ var AllRunStatuses = []RunStatus{
 	RunCompensating,
 	RunCompensated,
 	RunPartiallyCompensated,
+	RunUndoWindowExpired,
 	RunFailed,
 	RunAborted,
 }
@@ -123,7 +125,7 @@ func IsValidRunStatus(s RunStatus) bool {
 // gate approvals, and outbox dispatches.
 func IsFencedRunStatus(s RunStatus) bool {
 	switch s {
-	case RunRollingBack, RunCompensating, RunCompensated, RunPartiallyCompensated, RunAborted:
+	case RunRollingBack, RunCompensating, RunCompensated, RunPartiallyCompensated, RunUndoWindowExpired, RunAborted:
 		return true
 	default:
 		return false
@@ -133,7 +135,7 @@ func IsFencedRunStatus(s RunStatus) bool {
 // IsTerminalRunStatus reports whether a run status is terminal for rollback purposes.
 func IsTerminalRunStatus(s RunStatus) bool {
 	switch s {
-	case RunCompensated, RunPartiallyCompensated, RunAborted:
+	case RunCompensated, RunPartiallyCompensated, RunUndoWindowExpired, RunAborted:
 		return true
 	default:
 		return false

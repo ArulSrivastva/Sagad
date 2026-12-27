@@ -290,13 +290,13 @@ func (t *postgresTx) CreateStep(ctx context.Context, s *Step) error {
 			id, run_id, step_seq, tool_name, reversibility, state,
 			forward_idempotency_key, compensate_idempotency_key, client_call_key,
 			input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
-			created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+			undo_deadline_at, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
 		s.ID, s.RunID, s.StepSeq, s.ToolName, s.Reversibility, s.State,
 		s.ForwardIdempotencyKey, s.CompensateIdempotencyKey, nullableString(s.ClientCallKey),
 		nonEmptyJSON(s.InputJSON), nullableJSON(s.OutputJSON),
 		nullableString(s.LeaseOwner), nullableTimePtr(s.LeaseExpiresAt), nullableTimePtr(s.GateExpiresAt),
-		s.CreatedAt.UTC(), s.UpdatedAt.UTC(),
+		nullableTimePtr(s.UndoDeadlineAt), s.CreatedAt.UTC(), s.UpdatedAt.UTC(),
 	)
 	return mapPGError(err)
 }
@@ -307,7 +307,7 @@ func (t *postgresTx) GetStep(ctx context.Context, runID string, stepSeq int) (*S
 		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
 		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
 		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
-		        created_at, updated_at
+		        undo_deadline_at, created_at, updated_at
 		 FROM steps WHERE run_id = $1 AND step_seq = $2`,
 		runID, stepSeq,
 	)
@@ -320,7 +320,7 @@ func (t *postgresTx) GetStepByClientCallKey(ctx context.Context, runID, clientCa
 		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
 		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
 		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
-		        created_at, updated_at
+		        undo_deadline_at, created_at, updated_at
 		 FROM steps WHERE run_id = $1 AND client_call_key = $2`,
 		runID, clientCallKey,
 	)
@@ -333,7 +333,7 @@ func (t *postgresTx) ListSteps(ctx context.Context, runID string) ([]*Step, erro
 		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
 		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
 		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
-		        created_at, updated_at
+		        undo_deadline_at, created_at, updated_at
 		 FROM steps WHERE run_id = $1 ORDER BY step_seq ASC`,
 		runID,
 	)
@@ -369,6 +369,22 @@ func (t *postgresTx) SetStepGateExpiry(ctx context.Context, runID string, stepSe
 	return nil
 }
 
+func (t *postgresTx) SetStepUndoDeadline(ctx context.Context, runID string, stepSeq int, deadline *time.Time, updatedAt time.Time) error {
+	tag, err := t.tx.Exec(
+		ctx,
+		`UPDATE steps SET undo_deadline_at = $1, updated_at = $2
+		 WHERE run_id = $3 AND step_seq = $4`,
+		nullableTimePtr(deadline), updatedAt.UTC(), runID, stepSeq,
+	)
+	if err != nil {
+		return mapPGError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (t *postgresTx) ListExpiredGateSteps(ctx context.Context, now time.Time, limit int) ([]*Step, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -378,7 +394,7 @@ func (t *postgresTx) ListExpiredGateSteps(ctx context.Context, now time.Time, li
 		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
 		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
 		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
-		        created_at, updated_at
+		        undo_deadline_at, created_at, updated_at
 		 FROM steps
 		 WHERE state = 'AWAITING_GATE'
 		   AND gate_expires_at IS NOT NULL
@@ -469,7 +485,7 @@ func (t *postgresTx) ListExpiredStepLeases(ctx context.Context, states []string,
 		`SELECT id, run_id, step_seq, tool_name, reversibility, state,
 		        forward_idempotency_key, compensate_idempotency_key, client_call_key,
 		        input_json, output_json, lease_owner, lease_expires_at, gate_expires_at,
-		        created_at, updated_at
+		        undo_deadline_at, created_at, updated_at
 		 FROM steps
 		 WHERE state = ANY($1)
 		   AND lease_expires_at IS NOT NULL
@@ -796,6 +812,113 @@ func (t *postgresTx) ListAuditEvents(ctx context.Context, runID string) ([]*Audi
 	return out, mapPGError(rows.Err())
 }
 
+func (t *postgresTx) GetToolBreaker(ctx context.Context, toolName string) (*ToolBreaker, error) {
+	row := t.tx.QueryRow(
+		ctx,
+		`SELECT tool_name, state, consecutive_undo_failures, threshold, tripped_at, last_error_redacted, updated_at
+		 FROM tool_circuit_breakers WHERE tool_name = $1`,
+		toolName,
+	)
+	return scanPGBreaker(row)
+}
+
+func (t *postgresTx) UpsertToolBreaker(ctx context.Context, b *ToolBreaker) error {
+	_, err := t.tx.Exec(
+		ctx,
+		`INSERT INTO tool_circuit_breakers (
+			tool_name, state, consecutive_undo_failures, threshold, tripped_at, last_error_redacted, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT(tool_name) DO UPDATE SET
+			state = EXCLUDED.state,
+			consecutive_undo_failures = EXCLUDED.consecutive_undo_failures,
+			threshold = EXCLUDED.threshold,
+			tripped_at = EXCLUDED.tripped_at,
+			last_error_redacted = EXCLUDED.last_error_redacted,
+			updated_at = EXCLUDED.updated_at`,
+		b.ToolName, b.State, b.ConsecutiveUndoFailures, b.Threshold,
+		nullableTimePtr(b.TrippedAt), b.LastErrorRedacted, b.UpdatedAt.UTC(),
+	)
+	return mapPGError(err)
+}
+
+func (t *postgresTx) ListToolBreakers(ctx context.Context) ([]*ToolBreaker, error) {
+	rows, err := t.tx.Query(
+		ctx,
+		`SELECT tool_name, state, consecutive_undo_failures, threshold, tripped_at, last_error_redacted, updated_at
+		 FROM tool_circuit_breakers ORDER BY tool_name ASC`,
+	)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	defer rows.Close()
+	var out []*ToolBreaker
+	for rows.Next() {
+		b, scanErr := scanPGBreaker(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, b)
+	}
+	return out, mapPGError(rows.Err())
+}
+
+func (t *postgresTx) RecordToolBreakerReset(ctx context.Context, entry *ToolBreakerAudit) error {
+	_, err := t.tx.Exec(
+		ctx,
+		`INSERT INTO tool_breaker_audit (
+			id, tool_name, reset_at, actor, reason, verified_by_manifest, forced
+		) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		entry.ID, entry.ToolName, entry.ResetAt.UTC(),
+		entry.Actor, entry.Reason, entry.VerifiedByManifest, entry.Forced,
+	)
+	return mapPGError(err)
+}
+
+func (t *postgresTx) ListToolBreakerAudits(ctx context.Context, toolName string) ([]*ToolBreakerAudit, error) {
+	query := `SELECT id, tool_name, reset_at, actor, reason, verified_by_manifest, forced FROM tool_breaker_audit`
+	var args []any
+	if toolName != "" {
+		query += ` WHERE tool_name = $1`
+		args = append(args, toolName)
+	}
+	query += ` ORDER BY reset_at DESC`
+	rows, err := t.tx.Query(ctx, query, args...)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	defer rows.Close()
+	var out []*ToolBreakerAudit
+	for rows.Next() {
+		var a ToolBreakerAudit
+		if err := rows.Scan(&a.ID, &a.ToolName, &a.ResetAt, &a.Actor, &a.Reason, &a.VerifiedByManifest, &a.Forced); err != nil {
+			return nil, mapPGError(err)
+		}
+		a.ResetAt = a.ResetAt.UTC()
+		out = append(out, &a)
+	}
+	return out, mapPGError(rows.Err())
+}
+
+func scanPGBreaker(row scanner) (*ToolBreaker, error) {
+	var b ToolBreaker
+	err := row.Scan(
+		&b.ToolName, &b.State, &b.ConsecutiveUndoFailures, &b.Threshold,
+		&b.TrippedAt, &b.LastErrorRedacted, &b.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	if b.TrippedAt != nil {
+		u := b.TrippedAt.UTC()
+		b.TrippedAt = &u
+	}
+	b.UpdatedAt = b.UpdatedAt.UTC()
+	return &b, nil
+}
+
 func scanPGStep(row scanner) (*Step, error) {
 	var s Step
 	var leaseOwner, clientCallKey *string
@@ -803,7 +926,7 @@ func scanPGStep(row scanner) (*Step, error) {
 		&s.ID, &s.RunID, &s.StepSeq, &s.ToolName, &s.Reversibility, &s.State,
 		&s.ForwardIdempotencyKey, &s.CompensateIdempotencyKey, &clientCallKey,
 		&s.InputJSON, &s.OutputJSON, &leaseOwner, &s.LeaseExpiresAt, &s.GateExpiresAt,
-		&s.CreatedAt, &s.UpdatedAt,
+		&s.UndoDeadlineAt, &s.CreatedAt, &s.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -824,6 +947,10 @@ func scanPGStep(row scanner) (*Step, error) {
 	if s.GateExpiresAt != nil {
 		u := s.GateExpiresAt.UTC()
 		s.GateExpiresAt = &u
+	}
+	if s.UndoDeadlineAt != nil {
+		u := s.UndoDeadlineAt.UTC()
+		s.UndoDeadlineAt = &u
 	}
 	s.CreatedAt = s.CreatedAt.UTC()
 	s.UpdatedAt = s.UpdatedAt.UTC()
