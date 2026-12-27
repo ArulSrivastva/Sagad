@@ -686,7 +686,12 @@ func (e *Executor) RollbackRun(ctx context.Context, runID, operatorID, reason st
 		return nil, err
 	}
 	if alreadyTerminalStatus != "" {
-		return &RollbackRunResponse{RunID: runID, Status: alreadyTerminalStatus}, nil
+		_, dlqCount, _ := e.computeFinalRollbackStatus(ctx, runID)
+		return &RollbackRunResponse{
+			RunID:    runID,
+			Status:   alreadyTerminalStatus,
+			DlqCount: clampInt32(dlqCount),
+		}, nil
 	}
 
 	plan, err := e.coord.BuildRollbackPlan(ctx, runID)

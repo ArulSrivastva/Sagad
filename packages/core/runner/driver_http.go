@@ -405,6 +405,10 @@ func EvalConditionExpression(expr string, current, preflight, forward map[string
 	}
 	lhs, err := resolveDriftOperand(strings.TrimSpace(parts[0]), current, preflight, forward)
 	if err != nil {
+		if op == "!=" && strings.TrimSpace(parts[1]) == "true" {
+			// Absent boolean flag on a "!= true" guard means the condition is not violated.
+			return true, nil
+		}
 		return false, err
 	}
 	rhs, err := resolveDriftOperand(strings.TrimSpace(parts[1]), current, preflight, forward)
