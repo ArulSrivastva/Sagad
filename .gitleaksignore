@@ -1,2 +1,11 @@
 59db26c73c59348860348b6a3fd6cbfc186129db:packages/core/audit/audit_test.go:stripe-access-token:105
 59db26c73c59348860348b6a3fd6cbfc186129db:packages/core/audit/audit_test.go:stripe-access-token:128
+3dc11237a53ce87b8372eb51c081e08701ad2358:packages/core/redact/redact_test.go:generic-api-key:31
+3dc11237a53ce87b8372eb51c081e08701ad2358:packages/core/redact/redact_test.go:slack-bot-token:22
+3dc11237a53ce87b8372eb51c081e08701ad2358:packages/core/redact/redact_test.go:stripe-access-token:9
+3dc11237a53ce87b8372eb51c081e08701ad2358:packages/core/redact/redact_test.go:stripe-access-token:16
+3dc11237a53ce87b8372eb51c081e08701ad2358:packages/core/redact/redact_test.go:stripe-access-token:17
+3dc11237a53ce87b8372eb51c081e08701ad2358:packages/core/redact/redact_test.go:stripe-access-token:18
+3dc11237a53ce87b8372eb51c081e08701ad2358:packages/core/redact/redact_test.go:stripe-access-token:19
+3dc11237a53ce87b8372eb51c081e08701ad2358:packages/core/redact/redact_test.go:stripe-access-token:25
+3dc11237a53ce87b8372eb51c081e08701ad2358:packages/core/redact/redact_test.go:stripe-access-token:40
