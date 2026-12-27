@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"github.com/ArulSrivastva/Sagad/packages/core/gateway"
 	"github.com/spf13/cobra"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 )
@@ -32,6 +35,7 @@ type adminConnFlags struct {
 	addr      string
 	tokenEnv  string
 	tokenFile string
+	caCert    string
 	timeout   time.Duration
 	asJSON    bool
 }
@@ -44,6 +48,7 @@ func (f *adminConnFlags) bind(cmd *cobra.Command) {
 	cmd.PersistentFlags().StringVar(&f.addr, "admin-addr", defaultAddr, "Admin gRPC address (host:port or unix:///path)")
 	cmd.PersistentFlags().StringVar(&f.tokenEnv, "operator-token-env", "SAGAD_OPERATOR_TOKEN", "Env var containing operator bearer token")
 	cmd.PersistentFlags().StringVar(&f.tokenFile, "operator-token-file", "", "File containing operator bearer token")
+	cmd.PersistentFlags().StringVar(&f.caCert, "ca-cert", os.Getenv("SAGAD_CA_CERT"), "Optional PEM CA certificate for Admin gRPC TLS verification")
 	cmd.PersistentFlags().DurationVar(&f.timeout, "timeout", 15*time.Second, "RPC timeout duration")
 	cmd.PersistentFlags().BoolVar(&f.asJSON, "json", false, "Emit machine-readable JSON output")
 }
@@ -83,7 +88,28 @@ func (f *adminConnFlags) dial(parent context.Context) (context.Context, context.
 	if strings.HasPrefix(target, "unix://") {
 		target = "unix:" + strings.TrimPrefix(target, "unix://")
 	}
-	cc, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	creds := insecure.NewCredentials()
+	if f.caCert != "" {
+		clean := filepath.Clean(f.caCert)
+		root, rootErr := os.OpenRoot(filepath.Dir(clean))
+		if rootErr != nil {
+			return nil, nil, nil, nil, fmt.Errorf("open ca-cert dir: %w", rootErr)
+		}
+		pemBytes, readErr := root.ReadFile(filepath.Base(clean))
+		_ = root.Close()
+		if readErr != nil {
+			return nil, nil, nil, nil, fmt.Errorf("read ca-cert: %w", readErr)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, nil, nil, nil, fmt.Errorf("invalid PEM CA certificate %s", f.caCert)
+		}
+		creds = credentials.NewTLS(&tls.Config{
+			MinVersion: tls.VersionTLS13,
+			RootCAs:    pool,
+		})
+	}
+	cc, err := grpc.NewClient(target, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("dial admin %s: %w", f.addr, err)
 	}

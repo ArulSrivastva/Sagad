@@ -1,0 +1,51 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: linear.issues.create
+  version: 0.1.0
+  description: Creates a Linear issue via GraphQL and archives it on rollback.
+spec:
+  driver: http
+  reversibility: reversible
+  inputSchema:
+    type: object
+    required: [team_id, title]
+    properties:
+      team_id:
+        type: string
+      title:
+        type: string
+  preflight:
+    timeoutMs: 10000
+    method: POST
+    url: "https://api.linear.app/graphql"
+    headers:
+      Authorization: "{{ .secret.LINEAR_API_KEY }}"
+      Content-Type: "application/json"
+    bodyTemplate: '{"query":"query($id:String!){issue(id:$id){id state{name}}}","variables":{"id":"{{ .forward.issue_id }}"}}'
+    extract:
+      state: "$.data.issue.state.name"
+  forward:
+    timeoutMs: 10000
+    method: POST
+    url: "https://api.linear.app/graphql"
+    headers:
+      Authorization: "{{ .secret.LINEAR_API_KEY }}"
+      Content-Type: "application/json"
+    bodyTemplate: '{"query":"mutation($input:IssueCreateInput!){issueCreate(input:$input){success issue{id title}}}","variables":{"input":{"teamId":"{{ .input.team_id }}","title":"{{ .input.title }}"}}}'
+    extract:
+      issue_id: "$.data.issueCreate.issue.id"
+  compensate:
+    timeoutMs: 10000
+    method: POST
+    url: "https://api.linear.app/graphql"
+    headers:
+      Authorization: "{{ .secret.LINEAR_API_KEY }}"
+      Content-Type: "application/json"
+    bodyTemplate: '{"query":"mutation($id:String!){issueArchive(id:$id){success}}","variables":{"id":"{{ .forward.issue_id }}"}}'
+  driftCheck:
+    mode: strict_cas
+    expression: "current.state == forward.state"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"

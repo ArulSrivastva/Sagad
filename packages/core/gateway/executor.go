@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ArulSrivastva/Sagad/packages/core/audit"
 	"github.com/ArulSrivastva/Sagad/packages/core/gate"
 	"github.com/ArulSrivastva/Sagad/packages/core/ledger"
 	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
@@ -82,15 +83,18 @@ type CallResult struct {
 // queueing, commit-gate pauses, reverse-order rollback, reconciliation, and
 // expired-lease reaping.
 type Executor struct {
-	store     ledger.LedgerStore
-	coord     *saga.Coordinator
-	policyEng *policy.Engine
-	runner    *runner.Runner
-	gateSvc   *gate.Service
-	manifests map[string]*ocs.Manifest
-	workerID  string
-	leaseTTL  time.Duration
-	nowFn     func() time.Time
+	store       ledger.LedgerStore
+	coord       *saga.Coordinator
+	policyEng   *policy.Engine
+	runner      *runner.Runner
+	gateSvc     *gate.Service
+	manifests   map[string]*ocs.Manifest
+	workerID    string
+	leaseTTL    time.Duration
+	nowFn       func() time.Time
+	metrics     *Metrics
+	auditAnchor audit.AuditAnchor
+	anchorKey   []byte
 }
 
 // NewExecutor constructs an Executor wired to all core components.
@@ -137,6 +141,49 @@ func (e *Executor) WithWorkerID(id string) *Executor {
 		e.workerID = strings.TrimSpace(id)
 	}
 	return e
+}
+
+// WithMetrics attaches a Prometheus text-format Metrics registry to the executor.
+func (e *Executor) WithMetrics(m *Metrics) *Executor {
+	e.metrics = m
+	return e
+}
+
+// WithAuditAnchor attaches an off-server AuditAnchor sink that receives signed
+// checkpoints whenever a run transitions to a terminal status.
+func (e *Executor) WithAuditAnchor(a audit.AuditAnchor, signingKey []byte) *Executor {
+	e.auditAnchor = a
+	if len(signingKey) > 0 {
+		cp := make([]byte, len(signingKey))
+		copy(cp, signingKey)
+		e.anchorKey = cp
+	}
+	return e
+}
+
+func (e *Executor) emitAnchor(ctx context.Context, runID string, finalStatus saga.RunStatus) {
+	if e.auditAnchor == nil || len(e.anchorKey) < audit.MinSigningKeyBytes {
+		return
+	}
+	if !saga.IsTerminalRunStatus(finalStatus) {
+		return
+	}
+	var events []*ledger.AuditEvent
+	_ = e.store.WithTx(ctx, func(tx ledger.Tx) error {
+		var err error
+		events, err = tx.ListAuditEvents(ctx, runID)
+		return err
+	})
+	headHash := ""
+	finalSeq := len(events)
+	if len(events) > 0 {
+		headHash = events[len(events)-1].EventHash
+	}
+	cp, err := audit.BuildCheckpoint(e.anchorKey, runID, string(finalStatus), finalSeq, headHash, e.nowFn())
+	if err != nil {
+		return
+	}
+	_ = e.auditAnchor.Anchor(ctx, cp)
 }
 
 // ExecuteToolCall runs one agent tool call through fence checks, agent binding,
@@ -443,12 +490,15 @@ func (e *Executor) executeForwardWithLease(ctx context.Context, manifest *ocs.Ma
 	}
 	defer func() { _ = e.coord.ReleaseLease(context.WithoutCancel(ctx), step.RunID, step.StepSeq, e.workerID) }()
 
+	start := e.nowFn()
 	res, err := e.runner.RunForward(ctx, manifest, tc)
+	elapsed := e.nowFn().Sub(start)
 	persistCtx := context.WithoutCancel(ctx)
 	if err != nil {
 		if !runner.IsProvenNonDispatchedError(err) {
 			errBytes, _ := json.Marshal(map[string]any{"error": err.Error()})
 			_ = e.coord.TransitionStep(persistCtx, step.RunID, step.StepSeq, saga.StateUnknown, errBytes)
+			e.metrics.RecordStep(step.ToolName, string(saga.StateUnknown), elapsed)
 			return nil, err
 		}
 		errBytes, _ := json.Marshal(map[string]any{
@@ -456,12 +506,14 @@ func (e *Executor) executeForwardWithLease(ctx context.Context, manifest *ocs.Ma
 			"proven_non_dispatched": true,
 		})
 		_ = e.coord.TransitionStep(persistCtx, step.RunID, step.StepSeq, saga.StateFailed, errBytes)
+		e.metrics.RecordStep(step.ToolName, string(saga.StateFailed), elapsed)
 		return nil, err
 	}
 	outBytes, _ := json.Marshal(res.Extracted)
 	if err := e.coord.TransitionStep(persistCtx, step.RunID, step.StepSeq, saga.StateCommitted, outBytes); err != nil {
 		return nil, err
 	}
+	e.metrics.RecordStep(step.ToolName, string(saga.StateCommitted), elapsed)
 	return &CallResult{
 		RunID:     step.RunID,
 		StepSeq:   step.StepSeq,
@@ -548,6 +600,7 @@ func (e *Executor) ReconcileUnknownStep(ctx context.Context, runID string, stepS
 			if err := e.coord.TransitionStep(ctx, runID, stepSeq, saga.StateCommitted, outBytes); err != nil {
 				return "", err
 			}
+			e.metrics.RecordReconcile("COMMITTED")
 			return saga.StateCommitted, nil
 		}
 		errBytes, _ := json.Marshal(map[string]any{
@@ -557,6 +610,7 @@ func (e *Executor) ReconcileUnknownStep(ctx context.Context, runID string, stepS
 		if err := e.coord.TransitionStep(ctx, runID, stepSeq, saga.StateFailed, errBytes); err != nil {
 			return "", err
 		}
+		e.metrics.RecordReconcile("FAILED")
 		return saga.StateFailed, nil
 	}
 
@@ -582,6 +636,7 @@ func (e *Executor) ReconcileUnknownStep(ctx context.Context, runID string, stepS
 func (e *Executor) routeUnknownToDLQ(ctx context.Context, step *ledger.Step, detail string) error {
 	now := e.nowFn()
 	errJSON, _ := json.Marshal(map[string]any{"error": detail})
+	e.metrics.RecordDLQ("unknown_outcome_unresolved")
 	return e.store.WithTx(ctx, func(tx ledger.Tx) error {
 		dlqID := fmt.Sprintf("%s:%d:dlq", step.RunID, step.StepSeq)
 		if _, err := tx.GetDLQEntry(ctx, dlqID); errors.Is(err, ledger.ErrNotFound) {
@@ -740,6 +795,8 @@ func (e *Executor) RollbackRun(ctx context.Context, runID, operatorID, reason st
 	if err := e.coord.UpdateRunStatus(ctx, runID, finalStatus, finalPayload); err != nil {
 		return nil, err
 	}
+	e.metrics.RecordRollback(string(finalStatus))
+	e.emitAnchor(ctx, runID, finalStatus)
 	return resp, nil
 }
 
@@ -856,6 +913,7 @@ func (e *Executor) compensateStep(ctx context.Context, runID string, stepSeq int
 func (e *Executor) recordCompensationDLQ(ctx context.Context, step *ledger.Step, dlqReason, errDetail string) error {
 	now := e.nowFn()
 	errJSON, _ := json.Marshal(map[string]any{"error": errDetail, "reason": dlqReason})
+	e.metrics.RecordDLQ(dlqReason)
 	return e.store.WithTx(ctx, func(tx ledger.Tx) error {
 		dlqID := fmt.Sprintf("%s:%d:dlq", step.RunID, step.StepSeq)
 		if _, err := tx.GetDLQEntry(ctx, dlqID); errors.Is(err, ledger.ErrNotFound) {

@@ -1,4 +1,4 @@
-.PHONY: build test chaos bench lint check-boundary audit clean
+.PHONY: build test chaos bench lint check-boundary audit verify-live clean
 
 build:
 	go build -o bin/sagad ./cmd/sagad
@@ -31,6 +31,14 @@ audit: check-boundary
 	go test -race -count=1 ./...
 	go mod tidy
 	git diff --exit-code go.mod go.sum
+
+verify-live:
+	@echo "Running env-gated live sandbox verification tests..."
+	@if [ -z "$$SAGAD_STRIPE_TEST_KEY" ] && [ -z "$$SAGAD_TEST_POSTGRES_DSN" ] && [ -z "$$SAGAD_GITHUB_TEST_TOKEN" ]; then \
+		echo "SKIP: set SAGAD_STRIPE_TEST_KEY, SAGAD_TEST_POSTGRES_DSN, or SAGAD_GITHUB_TEST_TOKEN"; \
+		exit 0; \
+	fi
+	go test -v -count=1 ./packages/core/verify/...
 
 clean:
 	rm -rf bin/ dist/ coverage.out

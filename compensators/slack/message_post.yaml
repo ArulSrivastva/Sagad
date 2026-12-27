@@ -1,0 +1,50 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: slack.chat.post_message
+  version: 0.1.0
+  description: Posts a Slack channel message and deletes it on rollback.
+spec:
+  driver: http
+  reversibility: reversible
+  inputSchema:
+    type: object
+    required: [channel, text]
+    properties:
+      channel:
+        type: string
+      text:
+        type: string
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://slack.com/api/conversations.history?channel={{ .input.channel }}&latest={{ .forward.ts }}&limit=1&inclusive=true"
+    headers:
+      Authorization: "Bearer {{ .secret.SLACK_BOT_TOKEN }}"
+    extract:
+      ts: "$.messages[0].ts"
+  forward:
+    timeoutMs: 10000
+    method: POST
+    url: "https://slack.com/api/chat.postMessage"
+    headers:
+      Authorization: "Bearer {{ .secret.SLACK_BOT_TOKEN }}"
+      Content-Type: "application/json"
+    bodyTemplate: '{"channel":"{{ .input.channel }}","text":"{{ .input.text }}"}'
+    extract:
+      channel: "$.channel"
+      ts: "$.ts"
+  compensate:
+    timeoutMs: 10000
+    method: POST
+    url: "https://slack.com/api/chat.delete"
+    headers:
+      Authorization: "Bearer {{ .secret.SLACK_BOT_TOKEN }}"
+      Content-Type: "application/json"
+    bodyTemplate: '{"channel":"{{ .forward.channel }}","ts":"{{ .forward.ts }}"}'
+  driftCheck:
+    mode: strict_cas
+    expression: "current.ts == forward.ts"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"

@@ -16,7 +16,11 @@
         "name": { "type": "string", "pattern": "^[a-z0-9_.-]+$" },
         "version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
         "description": { "type": "string" },
-        "owner": { "type": "string" }
+        "owner": { "type": "string" },
+        "annotations": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
       }
     },
     "spec": {
@@ -27,7 +31,7 @@
         "reversibility": {
           "enum": ["read_only", "reversible", "delayed_recall", "irreversible"]
         },
-        "driver": { "enum": ["http", "postgres", "plugin"] },
+        "driver": { "enum": ["http", "postgres", "mcp", "plugin"] },
         "credentialRef": { "type": "string" },
         "recallWindow": { "type": "string", "pattern": "^[0-9]+(s|m)$" },
         "gatePolicy": {
@@ -123,6 +127,9 @@
         "bodyTemplate": { "type": "string" },
         "sql": { "type": "string" },
         "params": { "type": "array", "items": { "type": "string" } },
+        "serverUrl": { "type": "string" },
+        "toolName": { "type": "string" },
+        "argumentsTemplate": { "type": "string" },
         "extract": { "type": "object", "additionalProperties": { "type": "string" } }
       }
     }

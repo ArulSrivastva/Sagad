@@ -1,0 +1,54 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: github.issues.add_label
+  version: 0.1.0
+  description: Adds a label to a GitHub issue and removes it on rollback.
+spec:
+  driver: http
+  reversibility: reversible
+  inputSchema:
+    type: object
+    required: [owner, repo, issue_number, label]
+    properties:
+      owner:
+        type: string
+      repo:
+        type: string
+      issue_number:
+        type: integer
+      label:
+        type: string
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://api.github.com/repos/{{ .input.owner }}/{{ .input.repo }}/issues/{{ .input.issue_number }}/labels"
+    headers:
+      Authorization: "Bearer {{ .secret.GITHUB_TOKEN }}"
+      Accept: "application/vnd.github+json"
+    extract:
+      labels: "$.labels"
+  forward:
+    timeoutMs: 10000
+    method: POST
+    url: "https://api.github.com/repos/{{ .input.owner }}/{{ .input.repo }}/issues/{{ .input.issue_number }}/labels"
+    headers:
+      Authorization: "Bearer {{ .secret.GITHUB_TOKEN }}"
+      Accept: "application/vnd.github+json"
+      Content-Type: "application/json"
+    bodyTemplate: '{"labels":["{{ .input.label }}"]}'
+    extract:
+      applied_label: "$.labels[0].name"
+  compensate:
+    timeoutMs: 10000
+    method: DELETE
+    url: "https://api.github.com/repos/{{ .input.owner }}/{{ .input.repo }}/issues/{{ .input.issue_number }}/labels/{{ .input.label }}"
+    headers:
+      Authorization: "Bearer {{ .secret.GITHUB_TOKEN }}"
+      Accept: "application/vnd.github+json"
+  driftCheck:
+    mode: strict_cas
+    expression: "current.labels == forward.labels"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"

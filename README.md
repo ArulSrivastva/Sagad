@@ -243,6 +243,42 @@ See [`docs/ocs-v0.1.md`](docs/ocs-v0.1.md) and [`schemas/ocs-v0.1.json`](schemas
 
 ---
 
+## Production Operations, MCP Drafting & Verification Suites
+
+### Built-in TLS 1.3, Off-Server Audit Anchors & Metrics
+
+- **TLS 1.3:** Enable built-in TLS on the Agent MCP HTTP listener (`--tls-cert` / `--tls-key`, or `SAGAD_TLS_CERT` / `SAGAD_TLS_KEY`) and the Admin gRPC listener (`--admin-tls-cert` / `--admin-tls-key`, or `SAGAD_ADMIN_TLS_CERT` / `SAGAD_ADMIN_TLS_KEY`). Both enforce `tls.VersionTLS13` minimum and fail closed if only one of cert/key is supplied.
+- **Custom CA verification:** Pass `--ca-cert <pem>` (or `SAGAD_CA_CERT`) to `sagactl`, or `ca_cert="<pem>"` to `SagadClient(...)` in Python.
+- **Off-server audit hash anchors:** Configure `--audit-anchor-file <path>` (`SAGAD_AUDIT_ANCHOR_FILE`) and/or `--audit-anchor-webhook <https-url>` (`SAGAD_AUDIT_ANCHOR_WEBHOOK`) to emit signed terminal-state checkpoints. Verify against them with:
+  ```bash
+  sagactl audit verify <run_id> --db sagad.db --anchor-file /mnt/audit/anchors.jsonl
+  sagactl audit verify <run_id> --db sagad.db --expected-head-hash <hex>
+  ```
+- **Prometheus `/metrics`:** Pass `--metrics-addr 127.0.0.1:9100` (`SAGAD_METRICS_ADDR`) to expose `sagad_steps_total`, `sagad_rollbacks_total`, `sagad_dlq_entries_total`, `sagad_unknown_reconciliations_total`, and `sagad_step_duration_seconds`.
+
+### Wrapping Existing MCP Servers (`driver: mcp`) & Verify-Gated Drafting
+
+```bash
+# Draft conservative, unverified OCS v0.1 manifests from an upstream MCP server
+sagactl draft --mcp-url https://mcp.example.com/mcp --out ./manifests
+
+# Run the 6-phase fault verifier and stamp manifest SHA-256 on full pass
+sagactl verify --manifest ./manifests/issues_create.yaml --input sample.json --stamp
+
+# Enforce verified-only write manifests at load or validation time
+sagactl validate --strict ./manifests
+sagad --manifests ./manifests --require-verified-manifests
+```
+
+### Multi-API Verification Suites
+
+```bash
+sagactl verify --suite examples/verify-suite/suite.yaml --report-out verify-report.md
+make verify-live  # runs env-gated tests when SAGAD_STRIPE_TEST_KEY / SAGAD_TEST_POSTGRES_DSN / SAGAD_GITHUB_TEST_TOKEN are set
+```
+
+---
+
 ## Contributing
 
 Contributions are welcome, especially new **OCS v0.1 compensator manifests** under `compensators/`.

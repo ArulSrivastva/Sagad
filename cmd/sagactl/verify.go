@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
+	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
 	"github.com/ArulSrivastva/Sagad/packages/core/verify"
 	"github.com/spf13/cobra"
 )
@@ -14,6 +16,8 @@ import (
 func newVerifyCmd() *cobra.Command {
 	var (
 		manifestPath     string
+		suitePath        string
+		reportOut        string
 		inputPath        string
 		targetURL        string
 		postgresDSN      string
@@ -23,6 +27,7 @@ func newVerifyCmd() *cobra.Command {
 		actionTool       string
 		undoTool         string
 		probeTool        string
+		stamp            bool
 		asJSON           bool
 		asMarkdown       bool
 	)
@@ -31,6 +36,36 @@ func newVerifyCmd() *cobra.Command {
 		Use:   "verify",
 		Short: "Run the deterministic 6-phase fault-injection contract verifier",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if suitePath != "" {
+				sr, err := verify.RunSuite(cmd.Context(), suitePath, "")
+				if err != nil {
+					return err
+				}
+				md := sr.FormatMarkdown()
+				if reportOut != "" {
+					if err := os.WriteFile(filepath.Clean(reportOut), []byte(md), 0o600); err != nil {
+						return fmt.Errorf("write report-out %s: %w", reportOut, err)
+					}
+				}
+				switch {
+				case asJSON:
+					b, err := sr.FormatJSON()
+					if err != nil {
+						return err
+					}
+					_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(b))
+				default:
+					_, _ = fmt.Fprint(cmd.OutOrStdout(), md)
+				}
+				if !sr.AllPassed {
+					return &exitCodeError{
+						code: 2,
+						err:  errors.New("verify suite failed: one or more targets did not pass"),
+					}
+				}
+				return nil
+			}
+
 			inputMap := map[string]any{}
 			if inputPath != "" {
 				clean := filepath.Clean(inputPath)
@@ -92,11 +127,23 @@ func newVerifyCmd() *cobra.Command {
 					err:  fmt.Errorf("verify failed: %d phase(s) failed", report.Failed),
 				}
 			}
+			if stamp && manifestPath != "" {
+				hash, stampErr := ocs.StampManifestFile(manifestPath, time.Now())
+				if stampErr != nil {
+					return stampErr
+				}
+				if !asJSON {
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "STAMPED %s sha256=%s\n", manifestPath, hash)
+				}
+			}
 			return nil
 		},
 	}
 
 	cmd.Flags().StringVar(&manifestPath, "manifest", "", "Path to OCS v0.1 YAML manifest (manifest mode)")
+	cmd.Flags().StringVar(&suitePath, "suite", "", "Path to multi-API verification suite YAML file")
+	cmd.Flags().StringVar(&reportOut, "report-out", "", "Optional path to write Markdown suite report")
+	cmd.Flags().BoolVar(&stamp, "stamp", false, "Stamp manifest annotations with verification-status=verified and SHA-256 on full pass")
 	cmd.Flags().StringVar(&inputPath, "input", "", "Path to JSON file containing sample tool arguments")
 	cmd.Flags().StringVar(&targetURL, "target-url", "", "Override HTTP target base URL (e.g., local mock server)")
 	cmd.Flags().StringVar(&postgresDSN, "postgres-dsn", "", "PostgreSQL DSN for postgres manifests")

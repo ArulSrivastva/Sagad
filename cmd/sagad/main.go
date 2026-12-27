@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -25,6 +26,7 @@ import (
 	"github.com/ArulSrivastva/Sagad/packages/core/saga"
 	"github.com/ArulSrivastva/Sagad/packages/core/sim"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 // Version is overridden at link time via -ldflags "-X main.Version=...".
@@ -62,6 +64,14 @@ func main() {
 	webhookSecretEnv := flag.String("gate-webhook-secret-env", "SAGAD_GATE_WEBHOOK_SECRET", "Env var containing gate webhook HMAC secret")
 	leaseTTL := flag.Duration("lease-ttl", 30*time.Second, "Step execution lease TTL")
 	reaperInterval := flag.Duration("reaper-interval", 5*time.Second, "Expired lease reaper poll interval")
+	tlsCert := flag.String("tls-cert", envOr("SAGAD_TLS_CERT", ""), "TLS certificate file for Agent MCP HTTP listener (enforces TLS 1.3)")
+	tlsKey := flag.String("tls-key", envOr("SAGAD_TLS_KEY", ""), "TLS private key file for Agent MCP HTTP listener")
+	adminTLSCert := flag.String("admin-tls-cert", envOr("SAGAD_ADMIN_TLS_CERT", ""), "TLS certificate file for Admin gRPC listener (enforces TLS 1.3)")
+	adminTLSKey := flag.String("admin-tls-key", envOr("SAGAD_ADMIN_TLS_KEY", ""), "TLS private key file for Admin gRPC listener")
+	anchorFile := flag.String("audit-anchor-file", envOr("SAGAD_AUDIT_ANCHOR_FILE", ""), "Optional append-only JSONL off-server audit anchor file")
+	anchorWebhook := flag.String("audit-anchor-webhook", envOr("SAGAD_AUDIT_ANCHOR_WEBHOOK", ""), "Optional SSRF-checked HTTPS webhook URL for off-server audit anchoring")
+	metricsAddr := flag.String("metrics-addr", envOr("SAGAD_METRICS_ADDR", ""), "Optional Prometheus /metrics listen address (disabled when empty)")
+	requireVerified := flag.Bool("require-verified-manifests", envOr("SAGAD_REQUIRE_VERIFIED_MANIFESTS", "") == "true", "Fail closed if any write manifest is unverified or modified after stamping")
 	flag.Parse()
 
 	if *showVersion {
@@ -141,6 +151,17 @@ func main() {
 		logger.Error("failed to load OCS manifests", "dir", *manifestsDir, "error", err)
 		os.Exit(1)
 	}
+	if *requireVerified {
+		for name, m := range manifests {
+			if m.Spec.Reversibility == ocs.ReversibilityReadOnly {
+				continue
+			}
+			if err := ocs.CheckManifestVerified(m); err != nil {
+				logger.Error("manifest failed verification gate", "tool", name, "error", err)
+				os.Exit(1)
+			}
+		}
+	}
 
 	polCfg := policy.DefaultFailClosedPolicy()
 	if *policyPath != "" {
@@ -156,6 +177,36 @@ func main() {
 		os.Exit(1)
 	}
 
+	if (*tlsCert == "") != (*tlsKey == "") {
+		logger.Error("both --tls-cert and --tls-key must be provided together")
+		os.Exit(1)
+	}
+	if (*adminTLSCert == "") != (*adminTLSKey == "") {
+		logger.Error("both --admin-tls-cert and --admin-tls-key must be provided together")
+		os.Exit(1)
+	}
+
+	var anchors []audit.AuditAnchor
+	if *anchorFile != "" {
+		anchors = append(anchors, audit.NewFileAnchor(*anchorFile))
+	}
+	if *anchorWebhook != "" {
+		wh, whErr := audit.NewWebhookAnchor(*anchorWebhook, signingKey, *allowPrivate)
+		if whErr != nil {
+			logger.Error("invalid audit anchor webhook", "error", whErr)
+			os.Exit(1)
+		}
+		anchors = append(anchors, wh)
+	}
+	var anchorSink audit.AuditAnchor
+	if len(anchors) == 1 {
+		anchorSink = anchors[0]
+	} else if len(anchors) > 1 {
+		anchorSink = audit.NewMultiAnchor(anchors...)
+	}
+
+	metricsReg := gateway.NewMetrics()
+
 	workerID := *workerIDFlag
 	if workerID == "" {
 		workerID = gateway.GenerateWorkerID()
@@ -163,6 +214,7 @@ func main() {
 	coord := saga.NewCoordinator(store, rec)
 	compRunner := runner.NewRunner(runner.EnvSecretProvider{})
 	compRunner.RegisterDriver(ocs.DriverHTTP, runner.NewHTTPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: *allowPrivate}))
+	compRunner.RegisterDriver(ocs.DriverMCP, runner.NewMCPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: *allowPrivate}))
 	pgDriver := runner.NewPostgresDriverManager()
 	defer pgDriver.Close()
 	compRunner.RegisterDriver(ocs.DriverPostgres, pgDriver)
@@ -173,7 +225,11 @@ func main() {
 		AllowPrivateNetwork: *allowPrivate,
 	}, store, coord)
 
-	exec := gateway.NewExecutor(store, coord, pe, compRunner, gateSvc, manifests).WithLeaseTTL(*leaseTTL).WithWorkerID(workerID)
+	exec := gateway.NewExecutor(store, coord, pe, compRunner, gateSvc, manifests).
+		WithLeaseTTL(*leaseTTL).
+		WithWorkerID(workerID).
+		WithMetrics(metricsReg).
+		WithAuditAnchor(anchorSink, signingKey)
 	worker := outbox.NewWorker(outbox.Config{WorkerID: workerID + "-outbox", Logger: logger}, store, coord, compRunner, manifests)
 
 	var origins []string
@@ -192,10 +248,32 @@ func main() {
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13},
 	}
 
-	grpcSrv := grpc.NewServer(grpc.UnaryInterceptor(authCfg.AdminUnaryInterceptor()))
+	grpcOpts := []grpc.ServerOption{grpc.UnaryInterceptor(authCfg.AdminUnaryInterceptor())}
+	if *adminTLSCert != "" {
+		adminCert, certErr := tls.LoadX509KeyPair(*adminTLSCert, *adminTLSKey)
+		if certErr != nil {
+			logger.Error("failed to load admin TLS key pair", "error", certErr)
+			os.Exit(1)
+		}
+		grpcOpts = append(grpcOpts, grpc.Creds(credentials.NewTLS(&tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{adminCert},
+		})))
+	}
+	grpcSrv := grpc.NewServer(grpcOpts...)
 	gateway.RegisterAdminServer(grpcSrv, gateway.NewAdminServer(store, exec, gateSvc, signingKey))
+
+	var metricsSrv *http.Server
+	if *metricsAddr != "" {
+		metricsSrv = &http.Server{
+			Addr:              *metricsAddr,
+			Handler:           metricsReg,
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+	}
 
 	network, listenAddr := "tcp", *adminAddr
 	if strings.HasPrefix(*adminAddr, "unix://") {
@@ -228,13 +306,27 @@ func main() {
 		}
 	}()
 	go func() {
-		logger.Info("sagad agent HTTP listening", "addr", *agentAddr, "mcp_version", gateway.MCPProtocolVersion)
-		if err := agentSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			logger.Error("agent HTTP server failed", "error", err)
+		logger.Info("sagad agent HTTP listening", "addr", *agentAddr, "mcp_version", gateway.MCPProtocolVersion, "tls", *tlsCert != "")
+		var serveErr error
+		if *tlsCert != "" {
+			serveErr = agentSrv.ListenAndServeTLS(*tlsCert, *tlsKey)
+		} else {
+			serveErr = agentSrv.ListenAndServe()
+		}
+		if serveErr != nil && serveErr != http.ErrServerClosed {
+			logger.Error("agent HTTP server failed", "error", serveErr)
 		}
 	}()
+	if metricsSrv != nil {
+		go func() {
+			logger.Info("sagad metrics HTTP listening", "addr", *metricsAddr)
+			if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				logger.Error("metrics HTTP server failed", "error", err)
+			}
+		}()
+	}
 	go func() {
-		logger.Info("sagad admin gRPC listening", "addr", *adminAddr)
+		logger.Info("sagad admin gRPC listening", "addr", *adminAddr, "tls", *adminTLSCert != "")
 		if err := grpcSrv.Serve(adminLis); err != nil {
 			logger.Error("admin gRPC server failed", "error", err)
 		}
@@ -245,5 +337,8 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = agentSrv.Shutdown(shutdownCtx)
+	if metricsSrv != nil {
+		_ = metricsSrv.Shutdown(shutdownCtx)
+	}
 	grpcSrv.GracefulStop()
 }

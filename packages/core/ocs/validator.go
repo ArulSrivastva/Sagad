@@ -260,6 +260,61 @@ func runStaticLints(file string, m *Manifest) []ValidationError {
 					Message: fmt.Sprintf("http driver url must start with https:// or http://, got %q", op.URL),
 				})
 			}
+
+		case DriverMCP:
+			if strings.TrimSpace(op.ServerURL) == "" && strings.TrimSpace(op.URL) == "" {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeDriverOpMismatch,
+					Field:   prefix + ".serverUrl",
+					Message: "mcp driver operations must specify serverUrl",
+				})
+			}
+			if strings.TrimSpace(op.ToolName) == "" {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeDriverOpMismatch,
+					Field:   prefix + ".toolName",
+					Message: "mcp driver operations must specify toolName",
+				})
+			}
+			if op.SQL != "" {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeDriverOpMismatch,
+					Field:   prefix + ".sql",
+					Message: "mcp driver operations must not set sql",
+				})
+			}
+			if op.ServerURL != "" && !strings.HasPrefix(op.ServerURL, "https://") && !strings.HasPrefix(op.ServerURL, "http://") {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeHTTPURLScheme,
+					Field:   prefix + ".serverUrl",
+					Message: fmt.Sprintf("mcp serverUrl must start with https:// or http://, got %q", op.ServerURL),
+				})
+			}
+		}
+
+		if op.ServerURL != "" {
+			if err := checkTemplateSandbox(prefix+".serverUrl", op.ServerURL); err != nil {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeTemplateSandbox,
+					Field:   prefix + ".serverUrl",
+					Message: err.Error(),
+				})
+			}
+		}
+		if op.ArgumentsTemplate != "" {
+			if err := checkTemplateSandbox(prefix+".argumentsTemplate", op.ArgumentsTemplate); err != nil {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeTemplateSandbox,
+					Field:   prefix + ".argumentsTemplate",
+					Message: err.Error(),
+				})
+			}
 		}
 
 		// Lint 4: TEMPLATE_SANDBOX_VIOLATION (url, bodyTemplate, headers)

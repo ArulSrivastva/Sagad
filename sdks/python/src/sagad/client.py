@@ -6,6 +6,7 @@ import base64
 import contextvars
 import json
 import os
+import ssl
 import urllib.error
 import urllib.request
 import uuid
@@ -68,6 +69,7 @@ class SagadClient:
         gateway_url: str,
         agent_token: str | None = None,
         timeout_sec: float = 30.0,
+        ca_cert: str | None = None,
     ) -> None:
         base = gateway_url.rstrip("/")
         if base.endswith("/mcp"):
@@ -76,6 +78,10 @@ class SagadClient:
             self._endpoint = f"{base}/mcp"
         self._agent_token = agent_token if agent_token is not None else os.environ.get("SAGAD_AGENT_TOKEN")
         self._timeout_sec = timeout_sec
+        effective_ca = ca_cert if ca_cert is not None else os.environ.get("SAGAD_CA_CERT")
+        self._ssl_ctx: ssl.SSLContext | None = (
+            ssl.create_default_context(cafile=effective_ca) if effective_ca else None
+        )
         self._req_id = 0
 
     @contextmanager
@@ -165,7 +171,7 @@ class SagadClient:
         raw_text = ""
         status_code = 0
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout_sec) as resp:
+            with urllib.request.urlopen(req, timeout=self._timeout_sec, context=self._ssl_ctx) as resp:
                 status_code = resp.status
                 raw_text = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:

@@ -26,7 +26,15 @@ type Driver string
 const (
 	DriverHTTP     Driver = "http"
 	DriverPostgres Driver = "postgres"
+	DriverMCP      Driver = "mcp"
 	DriverPlugin   Driver = "plugin"
+)
+
+// Verification annotation keys used by sagactl draft, verify --stamp, and strict loading.
+const (
+	AnnotationVerificationStatus = "sagad.io/verification-status"
+	AnnotationVerifiedAt         = "sagad.io/verified-at"
+	AnnotationManifestSHA256     = "sagad.io/manifest-sha256"
 )
 
 // Manifest represents a complete OCS v0.1 Compensator document.
@@ -39,10 +47,11 @@ type Manifest struct {
 
 // Metadata identifies a compensator manifest.
 type Metadata struct {
-	Name        string `json:"name" yaml:"name"`
-	Version     string `json:"version" yaml:"version"`
-	Description string `json:"description,omitempty" yaml:"description,omitempty"`
-	Owner       string `json:"owner,omitempty" yaml:"owner,omitempty"`
+	Name        string            `json:"name" yaml:"name"`
+	Version     string            `json:"version" yaml:"version"`
+	Description string            `json:"description,omitempty" yaml:"description,omitempty"`
+	Owner       string            `json:"owner,omitempty" yaml:"owner,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty" yaml:"annotations,omitempty"`
 }
 
 // Spec describes the reversibility, driver, schema, and lifecycle operations.
@@ -94,9 +103,12 @@ type Operation struct {
 	URL          string            `json:"url,omitempty" yaml:"url,omitempty"`
 	Headers      map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
 	BodyTemplate string            `json:"bodyTemplate,omitempty" yaml:"bodyTemplate,omitempty"`
-	SQL          string            `json:"sql,omitempty" yaml:"sql,omitempty"`
-	Params       []string          `json:"params,omitempty" yaml:"params,omitempty"`
-	Extract      map[string]string `json:"extract,omitempty" yaml:"extract,omitempty"`
+	SQL               string            `json:"sql,omitempty" yaml:"sql,omitempty"`
+	Params            []string          `json:"params,omitempty" yaml:"params,omitempty"`
+	ServerURL         string            `json:"serverUrl,omitempty" yaml:"serverUrl,omitempty"`
+	ToolName          string            `json:"toolName,omitempty" yaml:"toolName,omitempty"`
+	ArgumentsTemplate string            `json:"argumentsTemplate,omitempty" yaml:"argumentsTemplate,omitempty"`
+	Extract           map[string]string `json:"extract,omitempty" yaml:"extract,omitempty"`
 }
 
 // DriftCheck configures post-forward drift detection during rollback.

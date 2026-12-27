@@ -1,0 +1,42 @@
+name: sagad-starter-suite
+targets:
+  - name: stripe.customer_balance.credit
+    driver: http
+    manifest: ../../compensators/stripe/customer_balance_credit.yaml
+    stripeTestKeyEnv: SAGAD_STRIPE_TEST_KEY
+    input:
+      customer_id: cus_TestSuite1
+      amount: -500
+      currency: usd
+      description: sagad suite verification credit
+    knownCaveats:
+      - "Balance credit reversal is rejected by reversibilityGuard if already consumed by a finalized invoice."
+  - name: github.issues.add_label
+    driver: http
+    manifest: ../../compensators/github/issue_label_add.yaml
+    targetUrlEnv: SAGAD_GITHUB_MOCK_URL
+    input:
+      owner: acme
+      repo: widgets
+      issue_number: 42
+      label: sagad-verified
+    knownCaveats:
+      - "GitHub REST label endpoints lack conditional ETag writes; strict_cas is read-then-write."
+  - name: linear.issues.create
+    driver: http
+    manifest: ../../compensators/linear/issue_create.yaml
+    targetUrlEnv: SAGAD_LINEAR_MOCK_URL
+    input:
+      team_id: team_123
+      title: Suite check issue
+    knownCaveats:
+      - "Linear archives rather than hard-deletes issues on compensation."
+  - name: slack.chat.post_message
+    driver: http
+    manifest: ../../compensators/slack/message_post.yaml
+    targetUrlEnv: SAGAD_SLACK_MOCK_URL
+    input:
+      channel: C01234567
+      text: sagad suite check
+    knownCaveats:
+      - "Human readers may already have seen the message before chat.delete runs; consider delayed_recall for external channels."
