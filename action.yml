@@ -49,8 +49,20 @@ inputs:
     description: "Optional undo command (script mode)"
     required: false
     default: ""
+  control-probe-cmd:
+    description: "Optional untouched control target probe command (script mode)"
+    required: false
+    default: ""
   ignore-fields:
     description: "Optional comma-separated JSON keys to ignore during S0/S1/S2 comparison (script mode)"
+    required: false
+    default: ""
+  settle-ms:
+    description: "Optional wait in milliseconds before probing S1/S2 (script mode)"
+    required: false
+    default: ""
+  timeout:
+    description: "Optional per-command execution timeout duration (script mode)"
     required: false
     default: ""
   junit-out:
@@ -180,9 +192,21 @@ runs:
           ARGS+=(--undo "${{ inputs.undo-cmd }}")
           BASE_ARGS+=(--undo "${{ inputs.undo-cmd }}")
         fi
+        if [ -n "${{ inputs.control-probe-cmd }}" ]; then
+          ARGS+=(--control-probe "${{ inputs.control-probe-cmd }}")
+          BASE_ARGS+=(--control-probe "${{ inputs.control-probe-cmd }}")
+        fi
         if [ -n "${{ inputs.ignore-fields }}" ]; then
           ARGS+=(--ignore-fields "${{ inputs.ignore-fields }}")
           BASE_ARGS+=(--ignore-fields "${{ inputs.ignore-fields }}")
+        fi
+        if [ -n "${{ inputs.settle-ms }}" ]; then
+          ARGS+=(--settle-ms "${{ inputs.settle-ms }}")
+          BASE_ARGS+=(--settle-ms "${{ inputs.settle-ms }}")
+        fi
+        if [ -n "${{ inputs.timeout }}" ]; then
+          ARGS+=(--timeout "${{ inputs.timeout }}")
+          BASE_ARGS+=(--timeout "${{ inputs.timeout }}")
         fi
         REPORT=$("${{ runner.temp }}/sagactl" "${ARGS[@]}")
         echo "$REPORT" >> "$GITHUB_STEP_SUMMARY"

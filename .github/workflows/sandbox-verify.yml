@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 jobs:
   sandbox-verify:
@@ -48,3 +49,17 @@ jobs:
           SAGAD_STRIPE_TEST_KEY: ${{ secrets.SAGAD_STRIPE_TEST_KEY }}
         run: |
           go test -v -count=1 ./packages/core/verify/... -run TestVerifyStripeTestMode
+      - name: Require GITHUB_TOKEN for live GitHub API check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -z "$GITHUB_TOKEN" ]; then
+            echo "ERROR: GITHUB_TOKEN is empty (refusing to skip live GitHub label verification)."
+            exit 1
+          fi
+      - name: Verify against real GitHub REST API (ephemeral label)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SAGAD_GITHUB_SANDBOX_REPO: ${{ github.repository }}
+        run: |
+          go test -v -count=1 ./packages/core/verify/... -run TestVerifyGitHubLabelLive

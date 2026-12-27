@@ -41,12 +41,13 @@ type Options struct {
 	UndoTool   string
 	ProbeTool  string
 	// Language-agnostic script mode fields.
-	ProbeCmd     string
-	ActCmd       string
-	UndoCmd      string
-	IgnoreFields []string
-	SettleMs     int
-	Timeout      time.Duration
+	ProbeCmd        string
+	ActCmd          string
+	UndoCmd         string
+	ControlProbeCmd string
+	IgnoreFields    []string
+	SettleMs        int
+	Timeout         time.Duration
 }
 
 // Run executes the deterministic fault matrix and returns a Report.

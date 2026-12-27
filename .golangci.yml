@@ -34,6 +34,10 @@ linters:
         linters:
           - gosec
         text: "G204"
+      - path: packages/core/verify/github_live_test\.go
+        linters:
+          - gosec
+        text: "G704"
       - path: packages/core/gateway/tls_test\.go
         linters:
           - gosec

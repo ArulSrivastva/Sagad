@@ -31,6 +31,7 @@ func newVerifyCmd() *cobra.Command {
 		probeCmd         string
 		actCmd           string
 		undoCmd          string
+		controlProbeCmd  string
 		ignoreFieldsRaw  string
 		settleMs         int
 		cmdTimeout       time.Duration
@@ -130,6 +131,7 @@ func newVerifyCmd() *cobra.Command {
 				ProbeCmd:         probeCmd,
 				ActCmd:           actCmd,
 				UndoCmd:          undoCmd,
+				ControlProbeCmd:  controlProbeCmd,
 				IgnoreFields:     ignoreFields,
 				SettleMs:         settleMs,
 				Timeout:          cmdTimeout,
@@ -209,6 +211,7 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&probeCmd, "probe", "", "Read-only state probe command printing JSON or text to stdout (script mode)")
 	cmd.Flags().StringVar(&actCmd, "act", "", "Forward mutation command receiving SAGAD_CALL_KEY and SAGAD_PHASE (script mode)")
 	cmd.Flags().StringVar(&undoCmd, "undo", "", "Undo command receiving SAGAD_CALL_KEY, SAGAD_PHASE, and SAGAD_ACT_STDOUT (script mode)")
+	cmd.Flags().StringVar(&controlProbeCmd, "control-probe", "", "Optional untouched control target probe command asserted equal to S2 after undo (script mode)")
 	cmd.Flags().StringVar(&ignoreFieldsRaw, "ignore-fields", "", "Comma-separated JSON keys to ignore during S0/S1/S2 comparison (script mode)")
 	cmd.Flags().IntVar(&settleMs, "settle-ms", 0, "Wait milliseconds before probing S1/S2 for eventually consistent APIs (script mode)")
 	cmd.Flags().DurationVar(&cmdTimeout, "timeout", 30*time.Second, "Per-command execution timeout (script mode)")

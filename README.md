@@ -57,7 +57,7 @@ Test any undo in Bash, Python, Node, Go, `psql`, or `curl` without running `saga
 sagactl verify --probe ./read.sh --act ./change.sh --undo ./revert.sh --ignore-fields updated_at
 ```
 
-`--act` receives `SAGAD_CALL_KEY` and `SAGAD_PHASE`; `--undo` also receives `SAGAD_ACT_STDOUT`. Verifies `HAPPY_PATH_ROUNDTRIP` (`S0 -> S1 != S0 -> S2 == S0`), `IDEMPOTENT_UNDO_REPEAT`, and `CLIENT_RETRY_DEDUP` (duplicate call with identical `SAGAD_CALL_KEY`). See [`examples/verify-broken-targets/`](examples/verify-broken-targets/) for 6 runnable benchmark targets (`honest` + 5 broken modes).
+`--act` receives `SAGAD_CALL_KEY` and `SAGAD_PHASE`; `--undo` also receives `SAGAD_ACT_STDOUT`. Works for both AI-agent tools and non-agent rollbacks (DB migrations, microservice payments, restore drills, MCP server vetting). See [`examples/verify-broken-targets/`](examples/verify-broken-targets/), [`examples/support-ops-starter/`](examples/support-ops-starter/), and [`examples/audit-postgres-undo/third-party-tools/`](examples/audit-postgres-undo/third-party-tools/).
 
 ---
 

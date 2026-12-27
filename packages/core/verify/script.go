@@ -110,7 +110,15 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 		lastS0 = s0
 		actOut, err := execCmd("act", opts.ActCmd, key, "")
 		if err != nil {
-			return StatusFail, fmt.Sprintf("act command failed: %v", err), s0, ""
+			afterErrDetail := fmt.Sprintf("act command failed: %v", err)
+			if sAfter, _, pErr := probe("probe_after_act_error", key); pErr == nil {
+				if sAfter != s0 {
+					afterErrDetail = fmt.Sprintf("timeout-after-write: state mutated before failure/timeout (S0=%s S_after=%s): %v", s0, sAfter, err)
+				} else {
+					afterErrDetail = fmt.Sprintf("act failed without mutating probed state (S0=%s S_after=%s): %v", s0, sAfter, err)
+				}
+			}
+			return StatusFail, afterErrDetail, s0, ""
 		}
 		lastActStdout = strings.TrimSpace(actOut)
 		waitSettle()
@@ -131,6 +139,23 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 		}
 		if s2 != s0 {
 			return StatusFail, fmt.Sprintf("state not restored after undo: diff=%s", formatStateDiff(s0Val, s2Val, s0, s2)), s0, s2
+		}
+		if opts.ControlProbeCmd != "" {
+			ctrlRaw, cErr := execCmd("control_probe", opts.ControlProbeCmd, key, "")
+			if cErr != nil {
+				return StatusFail, fmt.Sprintf("control probe failed: %v", cErr), s0, s2
+			}
+			sCtrl := strings.TrimSpace(ctrlRaw)
+			var ctrlVal any
+			if json.Unmarshal([]byte(sCtrl), &ctrlVal) == nil {
+				cleaned := stripIgnoredFields(ctrlVal, ignoreSet)
+				canon, _ := json.Marshal(cleaned)
+				sCtrl = string(canon)
+				ctrlVal = cleaned
+			}
+			if s2 != sCtrl {
+				return StatusFail, fmt.Sprintf("post-undo state drifted from untouched control: diff=%s", formatStateDiff(ctrlVal, s2Val, sCtrl, s2)), sCtrl, s2
+			}
 		}
 		return StatusPass, fmt.Sprintf("verified S0=%s -> S1=%s -> S2=%s", s0, s1, s2), s0, s2
 	}))

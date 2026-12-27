@@ -105,3 +105,39 @@ func TestScriptModeFailsWithoutIgnoreFieldsOnVolatileTimestamp(t *testing.T) {
 		t.Fatalf("expected diff to mention updated_at:\n%s", rep.FormatTable())
 	}
 }
+
+func TestScriptModeControlProbeDetectsDrift(t *testing.T) {
+	binName := "verify-target"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(t.TempDir(), binName)
+	srcDir := filepath.Join("..", "..", "..", "examples", "verify-broken-targets", "target")
+	buildCmd := exec.CommandContext(context.Background(), "go", "build", "-o", binPath, srcDir)
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build verify-target failed: %v\n%s", err, string(out))
+	}
+
+	workState := filepath.Join(t.TempDir(), "work.json")
+	ctrlState := filepath.Join(t.TempDir(), "ctrl.json")
+	// Seed control with a different balance so S2 == S0 still fails S2 == S_control.
+	if err := exec.CommandContext(context.Background(), binPath, "-mode=honest", "-state="+ctrlState, "-op=act").Run(); err != nil {
+		t.Fatalf("seed control state: %v", err)
+	}
+	cmdBase := fmt.Sprintf(`%s -mode=honest -state=%s`, binPath, workState)
+	rep, err := Run(context.Background(), Options{
+		Mode:            ModeScript,
+		ProbeCmd:        cmdBase + " -op=probe",
+		ControlProbeCmd: fmt.Sprintf(`%s -mode=honest -state=%s -op=probe`, binPath, ctrlState),
+		ActCmd:          cmdBase + " -op=act",
+		UndoCmd:         cmdBase + " -op=undo",
+		IgnoreFields:    []string{"updated_at"},
+		Timeout:         10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+	if rep.AllPassed || !strings.Contains(rep.FormatTable(), "drifted from untouched control") {
+		t.Fatalf("expected control probe mismatch to FAIL:\n%s", rep.FormatTable())
+	}
+}
