@@ -1,5 +1,9 @@
 #!/usr/bin/env sh
 set -eu
+if [ -z "${SAGAD_TEST_POSTGRES_DSN:-}" ]; then
+  echo "ERROR: SAGAD_TEST_POSTGRES_DSN environment variable is required" >&2
+  exit 1
+fi
 SCHEMA="${PG_AUDIT_SCHEMA:-public}"
 psql "$SAGAD_TEST_POSTGRES_DSN" -Atc "
 SELECT json_build_object(

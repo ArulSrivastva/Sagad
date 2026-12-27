@@ -34,8 +34,8 @@ audit: check-boundary
 
 verify-live:
 	@echo "Running env-gated live sandbox verification tests..."
-	@if [ -z "$$SAGAD_STRIPE_TEST_KEY" ] && [ -z "$$SAGAD_TEST_POSTGRES_DSN" ] && [ -z "$$SAGAD_GITHUB_TEST_TOKEN" ]; then \
-		echo "SKIP: set SAGAD_STRIPE_TEST_KEY, SAGAD_TEST_POSTGRES_DSN, or SAGAD_GITHUB_TEST_TOKEN"; \
+	@if [ -z "$$SAGAD_STRIPE_TEST_KEY" ] && [ -z "$$SAGAD_TEST_POSTGRES_DSN" ] && [ -z "$$GITHUB_TOKEN" ]; then \
+		echo "SKIP: set SAGAD_STRIPE_TEST_KEY, SAGAD_TEST_POSTGRES_DSN, or GITHUB_TOKEN"; \
 		exit 0; \
 	fi
 	go test -v -count=1 ./packages/core/verify/...

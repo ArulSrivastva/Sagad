@@ -5,13 +5,14 @@ on:
     - cron: "0 3 * * *"
   workflow_dispatch:
 
-permissions:
-  contents: read
-  issues: write
+permissions: {}
 
 jobs:
   nightly-canary:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
     services:
       postgres:
         image: postgres:16
@@ -84,13 +85,10 @@ jobs:
           if [ -n "$OPEN_ISSUE" ]; then
             gh issue comment "$OPEN_ISSUE" --repo "${GITHUB_REPOSITORY}" --body "Nightly Drift Canary failed again at $(date -u +%Y-%m-%dT%H:%M:%SZ): ${RUN_URL}"
           else
+            BODY="$(printf 'The nightly Sagad undo drift canary detected a regression or live API drift.\n\nInspect logs and leftovers report at: %s\n\nExisting open issues with label undo-drift-alert are updated instead of creating duplicates.' "${RUN_URL}")"
             gh issue create \
               --repo "${GITHUB_REPOSITORY}" \
               --title "Nightly Undo Drift Canary Failed" \
               --label "undo-drift-alert" \
-              --body "The nightly Sagad undo drift canary detected a regression or live API drift.
-
-Inspect logs and leftovers report at: ${RUN_URL}
-
-Existing open issues with label \`undo-drift-alert\` are updated instead of creating duplicates."
+              --body "${BODY}"
           fi

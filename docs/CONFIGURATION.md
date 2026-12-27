@@ -199,8 +199,9 @@ PYTHONPATH=sdks/python/src \
   python examples/quickstart/agent/main.py
 
 export SAGAD_OPERATOR_TOKEN=quickstart-operator-token
+export SAGAD_AUDIT_KEY="demo-audit-signing-key-32-bytes-minimum!!"
 ./bin/sagactl diff run_quickstart_001
-./bin/sagactl reject run_quickstart_001 4 --operator ops_alice --reason "prompt_injection_detected"
+./bin/sagactl reject run_quickstart_001 4 --reason "prompt_injection_detected"
 ./bin/sagactl rollback run_quickstart_001
 ./bin/sagactl audit verify run_quickstart_001 --admin-addr 127.0.0.1:9090 --signing-key-env SAGAD_AUDIT_KEY
 ```
@@ -244,8 +245,13 @@ with client.run() as run:
 ## Multi-API Verification Suites & Live Sandbox
 
 ```bash
+# Requires target secrets/mock URLs depending on suite entries (e.g., SAGAD_STRIPE_TEST_KEY,
+# GITHUB_TOKEN, LINEAR_API_KEY, SLACK_BOT_TOKEN, SAGAD_GITHUB_MOCK_URL, etc.)
 sagactl verify --suite examples/verify-suite/suite.yaml --report-out verify-report.md
-make verify-live  # runs env-gated tests when SAGAD_STRIPE_TEST_KEY / SAGAD_TEST_POSTGRES_DSN / SAGAD_GITHUB_TEST_TOKEN are set
+
+# Env-gated live tests: set SAGAD_STRIPE_TEST_KEY, SAGAD_TEST_POSTGRES_DSN,
+# and/or GITHUB_TOKEN + SAGAD_GITHUB_SANDBOX_REPO
+make verify-live
 ```
 
 ---

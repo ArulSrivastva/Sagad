@@ -23,28 +23,38 @@ go install github.com/ArulSrivastva/Sagad/cmd/sagactl@latest
 sagactl demo
 ```
 
-Real captured output (embedded SQLite ledger + strict in-process Stripe simulator, ~380ms total):
+Real captured output (embedded SQLite ledger + strict in-process Stripe simulator):
 
 ```text
-[1/2] Testing broken undo (target silently ignores reversal)...
+Sagad Zero-Setup Demo (embedded SQLite ledger + strict in-process Stripe simulator)
+
+[1/2] Testing lying no-op undo (target returns 200 OK without restoring balance)...
+Sagad Fault Verification Report: demo.stripe.customer_balance.credit (mode=manifest)
 PHASE                            STATUS     TIME  DETAIL
-HAPPY_PATH_ROUNDTRIP             FAIL       53ms  expected COMPENSATED, got PARTIALLY_COMPENSATED (dlq=1)
-CLIENT_RETRY_DEDUP               PASS       46ms  single forward step_seq=1 rolled back cleanly
-MID_FORWARD_TIMEOUT_UNKNOWN      PASS       37ms  dropped response entered UNKNOWN and failed safe (PARTIALLY_COMPENSATED, dlq=1)
+HAPPY_PATH_ROUNDTRIP             FAIL       95ms  target state NOT restored after undo (silent leak): S0={"prior_balance":0} S1={"prior_balance":-4500} S2={"prior_balance":-4500}
+CLIENT_RETRY_DEDUP               FAIL       92ms  dedup rollback leaked state: S0={"prior_balance":-4500} S2={"prior_balance":-9000}
+MID_FORWARD_TIMEOUT_UNKNOWN      PASS       68ms  dropped response entered UNKNOWN and failed safe (PARTIALLY_COMPENSATED, dlq=1, S2={"prior_balance":-13500})
 CONCURRENT_DRIFT_CAS             SKIP        0ms  no --drift-hook supplied for external state mutation
-MID_COMPENSATE_CRASH_RECOVERY    PASS       49ms  compensation crash handled safely (status=PARTIALLY_COMPENSATED, dlq=1)
-GUARD_OR_GATE_BOUNDARY           PASS        0ms  reversibilityGuard validated (onViolation=route_dlq, condition="current.invoice_finalized != true")
-Summary: 4 passed, 1 failed, 1 skipped (185ms)
+MID_COMPENSATE_CRASH_RECOVERY    PASS       84ms  compensation crash handled safely (status=COMPENSATED, dlq=0)
+GUARD_OR_GATE_BOUNDARY           PASS        0ms  reversibilityGuard triggered on violation (onViolation=route_dlq, condition="current.invoice_finalized != true")
+Summary: 3 passed, 2 failed, 0 unverified, 1 skipped (339ms)
+
+Leftovers Report: demo.stripe.customer_balance.credit (reason=RESIDUAL_STATE_AFTER_UNDO)
+  What was undone:
+    - (none confirmed)
+  What is left over:
+    - Residual $.prior_balance: expected 0, still -4500
 
 [2/2] Testing fixed idempotent undo (all 6 fault phases)...
+Sagad Fault Verification Report: demo.stripe.customer_balance.credit (mode=manifest)
 PHASE                            STATUS     TIME  DETAIL
-HAPPY_PATH_ROUNDTRIP             PASS       56ms  forward committed and rollback restored state (COMPENSATED)
-CLIENT_RETRY_DEDUP               PASS       47ms  single forward step_seq=1 rolled back cleanly
-MID_FORWARD_TIMEOUT_UNKNOWN      PASS       40ms  dropped response entered UNKNOWN and failed safe (PARTIALLY_COMPENSATED, dlq=1)
+HAPPY_PATH_ROUNDTRIP             PASS       87ms  verified S0={"prior_balance":0} -> S1={"prior_balance":-4500} -> S2={"prior_balance":0} (COMPENSATED)
+CLIENT_RETRY_DEDUP               PASS       85ms  retry deduped (step_seq=1, S1==S1_retry={"prior_balance":-4500}, restored S2={"prior_balance":0})
+MID_FORWARD_TIMEOUT_UNKNOWN      PASS       64ms  dropped response entered UNKNOWN and failed safe (PARTIALLY_COMPENSATED, dlq=1, S2={"prior_balance":-4500})
 CONCURRENT_DRIFT_CAS             SKIP        0ms  no --drift-hook supplied for external state mutation
-MID_COMPENSATE_CRASH_RECOVERY    PASS       51ms  compensation crash handled safely (status=COMPENSATED, dlq=0)
-GUARD_OR_GATE_BOUNDARY           PASS        0ms  reversibilityGuard validated (onViolation=route_dlq, condition="current.invoice_finalized != true")
-Summary: 5 passed, 0 failed, 1 skipped (194ms)
+MID_COMPENSATE_CRASH_RECOVERY    PASS       81ms  compensation crash handled safely (status=COMPENSATED, dlq=0)
+GUARD_OR_GATE_BOUNDARY           PASS        0ms  reversibilityGuard triggered on violation (onViolation=route_dlq, condition="current.invoice_finalized != true")
+Summary: 5 passed, 0 failed, 0 unverified, 1 skipped (317ms)
 ```
 
 ---
@@ -70,6 +80,9 @@ from sagad import UndoContext, undoable
 
 @undoable(revert=revoke_credit, probe=get_balance, on_leftover="Adjust invoice manually")
 def grant_credit(customer_id: str, amount: int): ...
+
+with UndoContext("billing"):
+    grant_credit("cus_123", 4500)  # rolls back automatically if a later step raises
 ```
 
 Or observe live HTTP/MCP traffic non-blockingly first in **Watch-Only Shadow Mode** to find which write endpoints lack verified undo:
@@ -117,7 +130,7 @@ For standalone upstream MCP servers without OCS YAML, pass `mcp-url`, `action-to
 | `CONCURRENT_AGENT_SURVIVAL` | `--concurrent-act`: Interleaves Agent B writes to catch blind `S0` snapshot overwrites. |
 | `MIDFLIGHT_PERMISSION_REVOKE` | `--torture`: Injects HTTP 401/403 (`SAGAD_SIMULATE_REVOKE_AUTH=1`) to catch silent swallows vs `UNDO_PERMISSION_DENIED` + Leftovers Report. |
 
-Exit codes: `0` (all applicable phases passed), `2` (safety invariant failed + optional `--leftovers-out`), `1` (CLI/config/transport error). Use `--suite examples/verify-suite/suite.yaml --report-out report.md` to benchmark multiple APIs in one run. Verified nightly/manually against real `postgres:16`, Stripe Sandbox, and GitHub REST API via [`sandbox-verify.yml`](.github/workflows/sandbox-verify.yml) and [`nightly-verify.yml`](.github/workflows/nightly-verify.yml).
+Exit codes: `0` (all applicable phases passed), `2` (safety invariant failed + optional `--leftovers-out`), `1` (CLI/config/transport error). Use `--suite examples/verify-suite/suite.yaml --report-out report.md` (with target credentials/mock URLs configured; see [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)) to benchmark multiple APIs in one run. Verified nightly/manually against real `postgres:16`, Stripe Sandbox, and GitHub REST API via [`sandbox-verify.yml`](.github/workflows/sandbox-verify.yml) and [`nightly-verify.yml`](.github/workflows/nightly-verify.yml).
 
 ---
 

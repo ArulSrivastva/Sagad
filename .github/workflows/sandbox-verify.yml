@@ -5,13 +5,14 @@ on:
   schedule:
     - cron: "0 3 * * *"
 
-permissions:
-  contents: read
-  issues: write
+permissions: {}
 
 jobs:
   sandbox-verify:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
     services:
       postgres:
         image: postgres:16

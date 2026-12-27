@@ -13,7 +13,7 @@ flowchart TB
     subgraph Daemon["sagad daemon"]
         Gateway["sagad-gateway\n(:8080 MCP HTTP | :9090 Admin gRPC)"]
         Policy["policy-engine\n(Deterministic YAML/OCS Evaluator)"]
-        Coord["saga-coord\n(14-State FSM)"]
+        Coord["saga-coord\n(15-State FSM)"]
         Runner["comp-runner\n(SSRF-Hardened HTTP & Parameterized PG)"]
         Outbox["outbox-worker\n(Delayed Recall Poller)"]
         Gate["gate-svc\n(Durable Pauses + HMAC Webhooks)"]
@@ -36,9 +36,9 @@ flowchart TB
 
 ## Step Finite-State Machine
 
-Every step moves strictly along the deterministic 14-state transition table implemented in `packages/core/saga`:
+Every step moves strictly along the deterministic 15-state transition table implemented in `packages/core/saga`:
 
-- **Non-terminal states:** `PENDING`, `PRE_SNAPSHOT`, `AWAITING_GATE`, `OUTBOX_HELD`, `EXECUTING`, `COMMITTED`, `FAILED`, `COMPENSATING`.
+- **Non-terminal states:** `PENDING`, `PRE_SNAPSHOT`, `AWAITING_GATE`, `OUTBOX_HELD`, `EXECUTING`, `UNKNOWN`, `COMMITTED`, `FAILED`, `COMPENSATING`.
 - **Terminal states:** `DENIED`, `REJECTED`, `CANCELLED_IN_OUTBOX`, `COMPENSATED`, `COMPENSATION_SKIPPED`, `COMPENSATION_FAILED_DLQ`.
 
 ## Transactional & Audit Integrity

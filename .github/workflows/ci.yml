@@ -5,9 +5,14 @@ on:
     branches: [master, main]
   pull_request:
 
+permissions: {}
+
 jobs:
   lint-and-boundary:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,6 +42,8 @@ jobs:
 
   test-unit-race:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     services:
       postgres:
         image: postgres:16
@@ -67,6 +74,8 @@ jobs:
 
   test-python-sdk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -79,6 +88,8 @@ jobs:
 
   test-verify-harness:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     services:
       postgres:
         image: postgres:16
@@ -133,6 +144,8 @@ jobs:
 
   test-quickstart-e2e:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     services:
       postgres:
         image: postgres:16

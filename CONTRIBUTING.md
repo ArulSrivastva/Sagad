@@ -17,7 +17,7 @@ Thank you for contributing to Sagad.
 
 ## Prerequisites
 
-- Go 1.26+
+- Go 1.26+ (Docker / Linux CI recommended for `-race` verification)
 - Python 3.10+ (for `sdks/python` tests)
 - Optional: Docker (for running PostgreSQL 16 integration tests locally; CI runs them automatically)
 
@@ -38,6 +38,7 @@ go test -race -count=1 -p=1 -cover ./...
 go test -race -count=1 -v ./tests/chaos/...
 PYTHONPATH=sdks/python/src python -m unittest discover -s sdks/python/tests -v
 make check-boundary
+make audit   # Linux/macOS (requires deadcode, govulncheck, golangci-lint)
 ```
 
 ## Pull Request & Commit Conventions

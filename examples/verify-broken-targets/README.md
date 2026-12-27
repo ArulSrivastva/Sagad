@@ -19,6 +19,8 @@ See [`CONTRIBUTING_TARGETS.md`](CONTRIBUTING_TARGETS.md) to contribute new real-
 
 ## Quick Run (Any OS)
 
+Run inside Bash/sh (`cmd.exe` users on Windows should replace `/tmp/verify-target` with `%TEMP%\verify-target.exe` and `-state=%TEMP%\s1.json`). Use fresh `-state` file paths between repeated runs of broken targets (`02`..`10`).
+
 ```bash
 go build -o /tmp/verify-target ./examples/verify-broken-targets/target
 
