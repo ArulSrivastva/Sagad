@@ -99,7 +99,7 @@ sagactl watch report --db sagad-watch.db --since 7d
 ## Add to GitHub Actions in 5 Lines
 
 ```yaml
-- uses: ArulSrivastva/Sagad@v0.3.0
+- uses: ArulSrivastva/Sagad@v0.3.1
   with:
     manifests: compensators/
     verify-manifest: compensators/stripe/customer_balance_credit.yaml

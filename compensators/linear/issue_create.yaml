@@ -7,6 +7,7 @@ metadata:
 spec:
   driver: http
   reversibility: reversible
+  credentialRef: secret://linear/api_key
   inputSchema:
     type: object
     required: [team_id, title]
@@ -20,17 +21,19 @@ spec:
     method: POST
     url: "https://api.linear.app/graphql"
     headers:
-      Authorization: "{{ .secret.LINEAR_API_KEY }}"
+      Authorization: "{{ .secret.value }}"
       Content-Type: "application/json"
-    bodyTemplate: '{"query":"query($id:String!){issue(id:$id){id state{name}}}","variables":{"id":"{{ .forward.issue_id }}"}}'
+    bodyTemplate: '{"query":"query($id:String!){issue(id:$id){id archivedAt state{name}}}","variables":{"id":"{{ .forward.issue_id }}"}}'
     extract:
+      id: "$.data.issue.id"
+      archived_at: "$.data.issue.archivedAt"
       state: "$.data.issue.state.name"
   forward:
     timeoutMs: 10000
     method: POST
     url: "https://api.linear.app/graphql"
     headers:
-      Authorization: "{{ .secret.LINEAR_API_KEY }}"
+      Authorization: "{{ .secret.value }}"
       Content-Type: "application/json"
     bodyTemplate: '{"query":"mutation($input:IssueCreateInput!){issueCreate(input:$input){success issue{id title}}}","variables":{"input":{"teamId":"{{ .input.team_id }}","title":"{{ .input.title }}"}}}'
     extract:
@@ -40,12 +43,12 @@ spec:
     method: POST
     url: "https://api.linear.app/graphql"
     headers:
-      Authorization: "{{ .secret.LINEAR_API_KEY }}"
+      Authorization: "{{ .secret.value }}"
       Content-Type: "application/json"
     bodyTemplate: '{"query":"mutation($id:String!){issueArchive(id:$id){success}}","variables":{"id":"{{ .forward.issue_id }}"}}'
   driftCheck:
     mode: strict_cas
-    expression: "current.state == forward.state"
+    expression: "current.id == forward.issue_id"
   audit:
     redactFields:
       - "$.headers.Authorization"

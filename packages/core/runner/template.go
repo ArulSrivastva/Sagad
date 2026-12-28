@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 	"text/template"
 )
@@ -96,17 +97,59 @@ func ExtractDotPath(data map[string]any, path string) (any, error) {
 	parts := strings.Split(trimmed, ".")
 	var curr any = data
 	for _, part := range parts {
-		obj, ok := curr.(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("runner: path %q traversed non-object at %q", path, part)
+		keyPart, indices, parseErr := parsePathSegment(part)
+		if parseErr != nil {
+			return nil, fmt.Errorf("runner: path %q: %w", path, parseErr)
 		}
-		next, ok := obj[part]
-		if !ok {
-			return nil, fmt.Errorf("runner: path %q missing key %q", path, part)
+		if keyPart != "" {
+			obj, ok := curr.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("runner: path %q traversed non-object at %q", path, keyPart)
+			}
+			next, ok := obj[keyPart]
+			if !ok {
+				return nil, fmt.Errorf("runner: path %q missing key %q", path, keyPart)
+			}
+			curr = next
 		}
-		curr = next
+		for _, idx := range indices {
+			arr, ok := curr.([]any)
+			if !ok {
+				return nil, fmt.Errorf("runner: path %q indexed non-array at %q", path, part)
+			}
+			if idx < 0 || idx >= len(arr) {
+				return nil, fmt.Errorf("runner: path %q index %d out of bounds (len=%d)", path, idx, len(arr))
+			}
+			curr = arr[idx]
+		}
 	}
 	return curr, nil
+}
+
+func parsePathSegment(seg string) (string, []int, error) {
+	brIdx := strings.IndexByte(seg, '[')
+	if brIdx < 0 {
+		return seg, nil, nil
+	}
+	keyPart := seg[:brIdx]
+	rest := seg[brIdx:]
+	var indices []int
+	for len(rest) > 0 {
+		if !strings.HasPrefix(rest, "[") {
+			return "", nil, fmt.Errorf("invalid bracket syntax in %q", seg)
+		}
+		end := strings.IndexByte(rest, ']')
+		if end <= 1 {
+			return "", nil, fmt.Errorf("invalid index in %q", seg)
+		}
+		idx, err := strconv.Atoi(rest[1:end])
+		if err != nil || idx < 0 {
+			return "", nil, fmt.Errorf("invalid array index in %q", seg)
+		}
+		indices = append(indices, idx)
+		rest = rest[end+1:]
+	}
+	return keyPart, indices, nil
 }
 
 func nonNilMap(m map[string]any) map[string]any {

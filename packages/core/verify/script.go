@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -628,7 +630,29 @@ func findClobberedAgentBFields(s0Val, s1Val, sABVal, sAfterVal any) []leftovers.
 		return nil
 	}
 	var out []leftovers.ResidualItem
-	for k, abVal := range mAB {
+	walkClobberedAgentBFields("$", m0, m1, mAB, mAfter, &out)
+	return out
+}
+
+func walkClobberedAgentBFields(prefix string, m0, m1, mAB, mAfter map[string]any, out *[]leftovers.ResidualItem) {
+	keys := make([]string, 0, len(mAB))
+	for k := range mAB {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	for _, k := range keys {
+		abVal := mAB[k]
+		childPath := prefix + "." + k
+		c0, ok0 := m0[k].(map[string]any)
+		c1, ok1 := m1[k].(map[string]any)
+		cAB, okAB := abVal.(map[string]any)
+		cAfter, okAfter := mAfter[k].(map[string]any)
+		if ok0 && ok1 && okAB && okAfter {
+			walkClobberedAgentBFields(childPath, c0, c1, cAB, cAfter, out)
+			continue
+		}
+
 		s1v := formatCanonicalScalar(m1[k])
 		sABv := formatCanonicalScalar(abVal)
 		if sABv == s1v {
@@ -636,16 +660,85 @@ func findClobberedAgentBFields(s0Val, s1Val, sABVal, sAfterVal any) []leftovers.
 		}
 		s0v := formatCanonicalScalar(m0[k])
 		sAfterv := formatCanonicalScalar(mAfter[k])
+
 		// If Agent A did not touch this field (m1[k] == m0[k]), Agent A's undo MUST keep mAB[k].
-		if s1v == s0v && sAfterv != sABv {
-			out = append(out, leftovers.ResidualItem{
-				Path: "$." + k,
+		if s1v == s0v {
+			if sAfterv != sABv {
+				*out = append(*out, leftovers.ResidualItem{
+					Path: childPath,
+					Want: sABv,
+					Got:  sAfterv,
+				})
+			}
+			continue
+		}
+
+		// Shared field modified by BOTH Agent A (S1 != S0) and Agent B (S_ab != S1).
+		r0, okR0 := parseExactRat(m0[k])
+		r1, okR1 := parseExactRat(m1[k])
+		rAB, okRAB := parseExactRat(abVal)
+		if okR0 && okR1 && okRAB {
+			// Assert S_final[k] == S0[k] + (S_ab[k] - S1[k]) using exact math/big.Rat arithmetic.
+			dB := new(big.Rat).Sub(rAB, r1)
+			wantRat := new(big.Rat).Add(r0, dB)
+			rAfter, okRAfter := parseExactRat(mAfter[k])
+			if !okRAfter || rAfter.Cmp(wantRat) != 0 {
+				*out = append(*out, leftovers.ResidualItem{
+					Path: childPath,
+					Want: formatExactRat(wantRat, m0[k], m1[k], abVal),
+					Got:  sAfterv,
+				})
+			}
+			continue
+		}
+
+		// Non-numeric shared field: fail if Agent A's undo silently reverted to S0[k], erasing Agent B's edit.
+		if sAfterv == s0v && sABv != s0v {
+			*out = append(*out, leftovers.ResidualItem{
+				Path: childPath,
 				Want: sABv,
 				Got:  sAfterv,
 			})
 		}
 	}
-	return out
+}
+
+func parseExactRat(v any) (*big.Rat, bool) {
+	n, ok := v.(json.Number)
+	if !ok {
+		return nil, false
+	}
+	r, ok := new(big.Rat).SetString(strings.TrimSpace(n.String()))
+	return r, ok
+}
+
+func formatExactRat(r *big.Rat, samples ...any) string {
+	if r.IsInt() {
+		return r.Num().String()
+	}
+	maxScale := 0
+	for _, s := range samples {
+		n, ok := s.(json.Number)
+		if !ok {
+			continue
+		}
+		str := n.String()
+		if dot := strings.IndexByte(str, '.'); dot >= 0 {
+			frac := strings.TrimRight(str[dot+1:], "0")
+			if len(frac) > maxScale {
+				maxScale = len(frac)
+			}
+		}
+	}
+	prec := maxScale
+	if prec < 6 {
+		prec = 6
+	}
+	formatted := r.FloatString(prec)
+	if strings.Contains(formatted, ".") {
+		formatted = strings.TrimRight(strings.TrimRight(formatted, "0"), ".")
+	}
+	return formatted
 }
 
 func newCallKey() string {

@@ -86,6 +86,17 @@ func TestTemplateAndDotPath(t *testing.T) {
 	if err != nil || val != 42 {
 		t.Fatalf("ExtractDotPath got (%v, %v), want (42, nil)", val, err)
 	}
+	arrVal, err := runner.ExtractDotPath(map[string]any{
+		"messages": []any{
+			map[string]any{"ts": "1700000000.000100"},
+		},
+	}, "$.messages[0].ts")
+	if err != nil || arrVal != "1700000000.000100" {
+		t.Fatalf("ExtractDotPath array got (%v, %v), want ts", arrVal, err)
+	}
+	if _, err := runner.ExtractDotPath(map[string]any{"messages": []any{}}, "$.messages[0].ts"); err == nil {
+		t.Fatal("expected out-of-bounds error for empty array")
+	}
 }
 
 func TestSSRFBlockedByDefault(t *testing.T) {

@@ -281,7 +281,7 @@ func (e *Executor) ExecuteToolCall(ctx context.Context, req CallRequest) (*CallR
 	// Execute preflight snapshot when manifest declares a pre-forward preflight.
 	// Post-forward transaction-scoped probes (referencing .forward.) run during
 	// compensation / reconciliation instead of before forward output exists.
-	if manifest.Spec.Preflight != nil && !preflightNeedsForwardOutput(manifest.Spec.Preflight) {
+	if manifest.Spec.Preflight != nil && !ocs.PreflightNeedsForwardOutput(manifest.Spec.Preflight) {
 		if err := e.coord.TransitionStep(ctx, req.RunID, stepSeq, saga.StatePreSnapshot, nil); err != nil {
 			return nil, err
 		}
@@ -476,66 +476,7 @@ func numericField(m map[string]any, key string) (float64, bool) {
 	}
 }
 
-func preflightNeedsForwardOutput(op *ocs.Operation) bool {
-	return len(referencedForwardKeys(op)) > 0
-}
-
-func referencedForwardKeys(op *ocs.Operation) []string {
-	if op == nil {
-		return nil
-	}
-	sources := []string{op.URL, op.BodyTemplate}
-	sources = append(sources, op.Params...)
-	for _, v := range op.Headers {
-		sources = append(sources, v)
-	}
-	seen := make(map[string]bool)
-	var keys []string
-	for _, src := range sources {
-		rest := src
-		for {
-			idx := strings.Index(rest, ".forward.")
-			if idx < 0 {
-				break
-			}
-			rest = rest[idx+len(".forward."):]
-			end := 0
-			for end < len(rest) {
-				c := rest[end]
-				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
-					end++
-					continue
-				}
-				break
-			}
-			if end > 0 {
-				k := rest[:end]
-				if !seen[k] {
-					seen[k] = true
-					keys = append(keys, k)
-				}
-				rest = rest[end:]
-			}
-		}
-	}
-	return keys
-}
-
-func hasRequiredForwardKeys(op *ocs.Operation, fwd map[string]any) bool {
-	if len(fwd) == 0 {
-		return false
-	}
-	for _, k := range referencedForwardKeys(op) {
-		v, ok := fwd[k]
-		if !ok || v == nil {
-			return false
-		}
-		if s, isStr := v.(string); isStr && s == "" {
-			return false
-		}
-	}
-	return true
-}
+// Pre-forward probes vs transaction-scoped probes are distinguished via ocs.PreflightNeedsForwardOutput.
 
 func (e *Executor) executeApprovedStep(ctx context.Context, runID string, stepSeq int, _, _ string) error {
 	var step *ledger.Step
@@ -572,7 +513,7 @@ func (e *Executor) executeApprovedStep(ctx context.Context, runID string, stepSe
 		},
 	}
 	// Re-verify pre-snapshot before executing an approved step to catch drift while gated.
-	if manifest.Spec.Preflight != nil && !preflightNeedsForwardOutput(manifest.Spec.Preflight) && len(pre) > 0 {
+	if manifest.Spec.Preflight != nil && !ocs.PreflightNeedsForwardOutput(manifest.Spec.Preflight) && len(pre) > 0 {
 		currPre, preErr := e.runner.RunPreflight(ctx, manifest, tc)
 		if preErr != nil {
 			driftPayload, _ := json.Marshal(map[string]any{
@@ -710,7 +651,7 @@ func (e *Executor) ReconcileUnknownStep(ctx context.Context, runID string, stepS
 	_ = json.Unmarshal(step.OutputJSON, &fwd)
 
 	// Post-forward probes require all referenced .forward.<key> fields to be present.
-	if preflightNeedsForwardOutput(manifest.Spec.Preflight) && !hasRequiredForwardKeys(manifest.Spec.Preflight, fwd) {
+	if ocs.PreflightNeedsForwardOutput(manifest.Spec.Preflight) && !ocs.HasRequiredForwardKeys(manifest.Spec.Preflight, fwd) {
 		return saga.StateCompensationFailedDLQ, e.routeUnknownToDLQ(ctx, step, "unknown step lacks forward identifier for reconciliation")
 	}
 
@@ -731,7 +672,7 @@ func (e *Executor) ReconcileUnknownStep(ctx context.Context, runID string, stepS
 	if probeErr != nil {
 		// Only an explicit HTTP 404 from a transaction-scoped lookup proves non-existence.
 		// Never treat template, network, or generic errors as proof of non-dispatch.
-		if preflightNeedsForwardOutput(manifest.Spec.Preflight) && strings.Contains(probeErr.Error(), "http 404 ") {
+		if ocs.PreflightNeedsForwardOutput(manifest.Spec.Preflight) && strings.Contains(probeErr.Error(), "http 404 ") {
 			errBytes, _ := json.Marshal(map[string]any{
 				"reconciled":            true,
 				"proven_non_dispatched": true,
@@ -767,7 +708,7 @@ func (e *Executor) ReconcileUnknownStep(ctx context.Context, runID string, stepS
 	}
 
 	// Otherwise, if a transaction-scoped probe succeeded, the effect exists on the target.
-	if preflightNeedsForwardOutput(manifest.Spec.Preflight) && len(probeRes.Extracted) > 0 {
+	if ocs.PreflightNeedsForwardOutput(manifest.Spec.Preflight) && len(probeRes.Extracted) > 0 {
 		merged := make(map[string]any, len(fwd)+len(probeRes.Extracted))
 		for k, v := range fwd {
 			merged[k] = v

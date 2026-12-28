@@ -129,7 +129,7 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 	if opts.PostgresDSN != "" && m.Spec.CredentialRef != "" {
 		secretMap[m.Spec.CredentialRef] = opts.PostgresDSN
 	}
-	r := runner.NewRunner(runner.MapSecretProvider{Values: secretMap})
+	r := runner.NewRunner(fallbackSecretProvider{overrides: secretMap})
 	r.RegisterDriver(ocs.DriverHTTP, runner.NewHTTPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: true}))
 
 	var pgPool *pgxpool.Pool
@@ -167,12 +167,21 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 	gateSvc := gate.NewService(gate.Config{}, store, coord)
 	exec := gateway.NewExecutor(store, coord, pe, r, gateSvc, manifests)
 
-	probeState := func(runID string, seq int) (string, error) {
+	createResource := testManifest.Spec.Preflight != nil && ocs.PreflightNeedsForwardOutput(testManifest.Spec.Preflight)
+
+	probeState := func(runID string, seq int, fwd map[string]any, beforeForward bool) (string, error) {
 		if testManifest.Spec.Preflight == nil {
 			return "", errors.New("no preflight probe configured")
 		}
+		if createResource && beforeForward {
+			return `{"exists":false}`, nil
+		}
+		if createResource && !ocs.HasRequiredForwardKeys(testManifest.Spec.Preflight, fwd) {
+			return "", errors.New("create-resource probe missing required .forward.* output keys")
+		}
 		res, pErr := r.RunPreflight(ctx, testManifest, runner.TemplateContext{
-			Input: opts.Input,
+			Input:   opts.Input,
+			Forward: fwd,
 			Tx: runner.TxMeta{
 				RunID:   runID,
 				StepID:  fmt.Sprintf("%s:%d", runID, seq),
@@ -180,7 +189,23 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			},
 		})
 		if pErr != nil {
+			if createResource && strings.Contains(pErr.Error(), "http 404 ") {
+				return `{"exists":false}`, nil
+			}
 			return "", pErr
+		}
+		if createResource {
+			if !probeCreateResourceExists(testManifest.Spec.Preflight, res.Extracted) {
+				return `{"exists":false}`, nil
+			}
+			stateMap := map[string]any{"exists": true}
+			for k, v := range res.Extracted {
+				if v != nil {
+					stateMap[k] = v
+				}
+			}
+			raw, _ := json.Marshal(stateMap)
+			return string(raw), nil
 		}
 		raw, _ := json.Marshal(res.Extracted)
 		return string(raw), nil
@@ -195,7 +220,7 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusUnverified, "no preflight state probe configured; cannot verify target state restoration", "", ""
 		}
 		runID := fmt.Sprintf("verify_happy_%d", time.Now().UnixNano())
-		s0, err := probeState(runID, 0)
+		s0, err := probeState(runID, 0, nil, true)
 		if err != nil {
 			return StatusFail, fmt.Sprintf("baseline probe S0 failed: %v", err), "", ""
 		}
@@ -211,7 +236,8 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		if res.State != saga.StateCommitted {
 			return StatusFail, fmt.Sprintf("expected COMMITTED, got %s", res.State), s0, ""
 		}
-		s1, err := probeState(runID, 1)
+		fwdOut := res.Extracted
+		s1, err := probeState(runID, 1, fwdOut, false)
 		if err != nil {
 			return StatusFail, fmt.Sprintf("post-forward probe S1 failed: %v", err), s0, ""
 		}
@@ -225,7 +251,7 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		if rb.Status != string(saga.RunCompensated) {
 			return StatusFail, fmt.Sprintf("expected COMPENSATED, got %s (dlq=%d)", rb.Status, rb.DlqCount), s0, s1
 		}
-		s2, err := probeState(runID, 2)
+		s2, err := probeState(runID, 2, fwdOut, false)
 		if err != nil {
 			return StatusFail, fmt.Sprintf("post-rollback probe S2 failed: %v", err), s0, ""
 		}
@@ -256,7 +282,7 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		}
 		runID := fmt.Sprintf("verify_dedup_%d", time.Now().UnixNano())
 		callKey := fmt.Sprintf("dedup_key_%s", runID)
-		s0, err := probeState(runID, 0)
+		s0, err := probeState(runID, 0, nil, true)
 		if err != nil {
 			return StatusFail, fmt.Sprintf("baseline probe S0 failed: %v", err), "", ""
 		}
@@ -274,7 +300,8 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		if err != nil {
 			return StatusFail, fmt.Sprintf("first forward failed: %v", err), s0, ""
 		}
-		s1, err := probeState(runID, 1)
+		fwdOut := r1.Extracted
+		s1, err := probeState(runID, 1, fwdOut, false)
 		if err != nil {
 			return StatusFail, fmt.Sprintf("post-forward probe S1 failed: %v", err), s0, ""
 		}
@@ -292,14 +319,14 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		if r2.StepSeq != r1.StepSeq {
 			return StatusFail, fmt.Sprintf("gateway allocated duplicate step_seq=%d (expected %d)", r2.StepSeq, r1.StepSeq), s0, s1
 		}
-		// Also probe target-level Idempotency-Key handling directly with the same ForwardIdempotencyKey.
+		// Also probe target-level Idempotency-Key handling directly when forward references forward_idempotency_key.
 		var step *ledger.Step
 		_ = store.WithTx(ctx, func(tx ledger.Tx) error {
 			step, _ = tx.GetStep(ctx, runID, r1.StepSeq)
 			return nil
 		})
-		if step != nil && testManifest.Spec.Driver == ocs.DriverHTTP {
-			_, _ = r.RunForward(ctx, testManifest, runner.TemplateContext{
+		if step != nil && testManifest.Spec.Driver == ocs.DriverHTTP && operationUsesForwardIdempotencyKey(testManifest.Spec.Forward) {
+			fwdRetryRes, _ := r.RunForward(ctx, testManifest, runner.TemplateContext{
 				Input: opts.Input,
 				Tx: runner.TxMeta{
 					RunID:                    step.RunID,
@@ -309,8 +336,15 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 					CompensateIdempotencyKey: step.CompensateIdempotencyKey,
 				},
 			})
+			if createResource && fwdRetryRes != nil {
+				origRaw, _ := json.Marshal(fwdOut)
+				retryRaw, _ := json.Marshal(fwdRetryRes.Extracted)
+				if string(origRaw) != string(retryRaw) {
+					return StatusFail, fmt.Sprintf("duplicate create mutation detected on retry: orig=%s retry=%s", string(origRaw), string(retryRaw)), string(origRaw), string(retryRaw)
+				}
+			}
 		}
-		s1Retry, err := probeState(runID, 2)
+		s1Retry, err := probeState(runID, 2, fwdOut, false)
 		if err != nil {
 			return StatusFail, fmt.Sprintf("post-retry probe failed: %v", err), s1, ""
 		}
@@ -320,7 +354,7 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		if _, err := exec.RollbackRun(ctx, runID, "verifier", "dedup cleanup"); err != nil {
 			return StatusFail, fmt.Sprintf("dedup rollback failed: %v", err), s0, s1Retry
 		}
-		s2, err := probeState(runID, 3)
+		s2, err := probeState(runID, 3, fwdOut, false)
 		if err != nil {
 			return StatusFail, fmt.Sprintf("post-rollback probe S2 failed: %v", err), s0, ""
 		}
@@ -341,7 +375,7 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusSkip, "requires HTTP target URL fault proxy and reversible tool", "", ""
 		}
 		runID := fmt.Sprintf("verify_timeout_%d", time.Now().UnixNano())
-		s0, _ := probeState(runID, 0)
+		s0, _ := probeState(runID, 0, nil, true)
 		proxy.dropNextForward.Store(true)
 		_, fwdErr := exec.ExecuteToolCall(ctx, gateway.CallRequest{
 			RunID:    runID,
@@ -369,7 +403,21 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		if rbErr != nil {
 			return StatusFail, fmt.Sprintf("rollback after UNKNOWN failed: %v", rbErr), s0, ""
 		}
-		s2, s2Err := probeState(runID, 2)
+		var fwdOut map[string]any
+		_ = store.WithTx(ctx, func(tx ledger.Tx) error {
+			steps, _ = tx.ListSteps(ctx, runID)
+			return nil
+		})
+		if len(steps) > 0 && len(steps[0].OutputJSON) > 0 {
+			_ = json.Unmarshal(steps[0].OutputJSON, &fwdOut)
+		}
+		if createResource && !ocs.HasRequiredForwardKeys(testManifest.Spec.Preflight, fwdOut) {
+			if rb.Status == string(saga.RunPartiallyCompensated) && rb.DlqCount >= 1 {
+				return StatusPass, fmt.Sprintf("dropped response entered UNKNOWN and failed safe without create identifier (%s, dlq=%d)", rb.Status, rb.DlqCount), s0, ""
+			}
+			return StatusFail, fmt.Sprintf("timeout-after-write did not route create resource cleanly (status=%s, dlq=%d)", rb.Status, rb.DlqCount), s0, ""
+		}
+		s2, s2Err := probeState(runID, 2, fwdOut, false)
 		if rb.Status == string(saga.RunCompensated) {
 			if s2Err == nil && s0 != "" && s2 != s0 {
 				return StatusFail, fmt.Sprintf("claimed COMPENSATED after timeout but leaked state: S0=%s S2=%s", s0, s2), s0, s2
@@ -658,4 +706,54 @@ func rewriteOpURL(op *ocs.Operation, targetBase string) *ocs.Operation {
 		cp.URL += "?" + parsedOp.RawQuery
 	}
 	return &cp
+}
+
+type fallbackSecretProvider struct {
+	overrides map[string]string
+}
+
+func (f fallbackSecretProvider) Resolve(ctx context.Context, ref string) (string, error) {
+	if v, ok := f.overrides[ref]; ok && v != "" {
+		return v, nil
+	}
+	return (runner.EnvSecretProvider{}).Resolve(ctx, ref)
+}
+
+func operationUsesForwardIdempotencyKey(op *ocs.Operation) bool {
+	if op == nil {
+		return false
+	}
+	if strings.Contains(op.URL, "forward_idempotency_key") || strings.Contains(op.BodyTemplate, "forward_idempotency_key") {
+		return true
+	}
+	for _, v := range op.Headers {
+		if strings.Contains(v, "forward_idempotency_key") {
+			return true
+		}
+	}
+	return false
+}
+
+func probeCreateResourceExists(op *ocs.Operation, extracted map[string]any) bool {
+	if op != nil && len(op.Extract) > 0 && len(extracted) == 0 {
+		return false
+	}
+	if ex, ok := extracted["exists"].(bool); ok {
+		return ex
+	}
+	if arch, ok := extracted["archived"].(bool); ok && arch {
+		return false
+	}
+	if archAt, ok := extracted["archived_at"]; ok && archAt != nil {
+		if s := strings.TrimSpace(fmt.Sprint(archAt)); s != "" && s != "<nil>" {
+			return false
+		}
+	}
+	if st, ok := extracted["state"].(string); ok {
+		switch strings.ToLower(strings.TrimSpace(st)) {
+		case "archived", "canceled", "cancelled", "deleted":
+			return false
+		}
+	}
+	return true
 }

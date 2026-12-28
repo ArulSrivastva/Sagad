@@ -38,6 +38,10 @@ linters:
         linters:
           - gosec
         text: "G204"
+      - path: packages/core/verify/suite_mocks_test\.go
+        linters:
+          - gosec
+        text: "G204"
       - path: packages/core/verify/python_bridge_test\.go
         linters:
           - gosec

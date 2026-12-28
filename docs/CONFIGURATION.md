@@ -246,7 +246,7 @@ with client.run() as run:
 
 ```bash
 # Requires target secrets/mock URLs depending on suite entries (e.g., SAGAD_STRIPE_TEST_KEY,
-# GITHUB_TOKEN, LINEAR_API_KEY, SLACK_BOT_TOKEN, SAGAD_GITHUB_MOCK_URL, etc.)
+# SAGAD_SECRET_GITHUB_TOKEN / GITHUB_TOKEN, SAGAD_SECRET_LINEAR_API_KEY, SAGAD_SECRET_SLACK_BOT_TOKEN, SAGAD_GITHUB_MOCK_URL, etc.)
 sagactl verify --suite examples/verify-suite/suite.yaml --report-out verify-report.md
 
 # Env-gated live tests: set SAGAD_STRIPE_TEST_KEY, SAGAD_TEST_POSTGRES_DSN,
