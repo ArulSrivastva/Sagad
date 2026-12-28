@@ -19,6 +19,7 @@ Thank you for contributing to Sagad.
 
 - Go 1.26+ (Docker / Linux CI recommended for `-race` verification)
 - Python 3.10+ (for `sdks/python` tests)
+- Node 22.18+ (for `sdks/typescript` tests)
 - Optional: Docker (for running PostgreSQL 16 integration tests locally; CI runs them automatically)
 
 ## Open-Core Boundary
@@ -37,6 +38,7 @@ go vet ./...
 go test -race -count=1 -p=1 -cover ./...
 go test -race -count=1 -v ./tests/chaos/...
 PYTHONPATH=sdks/python/src python -m unittest discover -s sdks/python/tests -v
+(cd sdks/typescript && npm install && npm test)
 make check-boundary
 make audit   # Linux/macOS (requires deadcode, govulncheck, golangci-lint)
 ```

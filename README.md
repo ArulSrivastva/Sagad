@@ -78,6 +78,7 @@ Also supports OCS manifest mode (`verify-manifest`, `input-file`) and standalone
 ## Additional Pre-1.0 Components
 
 - **Python SDK (`pip install sagad`):** Zero-dependency client and `@undoable(revert=..., probe=...)` decorator that records `IN_FLIGHT` intent before calling your function and rolls back or raises `SagaRollbackError` with a redacted Leftovers Report on post-write exceptions.
+- **TypeScript SDK ([`sdks/typescript`](sdks/typescript/README.md)):** Zero-dependency client for Node 22+ that repeats a call with the same run id and idempotency key, so a lost answer never writes twice. Build it from source.
 - **`sagad` runtime gateway (frozen for feature expansion):** Optional fail-closed MCP proxy with SQLite/Postgres ledger, DLQ, TLS 1.3, and watch-only shadow mode. See [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) for flags and setup.
 
 ---

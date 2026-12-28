@@ -1,0 +1,35 @@
+{
+  "name": "sagad",
+  "version": "0.3.1",
+  "description": "Zero-dependency TypeScript/Node client SDK for Sagad MCP 2026-07-28 gateway",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/ArulSrivastva/Sagad/tree/master/sdks/typescript",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ArulSrivastva/Sagad.git",
+    "directory": "sdks/typescript"
+  },
+  "bugs": "https://github.com/ArulSrivastva/Sagad/issues",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "tsc && tsc -p test && node --test \"test/*.test.ts\"",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "7.1.2"
+  }
+}

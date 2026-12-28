@@ -86,6 +86,28 @@ jobs:
           PYTHONPATH: sdks/python/src
         run: python -m unittest discover -s sdks/python/tests -v
 
+  test-typescript-sdk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build sagad for the live gateway test
+        run: go build -o /tmp/sagad ./cmd/sagad
+      - name: Run TypeScript SDK test suite
+        working-directory: sdks/typescript
+        env:
+          SAGAD_BIN: /tmp/sagad
+        run: |
+          npm install
+          npm test
+
   test-verify-harness:
     runs-on: ubuntu-latest
     permissions:
