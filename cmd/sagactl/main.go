@@ -82,6 +82,7 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 	root.AddCommand(newPRCommentCmd())
 	root.AddCommand(newScoreCmd())
 	root.AddCommand(newToolCmd())
+	root.InitDefaultCompletionCmd()
 	return root
 }
 

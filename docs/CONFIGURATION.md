@@ -53,6 +53,38 @@ See [`architecture.md`](architecture.md) and [`ocs-v0.1.md`](ocs-v0.1.md) for th
 
 ---
 
+## Shell Completion (`sagactl`)
+
+With `sagactl` on your PATH, use the completion command for your shell.
+
+**Bash** (add to `~/.bashrc` to persist):
+
+```bash
+source <(sagactl completion bash)
+```
+
+**Zsh** (with completion initialized via `autoload -Uz compinit && compinit`;
+place the following after initialization in `~/.zshrc` to persist):
+
+```zsh
+source <(sagactl completion zsh)
+```
+
+**Fish** (automatically loaded in new shells):
+
+```fish
+mkdir -p ~/.config/fish/completions
+sagactl completion fish > ~/.config/fish/completions/sagactl.fish
+```
+
+**PowerShell** (add to `$PROFILE` to persist):
+
+```powershell
+sagactl completion powershell | Out-String | Invoke-Expression
+```
+
+---
+
 ## Security & Operations Details
 
 ### Watch-Only Shadow Mode & Readiness Reports

@@ -28,6 +28,30 @@ func TestVersionCommand(t *testing.T) {
 	}
 }
 
+func TestCompletionCommand(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	root := newRootCmd(&stdout, &stderr)
+	command, _, err := root.Find([]string{"completion"})
+	if err != nil || command.Name() != "completion" {
+		t.Fatalf("completion not registered: %v", err)
+	}
+
+	for _, shell := range []string{"bash", "zsh", "fish", "powershell"} {
+		t.Run(shell, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := run([]string{"completion", shell}, &stdout, &stderr); code != 0 {
+				t.Fatalf("exit code = %d, stderr = %q", code, stderr.String())
+			}
+			if output := strings.TrimSpace(stdout.String()); output == "" || !strings.Contains(output, "sagactl") {
+				t.Fatal("expected a non-empty sagactl completion script")
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("unexpected stderr: %q", stderr.String())
+			}
+		})
+	}
+}
+
 func TestValidateCommand(t *testing.T) {
 	validDir := filepath.Join("..", "..", "packages", "core", "ocs", "testdata", "valid")
 
