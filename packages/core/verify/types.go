@@ -19,6 +19,7 @@ const (
 	ModeManifest Mode = "manifest"
 	ModeMCP      Mode = "mcp"
 	ModeScript   Mode = "script"
+	ModeChain    Mode = "chain"
 )
 
 // PhaseName identifies one phase in the deterministic fault matrix.

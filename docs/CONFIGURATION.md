@@ -256,6 +256,41 @@ make verify-live
 
 ---
 
+## Multi-Step Chains (`--chain`)
+
+`sagactl verify --chain` breaks a run of several systems in every gap between two steps and rolls it back. The steps run in order and take the same fields as a suite target, plus `driftHook` and `ignoreFields`:
+
+```yaml
+name: order-credit
+steps:
+  - name: order                         # unique in the chain
+    manifest: ./order.yaml              # relative to this file, like inputFile
+    postgresDsnEnv: SAGAD_ORDERS_DSN
+    input: { order_id: ord_8821, new_status: disputed }
+    driftHook: sh ./cancel_order.sh     # changes the target from outside
+    ignoreFields: [updated_at]          # not compared (keys or dot-paths)
+  - name: credit
+    manifest: ./credit.yaml
+    targetUrlEnv: SAGAD_MOCK_URL        # needed to drop the answer of this step
+    input: { customer_id: cus_9012, amount_cents: 4500, currency: usd, reason: late }
+```
+
+| Row (gap between steps 1 and 2) | What happens in the gap | What the rollback has to reach |
+| :--- | :--- | :--- |
+| `CHAIN_CRASH_1_2` | The process dies. A new executor opens the same ledger file. | Every step is undone, the last one first, and every target is back at its state from before the case. |
+| `CHAIN_TIMEOUT_1_2` | Step 2 writes, but the fault proxy drops the answer. | The same for the steps before it. Step 2 is undone if its outcome can be found out, otherwise it is in the DLQ. |
+| `CHAIN_DRIFT_1_2` | The `driftHook` of step 1 changes its target. | Step 1 is in the DLQ and its target keeps the value from outside. The steps before it are undone. |
+
+- **Isolation:** Every case has its own ledger and probes its own baseline. After a timeout case the verifier takes the lost write back, so the next case finds a clean target.
+- **`FAIL`:** The detail names the step and the difference. A forward that does not change its target fails too, because an undo of nothing always looks perfect.
+- **`SKIP`:** The step has no `driftHook`, or the next step sends no write whose answer could get lost: it has no HTTP `targetUrl`, is held in the outbox, only reads, or waits for an approval. Only the last step may wait for an approval.
+- **`driftHook`:** Runs with `sh -c` (`cmd /C` on Windows) in the current directory. It has to make a change that the undo must refuse. For a Stripe balance credit that is a reversal of the same transaction, not an unrelated one. The last step needs no hook, there is no gap after it.
+- **Flags:** `--json`, `--markdown`, `--junit`, `--junit-out`, `--leftovers-out`, `--report-out`, and the exit codes work as for a single tool. Flags that describe a single tool are rejected, and so is a `targetUrlEnv` that is not set, because the chain would write to the URL in the manifest.
+
+[`examples/verify-chain/chain.yaml`](../examples/verify-chain/chain.yaml) runs PostgreSQL, Stripe, and a webhook against the quickstart mocks.
+
+---
+
 ## Reliability & Benchmarks
 
 - **Crash recovery (`make chaos`):** Verified across 20 out-of-process mid-flight daemon kills (`tests/chaos/`) with zero duplicate Stripe mutations and 100% HMAC audit integrity.

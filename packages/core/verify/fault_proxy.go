@@ -21,6 +21,17 @@ type faultProxy struct {
 	forwardsObserved   atomic.Int64
 	compsObserved      atomic.Int64
 	client             *http.Client
+
+	// undoing is set by a chain, which knows when it rolls back. The single tool
+	// phases leave it nil and the proxy goes by the body.
+	undoing *atomic.Bool
+	// lost is the last answer dropped by dropNextForward.
+	lost atomic.Pointer[lostAnswer]
+}
+
+type lostAnswer struct {
+	status int
+	body   []byte
 }
 
 func newFaultProxy(targetURL string) (*faultProxy, error) {
@@ -46,6 +57,15 @@ func (fp *faultProxy) url() string {
 	return fp.server.URL
 }
 
+// isUndo tells an undo from a forward. The markers in the body are those of the
+// Stripe manifests: an undo of GitHub, Linear or Slack has none of them.
+func (fp *faultProxy) isUndo(body []byte) bool {
+	if fp.undoing != nil {
+		return fp.undoing.Load()
+	}
+	return strings.Contains(string(body), "original_balance_txn_id") || strings.Contains(string(body), "rollback:")
+}
+
 func (fp *faultProxy) handle(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -62,10 +82,11 @@ func (fp *faultProxy) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	outReq.Header = r.Header.Clone()
+	outReq.Header.Del("Accept-Encoding") // the client below only unpacks gzip that it has asked for itself
 	outReq.Host = fp.target.Host
 
 	isMutating := r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete
-	isComp := isMutating && (strings.Contains(string(body), "original_balance_txn_id") || strings.Contains(string(body), "rollback:"))
+	isComp := isMutating && fp.isUndo(body)
 	if isComp && fp.revokeNextCompAuth.CompareAndSwap(true, false) {
 		http.Error(w, "403 Forbidden: undo token lacks permission (UNDO_PERMISSION_DENIED)", http.StatusForbidden)
 		return
@@ -88,6 +109,7 @@ func (fp *faultProxy) handle(w http.ResponseWriter, r *http.Request) {
 
 	// Fault injection: drop response AFTER target committed the mutation.
 	if isMutating && !isComp && fp.dropNextForward.Load() {
+		fp.lost.Store(&lostAnswer{status: resp.StatusCode, body: respBody})
 		if hj, ok := w.(http.Hijacker); ok {
 			if conn, _, hErr := hj.Hijack(); hErr == nil {
 				_ = conn.Close()

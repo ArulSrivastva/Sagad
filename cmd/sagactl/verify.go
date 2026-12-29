@@ -18,6 +18,7 @@ func newVerifyCmd() *cobra.Command {
 	var (
 		manifestPath     string
 		suitePath        string
+		chainPath        string
 		reportOut        string
 		inputPath        string
 		targetURL        string
@@ -126,6 +127,7 @@ func newVerifyCmd() *cobra.Command {
 
 			opts := verify.Options{
 				ManifestPath:     manifestPath,
+				ChainPath:        chainPath,
 				Input:            inputMap,
 				TargetURL:        targetURL,
 				PostgresDSN:      postgresDSN,
@@ -149,6 +151,8 @@ func newVerifyCmd() *cobra.Command {
 				Seed:             seed,
 			}
 			switch {
+			case chainPath != "":
+				opts.Mode = verify.ModeChain
 			case hasScript:
 				opts.Mode = verify.ModeScript
 			case hasMCP:
@@ -156,7 +160,7 @@ func newVerifyCmd() *cobra.Command {
 			case hasManifest:
 				opts.Mode = verify.ModeManifest
 			default:
-				return errors.New("specify --probe/--act/--undo (script mode), --manifest <path.yaml>, or --mcp-url <url>")
+				return errors.New("specify --probe/--act/--undo (script mode), --manifest <path.yaml>, --chain <path.yaml>, or --mcp-url <url>")
 			}
 
 			report, err := verify.Run(cmd.Context(), opts)
@@ -231,6 +235,7 @@ func newVerifyCmd() *cobra.Command {
 
 	cmd.Flags().StringVar(&manifestPath, "manifest", "", "Path to OCS v0.1 YAML manifest (manifest mode)")
 	cmd.Flags().StringVar(&suitePath, "suite", "", "Path to multi-API verification suite YAML file")
+	cmd.Flags().StringVar(&chainPath, "chain", "", "Path to a multi-step chain YAML file: crash, lost answer, and drift between every two steps, then rollback")
 	cmd.Flags().StringVar(&reportOut, "report-out", "", "Optional path to write Markdown suite report")
 	cmd.Flags().BoolVar(&stamp, "stamp", false, "Stamp manifest annotations with verification-status=verified and SHA-256 on full pass")
 	cmd.Flags().StringVar(&inputPath, "input", "", "Path to JSON file containing sample tool arguments")
@@ -260,5 +265,15 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON report")
 	cmd.Flags().BoolVar(&asMarkdown, "markdown", false, "Emit GitHub PR comment / step summary markdown report")
 	cmd.Flags().BoolVar(&asJUnit, "junit", false, "Emit JUnit XML report for CI test tabs")
+
+	// A chain file describes its steps completely, so a flag for a single tool would be ignored.
+	for _, single := range []string{
+		"suite", "manifest", "stamp", "input", "target-url", "postgres-dsn", "stripe-test-key-env",
+		"drift-hook", "guard-setup-hook", "compensation-rule", "mcp-url", "action-tool", "undo-tool", "probe-tool",
+		"probe", "act", "undo", "control-probe", "concurrent-act", "torture", "nastier", "seed",
+		"ignore-fields", "settle-ms", "timeout",
+	} {
+		cmd.MarkFlagsMutuallyExclusive("chain", single)
+	}
 	return cmd
 }

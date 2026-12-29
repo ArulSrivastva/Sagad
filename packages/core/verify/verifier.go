@@ -37,6 +37,8 @@ type Options struct {
 	DriftHook        string
 	GuardSetupHook   string
 	CompensationRule string
+	// ChainPath is the chain YAML file of chain mode, which holds everything else.
+	ChainPath string
 	// Standalone MCP tool-pair mode fields.
 	MCPURL     string
 	ActionTool string
@@ -62,6 +64,8 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 	}
 	if opts.Mode == "" {
 		switch {
+		case opts.ChainPath != "":
+			opts.Mode = ModeChain
 		case opts.ProbeCmd != "" || opts.ActCmd != "" || opts.UndoCmd != "":
 			opts.Mode = ModeScript
 		case opts.MCPURL != "":
@@ -77,6 +81,8 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		return runMCPMode(ctx, opts)
 	case ModeManifest:
 		return runManifestMode(ctx, opts)
+	case ModeChain:
+		return runChainMode(ctx, opts)
 	default:
 		return nil, fmt.Errorf("verify: unsupported mode %q", opts.Mode)
 	}
@@ -174,45 +180,7 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 	createResource := testManifest.Spec.Preflight != nil && ocs.PreflightNeedsForwardOutput(testManifest.Spec.Preflight)
 
 	probeState := func(runID string, seq int, fwd map[string]any, beforeForward bool) (string, error) {
-		if testManifest.Spec.Preflight == nil {
-			return "", errors.New("no preflight probe configured")
-		}
-		if createResource && beforeForward {
-			return `{"exists":false}`, nil
-		}
-		if createResource && !ocs.HasRequiredForwardKeys(testManifest.Spec.Preflight, fwd) {
-			return "", errors.New("create-resource probe missing required .forward.* output keys")
-		}
-		res, pErr := r.RunPreflight(ctx, testManifest, runner.TemplateContext{
-			Input:   opts.Input,
-			Forward: fwd,
-			Tx: runner.TxMeta{
-				RunID:   runID,
-				StepID:  fmt.Sprintf("%s:%d", runID, seq),
-				StepSeq: seq,
-			},
-		})
-		if pErr != nil {
-			if createResource && strings.Contains(pErr.Error(), "http 404 ") {
-				return `{"exists":false}`, nil
-			}
-			return "", pErr
-		}
-		if createResource {
-			if !probeCreateResourceExists(testManifest.Spec.Preflight, res.Extracted) {
-				return `{"exists":false}`, nil
-			}
-			stateMap := map[string]any{"exists": true}
-			for k, v := range res.Extracted {
-				if v != nil {
-					stateMap[k] = v
-				}
-			}
-			raw, _ := json.Marshal(stateMap)
-			return string(raw), nil
-		}
-		raw, _ := json.Marshal(res.Extracted)
-		return string(raw), nil
+		return probeTarget(ctx, r, testManifest, opts.Input, runID, seq, fwd, beforeForward)
 	}
 
 	// Phase 1: HAPPY_PATH_ROUNDTRIP (3-point target state probe: S0 -> S1 != S0 -> S2 == S0 or compensated)
@@ -689,6 +657,50 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 
 	report.finalize()
 	return report, nil
+}
+
+// probeTarget reads the state of a manifest's target through its preflight probe.
+func probeTarget(ctx context.Context, r *runner.Runner, m *ocs.Manifest, input map[string]any, runID string, seq int, fwd map[string]any, beforeForward bool) (string, error) {
+	if m.Spec.Preflight == nil {
+		return "", errors.New("no preflight probe configured")
+	}
+	createResource := ocs.PreflightNeedsForwardOutput(m.Spec.Preflight)
+	if createResource && beforeForward {
+		return `{"exists":false}`, nil
+	}
+	if createResource && !ocs.HasRequiredForwardKeys(m.Spec.Preflight, fwd) {
+		return "", errors.New("create-resource probe missing required .forward.* output keys")
+	}
+	res, pErr := r.RunPreflight(ctx, m, runner.TemplateContext{
+		Input:   input,
+		Forward: fwd,
+		Tx: runner.TxMeta{
+			RunID:   runID,
+			StepID:  fmt.Sprintf("%s:%d", runID, seq),
+			StepSeq: seq,
+		},
+	})
+	if pErr != nil {
+		if createResource && strings.Contains(pErr.Error(), "http 404 ") {
+			return `{"exists":false}`, nil
+		}
+		return "", pErr
+	}
+	if createResource {
+		if !probeCreateResourceExists(m.Spec.Preflight, res.Extracted) {
+			return `{"exists":false}`, nil
+		}
+		stateMap := map[string]any{"exists": true}
+		for k, v := range res.Extracted {
+			if v != nil {
+				stateMap[k] = v
+			}
+		}
+		raw, _ := json.Marshal(stateMap)
+		return string(raw), nil
+	}
+	raw, _ := json.Marshal(res.Extracted)
+	return string(raw), nil
 }
 
 func runMCPMode(ctx context.Context, opts Options) (*Report, error) {

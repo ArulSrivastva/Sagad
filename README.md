@@ -34,7 +34,7 @@ Summary: 4 passed, 0 failed, 0 unverified, 2 skipped (234ms)
    ```bash
    sagactl verify --probe ./read.sh --act ./change.sh --undo ./revert.sh --ignore-fields updated_at --torture
    ```
-   Accepts append-only compensating reversals when you pass `--compensation-rule '$.net_balance == 0 && $.has_reversal == true'`.
+   Accepts append-only compensating reversals when you pass `--compensation-rule '$.net_balance == 0 && $.has_reversal == true'`. For a run over several systems, `--chain chain.yaml` breaks it at every step boundary (see [Multi-Step Chains](docs/CONFIGURATION.md#multi-step-chains---chain)).
 2. **`sagactl score`** — Grade write-capable agent runs against expected state and untouched `--control-probe` canary records on every prompt or model change.
    ```bash
    sagactl score --probe ./read.sh --control-probe ./read_canary.sh --task ./run_agent.sh --min-score 100
