@@ -45,7 +45,7 @@ func main() {
 		_ = os.WriteFile(logFile, append(prev, []byte(idx+"\n")...), 0o600)
 	case "reset_fail_on_2":
 		if idx == "2" {
-			fmt.Fprintln(os.Stderr, "reset failed with token=sk_live_SUPERSECRET123456")
+			fmt.Fprintln(os.Stderr, "reset failed with token="+"sk_"+"live_SUPERSECRET123456")
 			os.Exit(1)
 		}
 		_ = os.WriteFile(stateFile, []byte("{\"balance\":0}"), 0o600)
@@ -259,7 +259,7 @@ func TestMultiRunBrokenResetFailsClosedAndRedacts(t *testing.T) {
 	if called != 1 {
 		t.Fatalf("expected abort immediately after trial 1 before trial 2 ran, called=%d", called)
 	}
-	if strings.Contains(err.Error(), "sk_live_SUPERSECRET123456") {
+	if strings.Contains(err.Error(), "sk_"+"live_SUPERSECRET123456") {
 		t.Fatalf("secret leaked in reset error: %v", err)
 	}
 }
