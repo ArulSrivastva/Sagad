@@ -53,6 +53,7 @@ type Options struct {
 	Timeout          time.Duration
 	Torture          bool
 	Seed             int64
+	ExtraEnv         []string
 }
 
 // Run executes the deterministic fault matrix and returns a Report.

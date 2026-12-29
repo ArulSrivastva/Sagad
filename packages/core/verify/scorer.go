@@ -23,6 +23,7 @@ type ScoreOptions struct {
 	ExpectedDiff    []string
 	MinScore        int
 	Timeout         time.Duration
+	ExtraEnv        []string
 }
 
 // ScoreReport summarizes unintended sandbox mutations produced by an agent task.
@@ -60,7 +61,8 @@ func RunScore(ctx context.Context, opts ScoreOptions) (*ScoreReport, error) {
 		minScore = 100
 	}
 
-	env := append(os.Environ(), "SAGAD_PHASE=score")
+	env := append(os.Environ(), opts.ExtraEnv...)
+	env = append(env, "SAGAD_PHASE=score")
 	s0RawOut, _, err := runSubprocess(ctx, timeout, opts.ProbeCmd, env)
 	if err != nil {
 		return nil, fmt.Errorf("score: baseline probe failed: %w", err)

@@ -65,6 +65,18 @@ inputs:
     description: "Optional per-command execution timeout duration (script mode)"
     required: false
     default: ""
+  runs:
+    description: "Optional number of repeated verification trials (>= 1)"
+    required: false
+    default: ""
+  reset-cmd:
+    description: "Optional fixture reset command executed before each trial"
+    required: false
+    default: ""
+  max-fail-rate:
+    description: "Optional maximum allowed fraction of failed runs (0.0 to 1.0)"
+    required: false
+    default: ""
   junit-out:
     description: "Optional output path (relative to workspace or absolute) for JUnit XML report"
     required: false
@@ -200,6 +212,9 @@ runs:
         INPUT_IGNORE_FIELDS: ${{ inputs.ignore-fields }}
         INPUT_SETTLE_MS: ${{ inputs.settle-ms }}
         INPUT_TIMEOUT: ${{ inputs.timeout }}
+        INPUT_RUNS: ${{ inputs.runs }}
+        INPUT_RESET_CMD: ${{ inputs.reset-cmd }}
+        INPUT_MAX_FAIL_RATE: ${{ inputs.max-fail-rate }}
         INPUT_CONCURRENT_ACT_CMD: ${{ inputs.concurrent-act-cmd }}
         INPUT_GUARD_SETUP_HOOK: ${{ inputs.guard-setup-hook }}
         INPUT_COMPENSATION_RULE: ${{ inputs.compensation-rule }}
@@ -255,6 +270,15 @@ runs:
         fi
         if [ -n "$INPUT_TIMEOUT" ]; then
           ARGS+=(--timeout "$INPUT_TIMEOUT")
+        fi
+        if [ -n "$INPUT_RUNS" ]; then
+          ARGS+=(--runs "$INPUT_RUNS")
+        fi
+        if [ -n "$INPUT_RESET_CMD" ]; then
+          ARGS+=(--reset "$INPUT_RESET_CMD")
+        fi
+        if [ -n "$INPUT_MAX_FAIL_RATE" ]; then
+          ARGS+=(--max-fail-rate "$INPUT_MAX_FAIL_RATE")
         fi
         if [ -n "$INPUT_CONCURRENT_ACT_CMD" ]; then
           ARGS+=(--concurrent-act "$INPUT_CONCURRENT_ACT_CMD")
