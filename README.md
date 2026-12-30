@@ -7,6 +7,8 @@
 [![Latest Release](https://img.shields.io/github/v/release/ArulSrivastva/Sagad)](https://github.com/ArulSrivastva/Sagad/releases/latest)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
+![A broken rollback exits with code 2 and a working rollback passes](docs/assets/demo.gif)
+
 ```text
 Sagad Zero-Setup Demo (embedded SQLite ledger + strict in-process Stripe simulator)
 
