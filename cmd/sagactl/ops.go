@@ -149,6 +149,10 @@ func newRunsCmd() *cobra.Command {
 		Use:   "list",
 		Short: "List recent saga runs",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			asJSON, err := listJSON(cmd, flags.asJSON)
+			if err != nil {
+				return err
+			}
 			ctx, cancel, cc, client, err := flags.dial(cmd.Context())
 			if err != nil {
 				return err
@@ -166,7 +170,7 @@ func newRunsCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if flags.asJSON {
+			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), resp)
 			}
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%-20s %-8s %-22s %-10s\n", "RUN ID", "MODE", "STATUS", "POLICY")
@@ -176,6 +180,7 @@ func newRunsCmd() *cobra.Command {
 			return nil
 		},
 	}
+	listCmd.Flags().String("format", "table", "Output format (table or json)")
 	listCmd.Flags().Int32Var(&limit, "limit", 20, "Maximum number of runs to return")
 	runsCmd.AddCommand(listCmd)
 	return runsCmd
@@ -377,6 +382,10 @@ func newDLQCmd() *cobra.Command {
 		Use:   "list",
 		Short: "List dead-letter entries (unresolved by default)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			asJSON, err := listJSON(cmd, flags.asJSON)
+			if err != nil {
+				return err
+			}
 			ctx, cancel, cc, client, err := flags.dial(cmd.Context())
 			if err != nil {
 				return err
@@ -388,7 +397,7 @@ func newDLQCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if flags.asJSON {
+			if asJSON {
 				return writeJSON(cmd.OutOrStdout(), resp)
 			}
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%-24s %-16s %-5s %-18s %s\n", "DLQ ID", "RUN ID", "SEQ", "REASON", "ERROR")
@@ -398,6 +407,7 @@ func newDLQCmd() *cobra.Command {
 			return nil
 		},
 	}
+	listCmd.Flags().String("format", "table", "Output format (table or json)")
 	listCmd.Flags().BoolVar(&showAll, "all", false, "Include resolved DLQ entries")
 
 	inspectCmd := &cobra.Command{
@@ -715,4 +725,19 @@ func parseStepSeq(raw string) (int32, error) {
 		return 0, fmt.Errorf("invalid step_seq %q: expected positive integer", raw)
 	}
 	return int32(n), nil
+}
+
+func listJSON(cmd *cobra.Command, legacy bool) (bool, error) {
+	format, err := cmd.Flags().GetString("format")
+	if err != nil {
+		return false, err
+	}
+	switch format {
+	case "json":
+		return true, nil
+	case "table":
+		return legacy && !cmd.Flags().Changed("format"), nil
+	default:
+		return false, fmt.Errorf("invalid --format %q: expected table or json", format)
+	}
 }

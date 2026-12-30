@@ -267,3 +267,36 @@ func TestOperatorCLILifecycle(t *testing.T) {
 		t.Fatalf("expected exit code 1 for agent token on rollback, got %d", code)
 	}
 }
+
+func TestListFormats(t *testing.T) {
+	env := startOpsEnv(t)
+	t.Setenv("SAGAD_OPERATOR_TOKEN", env.operatorToken)
+	for _, group := range []string{"runs", "dlq"} {
+		for _, tc := range []struct {
+			name          string
+			args          []string
+			json, invalid bool
+		}{
+			{"default", nil, false, false},
+			{"table", []string{"--format", "table"}, false, false},
+			{"json", []string{"--format=json"}, true, false},
+			{"legacy", []string{"--json"}, true, false},
+			{"explicit", []string{"--json", "--format=table"}, false, false},
+			{"invalid", []string{"--format=xml"}, false, true},
+		} {
+			t.Run(group+"/"+tc.name, func(t *testing.T) {
+				var out, stderr bytes.Buffer
+				code := run(append([]string{group, "list", "--admin-addr", env.adminAddr}, tc.args...), &out, &stderr)
+				if tc.invalid {
+					if code == 0 || !strings.Contains(stderr.String(), "invalid --format") {
+						t.Fatalf("code=%d stderr=%s", code, &stderr)
+					}
+					return
+				}
+				if code != 0 || out.Len() == 0 || json.Valid(out.Bytes()) != tc.json {
+					t.Fatalf("code=%d out=%s stderr=%s", code, &out, &stderr)
+				}
+			})
+		}
+	}
+}
