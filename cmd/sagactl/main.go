@@ -112,6 +112,11 @@ func newValidateCmd() *cobra.Command {
 			var allErrs []ocs.ValidationError
 			for _, f := range files {
 				m, errs := ocs.ValidateFile(f)
+				if len(errs) == 0 {
+					if warning := ocs.DriftWarning(m); warning != "" {
+						_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "WARN %s: %s\n", f, warning)
+					}
+				}
 				if strict && len(errs) == 0 && m != nil && m.Spec.Reversibility != ocs.ReversibilityReadOnly {
 					if vErr := ocs.CheckManifestVerified(m); vErr != nil {
 						errs = append(errs, ocs.ValidationError{

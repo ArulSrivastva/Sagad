@@ -270,3 +270,25 @@ elif op == "undo":
 		t.Fatalf("unexpected junit XML content:\n%s", string(jBytes))
 	}
 }
+
+func TestValidateDriftWarning(t *testing.T) {
+	data, err := os.ReadFile("../../packages/core/ocs/testdata/valid/reversible_http.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, complete := range []bool{false, true} {
+		input := string(data)
+		if complete {
+			input = strings.Replace(input, "mode: strict_cas", "mode: strict_cas\n    etagPath: $.etag\n    ifMatchHeader: If-Match", 1)
+		}
+		path := filepath.Join(t.TempDir(), "manifest.yaml")
+		if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out, stderr bytes.Buffer
+		code := run([]string{"validate", "--json", path}, &out, &stderr)
+		if code != 0 || !json.Valid(out.Bytes()) || strings.Contains(stderr.String(), "etagPath and ifMatchHeader") == complete {
+			t.Fatalf("complete=%v code=%d out=%s stderr=%s", complete, code, &out, &stderr)
+		}
+	}
+}

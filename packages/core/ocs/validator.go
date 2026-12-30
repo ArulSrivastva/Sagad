@@ -690,3 +690,18 @@ func walkTemplateNode(node parse.Node) error {
 	}
 	return nil
 }
+
+// DriftWarning flags valid HTTP manifests that cannot use an atomic conditional write.
+func DriftWarning(m *Manifest) string {
+	if m == nil || m.Spec.Driver != DriverHTTP {
+		return ""
+	}
+	d := m.Spec.DriftCheck
+	if d == nil || d.Mode != "strict_cas" {
+		return ""
+	}
+	if strings.TrimSpace(d.ETagPath) == "" || strings.TrimSpace(d.IfMatchHeader) == "" {
+		return "HTTP strict_cas needs both etagPath and ifMatchHeader for atomic protection; a concurrent update can occur between the fallback read and write"
+	}
+	return ""
+}
