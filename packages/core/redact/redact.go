@@ -25,6 +25,10 @@ var tokenPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`postgres(?:ql)?://[^\s"'\\]+`),
 }
 
+var sensitiveQueryPattern = regexp.MustCompile(
+	`(?i)(^|[?&])((?:x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|authorization|password|passwd|secret|token|auth|signature|sig|credential))=([^&#]*)`,
+)
+
 var defaultSensitiveEnvKeys = []string{
 	"SAGAD_STRIPE_TEST_KEY",
 	"STRIPE_TEST_KEY",
@@ -45,6 +49,7 @@ func Scrub(s string, extraSecrets ...string) string {
 		return ""
 	}
 	out := s
+	out = sensitiveQueryPattern.ReplaceAllString(out, "${1}${2}="+Marker)
 	// Scrub explicit literal secrets and env var secrets longest-first to avoid
 	// partial prefix leaks.
 	literals := collectSensitiveValues(extraSecrets)
