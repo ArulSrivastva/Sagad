@@ -71,7 +71,7 @@ Wiring onto an existing staging agent? Start from the 15-minute templates in [`e
     github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
-Also supports OCS manifest mode (`verify-manifest`, `input-file`) and standalone MCP mode over Streamable HTTP (`mcp-url`) or stdio (`mcp-cmd`, spawning a local MCP server), with `action-tool`, `undo-tool`, `probe-tool`. All inputs are passed via `env:`; see [`action.yml`](action.yml).
+Also supports OCS manifest mode (`verify-manifest`, `input-file`) and standalone MCP Streamable HTTP mode (`mcp-url`, `action-tool`, `undo-tool`, `probe-tool`). All inputs are passed via `env:`; see [`action.yml`](action.yml).
 
 ---
 
