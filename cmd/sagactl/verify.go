@@ -27,6 +27,9 @@ func newVerifyCmd() *cobra.Command {
 		guardSetupHook   string
 		compensationRule string
 		mcpURL           string
+		mcpCmd           string
+		mcpEnv           []string
+		mcpInheritEnv    bool
 		actionTool       string
 		undoTool         string
 		probeTool        string
@@ -101,7 +104,7 @@ func newVerifyCmd() *cobra.Command {
 
 			hasScript := probeCmd != "" || actCmd != "" || undoCmd != ""
 			hasManifest := manifestPath != ""
-			hasMCP := mcpURL != ""
+			hasMCP := mcpURL != "" || mcpCmd != ""
 			modeCount := 0
 			if hasScript {
 				modeCount++
@@ -113,7 +116,10 @@ func newVerifyCmd() *cobra.Command {
 				modeCount++
 			}
 			if modeCount > 1 {
-				return errors.New("script mode (--probe/--act/--undo), --manifest, and --mcp-url are mutually exclusive")
+				return errors.New("script mode (--probe/--act/--undo), --manifest, and --mcp-url/--mcp-cmd are mutually exclusive")
+			}
+			if mcpURL != "" && mcpCmd != "" {
+				return errors.New("--mcp-url and --mcp-cmd are mutually exclusive (choose Streamable HTTP or stdio)")
 			}
 			var ignoreFields []string
 			if ignoreFieldsRaw != "" {
@@ -134,6 +140,9 @@ func newVerifyCmd() *cobra.Command {
 				GuardSetupHook:   guardSetupHook,
 				CompensationRule: compensationRule,
 				MCPURL:           mcpURL,
+				MCPCmd:           mcpCmd,
+				MCPEnv:           mcpEnv,
+				MCPInheritEnv:    mcpInheritEnv,
 				ActionTool:       actionTool,
 				UndoTool:         undoTool,
 				ProbeTool:        probeTool,
@@ -156,7 +165,7 @@ func newVerifyCmd() *cobra.Command {
 			case hasManifest:
 				opts.Mode = verify.ModeManifest
 			default:
-				return errors.New("specify --probe/--act/--undo (script mode), --manifest <path.yaml>, or --mcp-url <url>")
+				return errors.New("specify --probe/--act/--undo (script mode), --manifest <path.yaml>, --mcp-url <url>, or --mcp-cmd <command>")
 			}
 
 			report, err := verify.Run(cmd.Context(), opts)
@@ -240,7 +249,10 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&driftHook, "drift-hook", "", "Optional command run out-of-band to simulate drift during CONCURRENT_DRIFT_CAS")
 	cmd.Flags().StringVar(&guardSetupHook, "guard-setup-hook", "", "Optional command run to place live target into a reversibilityGuard-blocking state during GUARD_OR_GATE_BOUNDARY")
 	cmd.Flags().StringVar(&compensationRule, "compensation-rule", "", "Optional net-zero / compensating-entry predicate (e.g. '$.net_balance == 0 && $.has_reversal == true') accepted as COMPENSATED when S2 != S0")
-	cmd.Flags().StringVar(&mcpURL, "mcp-url", "", "Standalone upstream MCP endpoint URL (mcp mode)")
+	cmd.Flags().StringVar(&mcpURL, "mcp-url", "", "Standalone upstream MCP endpoint URL (mcp mode, Streamable HTTP)")
+	cmd.Flags().StringVar(&mcpCmd, "mcp-cmd", "", "Standalone stdio MCP server command to spawn, e.g. 'npx -y @modelcontextprotocol/server-filesystem /tmp' (mcp mode)")
+	cmd.Flags().StringArrayVar(&mcpEnv, "mcp-env", nil, "Explicit KEY=VALUE env entry for --mcp-cmd server (repeatable; host secrets are not inherited by default)")
+	cmd.Flags().BoolVar(&mcpInheritEnv, "mcp-inherit-env", false, "Explicitly allow --mcp-cmd server to inherit the full host environment (including secrets)")
 	cmd.Flags().StringVar(&actionTool, "action-tool", "", "Action tool name (mcp mode)")
 	cmd.Flags().StringVar(&undoTool, "undo-tool", "", "Undo tool name (mcp mode)")
 	cmd.Flags().StringVar(&probeTool, "probe-tool", "", "Optional read-only probe tool name (mcp mode)")

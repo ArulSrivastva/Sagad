@@ -483,3 +483,59 @@ spec:
 		t.Fatalf("expected %s on bad max_undo_window, got %v", ocs.CodeUndoableUntilInvalid, errs)
 	}
 }
+
+func TestValidateMCPStdioCommandArgs(t *testing.T) {
+	base := func(forward string) string {
+		return `
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: stdio.tool
+  version: 1.0.0
+spec:
+  reversibility: reversible
+  driver: mcp
+  inputSchema:
+    type: object
+  preflight:
+    timeoutMs: 5000
+    command: mock-mcp-server
+    args: ["--port", "0"]
+    toolName: probe
+  forward:
+` + forward + `
+  compensate:
+    timeoutMs: 5000
+    command: mock-mcp-server
+    toolName: undo
+`
+	}
+	valid := base(`    timeoutMs: 5000
+    command: mock-mcp-server
+    args: ["serve"]
+    env:
+      API_KEY: "{{ .secret.value }}"
+    toolName: act`)
+	if _, errs := ocs.ValidateBytes("stdio.yaml", []byte(valid)); len(errs) > 0 {
+		t.Fatalf("valid stdio manifest rejected: %v", errs)
+	}
+	both := base(`    timeoutMs: 5000
+    serverUrl: https://example.com/mcp
+    command: mock-mcp-server
+    toolName: act`)
+	if _, errs := ocs.ValidateBytes("both.yaml", []byte(both)); len(errs) == 0 {
+		t.Fatal("manifest with both serverUrl and command must be rejected")
+	}
+	neither := base(`    timeoutMs: 5000
+    toolName: act`)
+	if _, errs := ocs.ValidateBytes("neither.yaml", []byte(neither)); len(errs) == 0 {
+		t.Fatal("mcp manifest with neither serverUrl nor command must be rejected")
+	}
+	argsOnly := base(`    timeoutMs: 5000
+    serverUrl: https://example.com/mcp
+    args: ["serve"]
+    toolName: act`)
+	if _, errs := ocs.ValidateBytes("args.yaml", []byte(argsOnly)); len(errs) == 0 {
+		t.Fatal("args without command must be rejected")
+	}
+}
