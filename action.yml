@@ -25,6 +25,10 @@ inputs:
     description: "Optional standalone upstream MCP URL (enables MCP tool-pair mode)"
     required: false
     default: ""
+  mcp-cmd:
+    description: "Optional standalone stdio MCP server command to spawn (enables MCP tool-pair mode over stdin/stdout)"
+    required: false
+    default: ""
   action-tool:
     description: "Action tool name for MCP tool-pair mode"
     required: false
@@ -63,6 +67,18 @@ inputs:
     default: ""
   timeout:
     description: "Optional per-command execution timeout duration (script mode)"
+    required: false
+    default: ""
+  runs:
+    description: "Optional number of repeated verification trials (>= 1)"
+    required: false
+    default: ""
+  reset-cmd:
+    description: "Optional fixture reset command executed before each trial"
+    required: false
+    default: ""
+  max-fail-rate:
+    description: "Optional maximum allowed fraction of failed runs (0.0 to 1.0)"
     required: false
     default: ""
   junit-out:
@@ -181,7 +197,7 @@ runs:
 
     - name: Run sagactl verify
       id: run-verify
-      if: ${{ inputs.verify-manifest != '' || inputs.mcp-url != '' || inputs.probe-cmd != '' || inputs.act-cmd != '' || inputs.undo-cmd != '' }}
+      if: ${{ inputs.verify-manifest != '' || inputs.mcp-url != '' || inputs.mcp-cmd != '' || inputs.probe-cmd != '' || inputs.act-cmd != '' || inputs.undo-cmd != '' }}
       shell: bash
       env:
         SAGAD_TEMP: ${{ runner.temp }}
@@ -190,6 +206,7 @@ runs:
         INPUT_INPUT_FILE: ${{ inputs.input-file }}
         INPUT_TARGET_URL: ${{ inputs.target-url }}
         INPUT_MCP_URL: ${{ inputs.mcp-url }}
+        INPUT_MCP_CMD: ${{ inputs.mcp-cmd }}
         INPUT_ACTION_TOOL: ${{ inputs.action-tool }}
         INPUT_UNDO_TOOL: ${{ inputs.undo-tool }}
         INPUT_PROBE_TOOL: ${{ inputs.probe-tool }}
@@ -200,6 +217,9 @@ runs:
         INPUT_IGNORE_FIELDS: ${{ inputs.ignore-fields }}
         INPUT_SETTLE_MS: ${{ inputs.settle-ms }}
         INPUT_TIMEOUT: ${{ inputs.timeout }}
+        INPUT_RUNS: ${{ inputs.runs }}
+        INPUT_RESET_CMD: ${{ inputs.reset-cmd }}
+        INPUT_MAX_FAIL_RATE: ${{ inputs.max-fail-rate }}
         INPUT_CONCURRENT_ACT_CMD: ${{ inputs.concurrent-act-cmd }}
         INPUT_GUARD_SETUP_HOOK: ${{ inputs.guard-setup-hook }}
         INPUT_COMPENSATION_RULE: ${{ inputs.compensation-rule }}
@@ -225,6 +245,9 @@ runs:
         fi
         if [ -n "$INPUT_MCP_URL" ]; then
           ARGS+=(--mcp-url "$INPUT_MCP_URL")
+        fi
+        if [ -n "$INPUT_MCP_CMD" ]; then
+          ARGS+=(--mcp-cmd "$INPUT_MCP_CMD")
         fi
         if [ -n "$INPUT_ACTION_TOOL" ]; then
           ARGS+=(--action-tool "$INPUT_ACTION_TOOL")
@@ -255,6 +278,15 @@ runs:
         fi
         if [ -n "$INPUT_TIMEOUT" ]; then
           ARGS+=(--timeout "$INPUT_TIMEOUT")
+        fi
+        if [ -n "$INPUT_RUNS" ]; then
+          ARGS+=(--runs "$INPUT_RUNS")
+        fi
+        if [ -n "$INPUT_RESET_CMD" ]; then
+          ARGS+=(--reset "$INPUT_RESET_CMD")
+        fi
+        if [ -n "$INPUT_MAX_FAIL_RATE" ]; then
+          ARGS+=(--max-fail-rate "$INPUT_MAX_FAIL_RATE")
         fi
         if [ -n "$INPUT_CONCURRENT_ACT_CMD" ]; then
           ARGS+=(--concurrent-act "$INPUT_CONCURRENT_ACT_CMD")

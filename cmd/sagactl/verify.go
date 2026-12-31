@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,9 @@ func newVerifyCmd() *cobra.Command {
 		guardSetupHook   string
 		compensationRule string
 		mcpURL           string
+		mcpCmd           string
+		mcpEnv           []string
+		mcpInheritEnv    bool
 		actionTool       string
 		undoTool         string
 		probeTool        string
@@ -46,12 +50,20 @@ func newVerifyCmd() *cobra.Command {
 		asJSON           bool
 		asMarkdown       bool
 		asJUnit          bool
+		runs             int
+		resetCmd         string
+		resetAfter       bool
+		maxFailRate      float64
 	)
 
 	cmd := &cobra.Command{
 		Use:   "verify",
 		Short: "Run the deterministic 6-phase fault-injection contract verifier",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := verify.ValidateMultiRunOptions(runs, maxFailRate); err != nil {
+				return err
+			}
+
 			if suitePath != "" {
 				sr, err := verify.RunSuite(cmd.Context(), suitePath, "")
 				if err != nil {
@@ -101,7 +113,7 @@ func newVerifyCmd() *cobra.Command {
 
 			hasScript := probeCmd != "" || actCmd != "" || undoCmd != ""
 			hasManifest := manifestPath != ""
-			hasMCP := mcpURL != ""
+			hasMCP := mcpURL != "" || mcpCmd != ""
 			modeCount := 0
 			if hasScript {
 				modeCount++
@@ -113,7 +125,10 @@ func newVerifyCmd() *cobra.Command {
 				modeCount++
 			}
 			if modeCount > 1 {
-				return errors.New("script mode (--probe/--act/--undo), --manifest, and --mcp-url are mutually exclusive")
+				return errors.New("script mode (--probe/--act/--undo), --manifest, and --mcp-url/--mcp-cmd are mutually exclusive")
+			}
+			if mcpURL != "" && mcpCmd != "" {
+				return errors.New("--mcp-url and --mcp-cmd are mutually exclusive (choose Streamable HTTP or stdio)")
 			}
 			var ignoreFields []string
 			if ignoreFieldsRaw != "" {
@@ -134,6 +149,9 @@ func newVerifyCmd() *cobra.Command {
 				GuardSetupHook:   guardSetupHook,
 				CompensationRule: compensationRule,
 				MCPURL:           mcpURL,
+				MCPCmd:           mcpCmd,
+				MCPEnv:           mcpEnv,
+				MCPInheritEnv:    mcpInheritEnv,
 				ActionTool:       actionTool,
 				UndoTool:         undoTool,
 				ProbeTool:        probeTool,
@@ -156,7 +174,93 @@ func newVerifyCmd() *cobra.Command {
 			case hasManifest:
 				opts.Mode = verify.ModeManifest
 			default:
-				return errors.New("specify --probe/--act/--undo (script mode), --manifest <path.yaml>, or --mcp-url <url>")
+				return errors.New("specify --probe/--act/--undo (script mode), --manifest <path.yaml>, --mcp-url <url>, or --mcp-cmd <command>")
+			}
+
+			if runs > 1 {
+				mr, err := verify.RunMultiTrials(cmd.Context(), verify.MultiRunOptions{
+					Runs:        runs,
+					ResetCmd:    resetCmd,
+					ResetAfter:  resetAfter,
+					MaxFailRate: maxFailRate,
+					Timeout:     cmdTimeout,
+					Name:        "sagad.verify",
+					WarnWriter:  cmd.ErrOrStderr(),
+				}, func(ctx context.Context, runIndex, _ int, trialEnv []string) (verify.TrialSummary, error) {
+					runOpts := opts
+					runOpts.ExtraEnv = append([]string(nil), trialEnv...)
+					r, rErr := verify.Run(ctx, runOpts)
+					if rErr != nil {
+						return verify.TrialSummary{RunIndex: runIndex, Status: "ERROR", ExitCode: 1, Diff: rErr.Error()}, rErr
+					}
+					var failedPhases []string
+					var firstDiff string
+					for _, p := range r.Phases {
+						if p.Status == verify.StatusFail || p.Status == verify.StatusUnverified {
+							failedPhases = append(failedPhases, string(p.Phase))
+							if firstDiff == "" {
+								firstDiff = p.Detail
+							}
+						}
+					}
+					status := "PASS"
+					if !r.AllPassed {
+						status = "FAIL"
+					}
+					return verify.TrialSummary{
+						RunIndex:     runIndex,
+						Status:       status,
+						DurationMs:   r.DurationMs,
+						FailedPhases: failedPhases,
+						Diff:         firstDiff,
+					}, nil
+				})
+				if err != nil {
+					return err
+				}
+				if reportOut != "" {
+					if err := os.WriteFile(filepath.Clean(reportOut), []byte(mr.FormatMarkdown()), 0o600); err != nil {
+						return fmt.Errorf("write report-out %s: %w", reportOut, err)
+					}
+				}
+				if junitOut != "" {
+					jb, jErr := mr.FormatJUnit()
+					if jErr != nil {
+						return fmt.Errorf("format junit-out: %w", jErr)
+					}
+					cleanJUnit := filepath.Clean(junitOut)
+					if mkErr := os.MkdirAll(filepath.Dir(cleanJUnit), 0o750); mkErr != nil {
+						return fmt.Errorf("prepare junit-out dir %s: %w", cleanJUnit, mkErr)
+					}
+					if jErr := os.WriteFile(cleanJUnit, jb, 0o600); jErr != nil {
+						return fmt.Errorf("write junit-out %s: %w", junitOut, jErr)
+					}
+				}
+				switch {
+				case asJSON:
+					b, err := mr.FormatJSON()
+					if err != nil {
+						return err
+					}
+					_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(b))
+				case asJUnit:
+					b, err := mr.FormatJUnit()
+					if err != nil {
+						return err
+					}
+					_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(b))
+				case asMarkdown:
+					_, _ = fmt.Fprint(cmd.OutOrStdout(), mr.FormatMarkdown())
+				default:
+					_, _ = fmt.Fprint(cmd.OutOrStdout(), mr.FormatText())
+				}
+				if ec := mr.ExitCode(); ec != 0 {
+					return &exitCodeError{
+						code: ec,
+						err:  fmt.Errorf("multi-run verify %s: %d/%d runs failed (%.1f%% > max %.1f%%)", mr.Verdict, mr.FailedRuns, mr.TotalRuns, mr.FailRate*100, mr.MaxFailRate*100),
+					}
+				}
+				return nil
 			}
 
 			report, err := verify.Run(cmd.Context(), opts)
@@ -240,7 +344,10 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&driftHook, "drift-hook", "", "Optional command run out-of-band to simulate drift during CONCURRENT_DRIFT_CAS")
 	cmd.Flags().StringVar(&guardSetupHook, "guard-setup-hook", "", "Optional command run to place live target into a reversibilityGuard-blocking state during GUARD_OR_GATE_BOUNDARY")
 	cmd.Flags().StringVar(&compensationRule, "compensation-rule", "", "Optional net-zero / compensating-entry predicate (e.g. '$.net_balance == 0 && $.has_reversal == true') accepted as COMPENSATED when S2 != S0")
-	cmd.Flags().StringVar(&mcpURL, "mcp-url", "", "Standalone upstream MCP endpoint URL (mcp mode)")
+	cmd.Flags().StringVar(&mcpURL, "mcp-url", "", "Standalone upstream MCP endpoint URL (mcp mode, Streamable HTTP)")
+	cmd.Flags().StringVar(&mcpCmd, "mcp-cmd", "", "Standalone stdio MCP server command to spawn, e.g. 'npx -y @modelcontextprotocol/server-filesystem /tmp' (mcp mode)")
+	cmd.Flags().StringArrayVar(&mcpEnv, "mcp-env", nil, "Explicit KEY=VALUE env entry for --mcp-cmd server (repeatable; host secrets are not inherited by default)")
+	cmd.Flags().BoolVar(&mcpInheritEnv, "mcp-inherit-env", false, "Explicitly allow --mcp-cmd server to inherit the full host environment (including secrets)")
 	cmd.Flags().StringVar(&actionTool, "action-tool", "", "Action tool name (mcp mode)")
 	cmd.Flags().StringVar(&undoTool, "undo-tool", "", "Undo tool name (mcp mode)")
 	cmd.Flags().StringVar(&probeTool, "probe-tool", "", "Optional read-only probe tool name (mcp mode)")
@@ -260,5 +367,9 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON report")
 	cmd.Flags().BoolVar(&asMarkdown, "markdown", false, "Emit GitHub PR comment / step summary markdown report")
 	cmd.Flags().BoolVar(&asJUnit, "junit", false, "Emit JUnit XML report for CI test tabs")
+	cmd.Flags().IntVar(&runs, "runs", 1, "Number of repeated verification trials to execute (>= 1)")
+	cmd.Flags().StringVar(&resetCmd, "reset", "", "Optional fixture reset command executed before each trial")
+	cmd.Flags().BoolVar(&resetAfter, "reset-after", false, "Run --reset once after the final trial completes")
+	cmd.Flags().Float64Var(&maxFailRate, "max-fail-rate", 0.0, "Maximum allowed fraction of failed runs (0.0 to 1.0)")
 	return cmd
 }
