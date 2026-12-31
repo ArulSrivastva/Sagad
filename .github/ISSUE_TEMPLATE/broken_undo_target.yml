@@ -1,0 +1,38 @@
+name: Broken Undo Target
+description: Propose a new real-world rollback failure case for examples/verify-broken-targets/
+title: "[Broken Target]: "
+labels: ["enhancement", "help wanted", "good first issue"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Propose a reproducible failure case where an undo reports success (or crashes mid-flight)
+        but leaves corrupted or residual state behind.
+  - type: input
+    id: target_name
+    attributes:
+      label: Short target name
+      placeholder: e.g. 11-cascade-delete-loss
+    validations:
+      required: true
+  - type: textarea
+    id: failure_mode
+    attributes:
+      label: What breaks in the real world?
+      description: Describe the action, the undo, and the silent leak or corruption left behind.
+    validations:
+      required: true
+  - type: textarea
+    id: expected_detection
+    attributes:
+      label: Expected `sagactl verify` outcome
+      description: Which phase should fail (exit 2) and what residual diff should be printed?
+    validations:
+      required: true
+  - type: checkboxes
+    id: offline
+    attributes:
+      label: Offline & Deterministic
+      options:
+        - label: Can run locally without paid API keys or external SaaS credentials
+          required: true

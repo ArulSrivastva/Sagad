@@ -1,0 +1,35 @@
+# Default repository ownership (4-pod structure).
+# Replace @ArulSrivastva with GitHub Org team slugs (e.g. @org/pod-engine)
+# after transferring the repository to an organization.
+
+# Core Runtime, Ledger & Drivers (Pod: Engine -> @org/pod-engine)
+/packages/core/ledger/          @ArulSrivastva
+/packages/core/saga/            @ArulSrivastva
+/packages/core/gateway/         @ArulSrivastva
+/packages/core/runner/          @ArulSrivastva
+/packages/core/audit/           @ArulSrivastva
+/packages/core/redact/          @ArulSrivastva
+/packages/core/leftovers/       @ArulSrivastva
+/packages/core/watch/           @ArulSrivastva
+
+# Verifier, OCS Schema & CLI (Pod: DevEx -> @org/pod-devex)
+/packages/core/verify/          @ArulSrivastva
+/packages/core/ocs/             @ArulSrivastva
+/packages/core/draft/           @ArulSrivastva
+/schemas/                       @ArulSrivastva
+/cmd/                           @ArulSrivastva
+/action.yml                     @ArulSrivastva
+
+# SDKs, Examples & Community Connectors (Pod: Community -> @org/pod-community)
+/sdks/                          @ArulSrivastva
+/compensators/                  @ArulSrivastva
+/examples/                      @ArulSrivastva
+
+# CI, Docs, Security & Release (Pod: Users/GTM & Maintainers -> @org/maintainers)
+/.github/                       @ArulSrivastva
+/docs/                          @ArulSrivastva
+/README.md                      @ArulSrivastva
+/ROADMAP.md                     @ArulSrivastva
+/CHANGELOG.md                   @ArulSrivastva
+/SECURITY.md                    @ArulSrivastva
+/CONTRIBUTING.md                @ArulSrivastva
