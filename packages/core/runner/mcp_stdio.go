@@ -351,7 +351,11 @@ func (c *MCPStdioClient) killLocked() {
 	c.closed = true
 	_ = c.stdin.Close()
 	_ = procgroup.KillTree(c.cmd)
-	<-c.waitCh
+	// The wait error is expected here: we just killed the process tree,
+	// so a signal exit is not a failure to report.
+	if waitErr := <-c.waitCh; waitErr != nil {
+		_ = waitErr
+	}
 }
 
 // Close ends the session: stdin is closed so a well-behaved server exits
@@ -365,10 +369,17 @@ func (c *MCPStdioClient) Close() error {
 	c.closed = true
 	_ = c.stdin.Close()
 	select {
-	case <-c.waitCh:
+	case waitErr := <-c.waitCh:
+		// Server exited on EOF; surface a non-zero exit to the caller.
+		return waitErr
 	case <-time.After(mcpStdioCloseGrace):
 		_ = procgroup.KillTree(c.cmd)
-		<-c.waitCh
+		// The wait error is expected here: we just killed the process
+		// tree after the grace period, so a signal exit is not a
+		// failure to report.
+		if waitErr := <-c.waitCh; waitErr != nil {
+			_ = waitErr
+		}
 	}
 	return nil
 }
