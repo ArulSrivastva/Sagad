@@ -1,0 +1,51 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: discord.guild_member.add_role
+  version: 0.1.0
+  description: Adds a role to a Discord guild member and removes it on rollback.
+spec:
+  driver: http
+  reversibility: reversible
+  credentialRef: secret://discord/bot_token
+  inputSchema:
+    type: object
+    required: [guild_id, user_id, role_id]
+    additionalProperties: false
+    properties:
+      guild_id:
+        type: string
+        pattern: "^[0-9]{17,20}$"
+      user_id:
+        type: string
+        pattern: "^[0-9]{17,20}$"
+      role_id:
+        type: string
+        pattern: "^[0-9]{17,20}$"
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://discord.com/api/v10/guilds/{{ .input.guild_id }}/members/{{ .input.user_id }}"
+    headers:
+      Authorization: "Bot {{ .secret.value }}"
+    extract:
+      roles: "$.roles"
+  forward:
+    timeoutMs: 10000
+    method: PUT
+    url: "https://discord.com/api/v10/guilds/{{ .input.guild_id }}/members/{{ .input.user_id }}/roles/{{ .input.role_id }}"
+    headers:
+      Authorization: "Bot {{ .secret.value }}"
+  compensate:
+    timeoutMs: 10000
+    method: DELETE
+    url: "https://discord.com/api/v10/guilds/{{ .input.guild_id }}/members/{{ .input.user_id }}/roles/{{ .input.role_id }}"
+    headers:
+      Authorization: "Bot {{ .secret.value }}"
+  driftCheck:
+    mode: strict_cas
+    expression: "current.roles != preflight.roles"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"
+
