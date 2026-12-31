@@ -243,6 +243,36 @@ func (c AuthConfig) AdminUnaryInterceptor() grpc.UnaryServerInterceptor {
 	}
 }
 
+// OperatorAuthMiddleware enforces Operator-only Bearer token authentication on
+// the opt-in Admin HTTP listener and attaches the server-verified operator_id
+// to the request context. Agent tokens are never accepted.
+func (c AuthConfig) OperatorAuthMiddleware(next http.Handler) http.Handler {
+	operators := c.resolvedOperatorTokens()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if c.DevInsecureNoAuth {
+			next.ServeHTTP(w, r.WithContext(WithOperatorID(r.Context(), "dev-operator")))
+			return
+		}
+		tok := extractBearerToken(r.Header.Get("Authorization"))
+		if tok == "" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		// Compare against all configured operator tokens without early exit.
+		matchedID := ""
+		for id, expected := range operators {
+			if subtle.ConstantTimeCompare([]byte(tok), []byte(expected)) == 1 {
+				matchedID = id
+			}
+		}
+		if matchedID == "" {
+			http.Error(w, "forbidden: operator role required", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(WithOperatorID(r.Context(), matchedID)))
+	})
+}
+
 func extractBearerToken(header string) string {
 	parts := strings.SplitN(strings.TrimSpace(header), " ", 2)
 	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {

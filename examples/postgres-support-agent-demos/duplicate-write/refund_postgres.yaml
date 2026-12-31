@@ -1,0 +1,49 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: postgres.demo_orders.refund
+  version: 0.1.0
+  description: Marks an order refunded in Postgres using strictly parameterized SQL and strict_cas rollback.
+  owner: support-ops
+spec:
+  reversibility: reversible
+  driver: postgres
+  credentialRef: secret://postgres/support_rw_dsn
+  retryPolicy:
+    maxAttempts: 3
+    baseBackoffMs: 100
+    maxBackoffMs: 1000
+  inputSchema:
+    type: object
+    required: ["order_id", "amount_cents"]
+    additionalProperties: false
+    properties:
+      order_id:
+        type: string
+        pattern: "^ord_[A-Za-z0-9_]+$"
+      amount_cents:
+        type: integer
+        minimum: 1
+  preflight:
+    timeoutMs: 2000
+    sql: "SELECT status, refunded_cents::text AS refunded_cents FROM demo_orders WHERE id = $1 FOR UPDATE"
+    params: ["{{ .input.order_id }}"]
+    extract:
+      prior_status: "$.status"
+      prior_refunded_cents: "$.refunded_cents"
+  forward:
+    timeoutMs: 3000
+    sql: "UPDATE demo_orders SET status = $1, refunded_cents = CAST($2 AS INTEGER), updated_at = NOW() WHERE id = $3 AND status = $4 AND refunded_cents = CAST($5 AS INTEGER) RETURNING status, refunded_cents::text AS refunded_cents"
+    params: ["refunded", "{{ json .input.amount_cents }}", "{{ .input.order_id }}", "{{ .preflight.prior_status }}", "{{ .preflight.prior_refunded_cents }}"]
+    extract:
+      applied_status: "$.status"
+      applied_refunded_cents: "$.refunded_cents"
+  compensate:
+    timeoutMs: 3000
+    sql: "UPDATE demo_orders SET status = $1, refunded_cents = CAST($2 AS INTEGER), updated_at = NOW() WHERE id = $3 AND status = $4 AND refunded_cents = CAST($5 AS INTEGER) RETURNING status, refunded_cents::text AS refunded_cents"
+    params: ["{{ .preflight.prior_status }}", "{{ .preflight.prior_refunded_cents }}", "{{ .input.order_id }}", "{{ .forward.applied_status }}", "{{ .forward.applied_refunded_cents }}"]
+    extract:
+      restored_status: "$.status"
+      restored_refunded_cents: "$.refunded_cents"
+  driftCheck:
+    mode: strict_cas

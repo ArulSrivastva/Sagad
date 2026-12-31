@@ -62,6 +62,7 @@ func main() {
 	policyPath := flag.String("policy", envOr("SAGAD_POLICY_FILE", ""), "Optional sagad.policy.yaml path")
 	agentAddr := flag.String("agent-addr", envOr("SAGAD_AGENT_ADDR", "127.0.0.1:8080"), "Agent MCP HTTP listen address")
 	adminAddr := flag.String("admin-addr", envOr("SAGAD_ADMIN_ADDR", "127.0.0.1:9090"), "Admin gRPC listen address (or unix:///path)")
+	adminHTTPAddr := flag.String("admin-http-addr", envOr("SAGAD_ADMIN_HTTP_ADDR", ""), "Optional Admin HTTP Decision Card listen address (disabled when empty; never shared with Agent MCP listener)")
 	signingKeyEnv := flag.String("signing-key-env", "SAGAD_AUDIT_KEY", "Env var containing >=32-byte HMAC audit signing key")
 	agentTokenEnv := flag.String("agent-token-env", "SAGAD_AGENT_TOKEN", "Env var containing single legacy agent bearer token")
 	agentTokensEnv := flag.String("agent-tokens", envOr("SAGAD_AGENT_TOKENS", ""), "Comma-separated agent_id=token pairs")
@@ -328,8 +329,26 @@ func main() {
 			Certificates: []tls.Certificate{adminCert},
 		})))
 	}
+	adminSrv := gateway.NewAdminServer(store, exec, gateSvc, signingKey)
 	grpcSrv := grpc.NewServer(grpcOpts...)
-	gateway.RegisterAdminServer(grpcSrv, gateway.NewAdminServer(store, exec, gateSvc, signingKey))
+	gateway.RegisterAdminServer(grpcSrv, adminSrv)
+
+	var adminHTTPSrv *http.Server
+	if strings.TrimSpace(*adminHTTPAddr) != "" {
+		if strings.TrimSpace(*adminHTTPAddr) == strings.TrimSpace(*agentAddr) {
+			logger.Error("--admin-http-addr must not share --agent-addr (Agent MCP listener)")
+			os.Exit(1)
+		}
+		adminHTTPSrv = &http.Server{
+			Addr:              strings.TrimSpace(*adminHTTPAddr),
+			Handler:           gateway.NewAdminHTTPHandler(adminSrv, authCfg),
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			WriteTimeout:      30 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13},
+		}
+	}
 
 	var metricsSrv *http.Server
 	if *metricsAddr != "" {
@@ -382,6 +401,20 @@ func main() {
 			logger.Error("agent HTTP server failed", "error", serveErr)
 		}
 	}()
+	if adminHTTPSrv != nil {
+		go func() {
+			logger.Info("sagad admin HTTP decision card listening", "addr", adminHTTPSrv.Addr, "tls", *adminTLSCert != "")
+			var serveErr error
+			if *adminTLSCert != "" {
+				serveErr = adminHTTPSrv.ListenAndServeTLS(*adminTLSCert, *adminTLSKey)
+			} else {
+				serveErr = adminHTTPSrv.ListenAndServe()
+			}
+			if serveErr != nil && serveErr != http.ErrServerClosed {
+				logger.Error("admin HTTP server failed", "error", serveErr)
+			}
+		}()
+	}
 	if metricsSrv != nil {
 		go func() {
 			logger.Info("sagad metrics HTTP listening", "addr", *metricsAddr)
@@ -402,6 +435,9 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = agentSrv.Shutdown(shutdownCtx)
+	if adminHTTPSrv != nil {
+		_ = adminHTTPSrv.Shutdown(shutdownCtx)
+	}
 	if metricsSrv != nil {
 		_ = metricsSrv.Shutdown(shutdownCtx)
 	}

@@ -14,7 +14,7 @@ metadata:
   owner: payments-platform
 spec:
   reversibility: reversible # read_only | reversible | delayed_recall | irreversible
-  driver: http              # http | postgres | plugin
+  driver: http              # http | postgres | mcp | plugin
   credentialRef: secret://stripe/api_key_restricted_balance
   inputSchema:
     type: object
@@ -55,6 +55,32 @@ In addition to Draft 2020-12 schema validation and `KnownFields(true)` strict YA
 6. `READ_ONLY_MUTATION_FIELDS`: Rejects `compensate` or `recallWindow` on `read_only` manifests.
 7. `RETRY_BACKOFF_INVERSION`: Requires `maxBackoffMs >= baseBackoffMs`.
 8. `DRIFT_CHECK_INCOMPLETE`: Requires `driftCheck.expression` for `http` or a `WHERE` clause in `compensate.sql` for `postgres` when `driftCheck.mode == "strict_cas"`.
+
+## MCP driver transports (`driver: mcp`)
+
+Each MCP operation picks exactly one transport:
+
+- **Streamable HTTP:** `serverUrl` (+ `toolName`, optional `headers` / `argumentsTemplate`).
+- **stdio:** `command` + optional `args` — Sagad spawns the server locally and speaks
+  newline-delimited JSON-RPC 2.0 over stdin/stdout (`initialize`, then `tools/call`), which is
+  how most local/CI MCP servers run. The process tree is killed on timeout or cancellation.
+  Host environment variables are **not** inherited (only a minimal non-secret allowlist such as
+  `PATH`); pass a secret explicitly via templated `env`, e.g. `API_KEY: "{{ .secret.value }}"`.
+
+```yaml
+spec:
+  driver: mcp
+  forward:
+    timeoutMs: 10000
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+    toolName: write_file
+```
+
+The same stdio transport is available standalone in the verifier:
+`sagactl verify --mcp-cmd '<command>' --action-tool <tool> --undo-tool <tool> --probe-tool <tool>`
+(`--mcp-env KEY=VALUE` adds explicit env entries; `--mcp-inherit-env` explicitly opts into
+inheriting the full host environment).
 
 Validate any manifest or directory locally:
 
