@@ -263,12 +263,30 @@ func runStaticLints(file string, m *Manifest) []ValidationError {
 			}
 
 		case DriverMCP:
-			if strings.TrimSpace(op.ServerURL) == "" && strings.TrimSpace(op.URL) == "" {
+			hasStdio := strings.TrimSpace(op.Command) != ""
+			hasHTTP := strings.TrimSpace(op.ServerURL) != "" || strings.TrimSpace(op.URL) != ""
+			if hasStdio && hasHTTP {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeDriverOpMismatch,
+					Field:   prefix + ".command",
+					Message: "mcp driver operations must specify exactly one transport: command/args (stdio) or serverUrl (Streamable HTTP), not both",
+				})
+			}
+			if !hasStdio && !hasHTTP {
 				errs = append(errs, ValidationError{
 					File:    file,
 					Code:    CodeDriverOpMismatch,
 					Field:   prefix + ".serverUrl",
-					Message: "mcp driver operations must specify serverUrl",
+					Message: "mcp driver operations must specify serverUrl (Streamable HTTP) or command (stdio)",
+				})
+			}
+			if !hasStdio && (len(op.Args) > 0 || len(op.Env) > 0) {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeDriverOpMismatch,
+					Field:   prefix + ".args",
+					Message: "mcp args/env require command (stdio transport)",
 				})
 			}
 			if strings.TrimSpace(op.ToolName) == "" {
@@ -303,6 +321,36 @@ func runStaticLints(file string, m *Manifest) []ValidationError {
 					File:    file,
 					Code:    CodeTemplateSandbox,
 					Field:   prefix + ".serverUrl",
+					Message: err.Error(),
+				})
+			}
+		}
+		if op.Command != "" {
+			if err := checkTemplateSandbox(prefix+".command", op.Command); err != nil {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeTemplateSandbox,
+					Field:   prefix + ".command",
+					Message: err.Error(),
+				})
+			}
+		}
+		for i, arg := range op.Args {
+			if err := checkTemplateSandbox(prefix+".args", arg); err != nil {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeTemplateSandbox,
+					Field:   fmt.Sprintf("%s.args[%d]", prefix, i),
+					Message: err.Error(),
+				})
+			}
+		}
+		for k, v := range op.Env {
+			if err := checkTemplateSandbox(prefix+".env."+k, v); err != nil {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeTemplateSandbox,
+					Field:   prefix + ".env." + k,
 					Message: err.Error(),
 				})
 			}

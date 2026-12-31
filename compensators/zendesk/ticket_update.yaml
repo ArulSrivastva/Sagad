@@ -1,0 +1,61 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: zendesk.tickets.update
+  version: 0.1.0
+  description: Updates a Zendesk support ticket status and tags, restoring prior status on rollback.
+spec:
+  driver: http
+  reversibility: reversible
+  credentialRef: secret://zendesk/api_token
+  inputSchema:
+    type: object
+    required: [subdomain, ticket_id, status]
+    properties:
+      subdomain:
+        type: string
+      ticket_id:
+        type: string
+      status:
+        type: string
+      tags:
+        type: array
+        items:
+          type: string
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://{{ .input.subdomain }}.zendesk.com/api/v2/tickets/{{ .input.ticket_id }}.json"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      id: "$.ticket.id"
+      status: "$.ticket.status"
+      updated_at: "$.ticket.updated_at"
+  forward:
+    timeoutMs: 10000
+    method: PUT
+    url: "https://{{ .input.subdomain }}.zendesk.com/api/v2/tickets/{{ .input.ticket_id }}.json"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+    bodyTemplate: '{"ticket":{"status":"{{ .input.status }}"}}'
+    extract:
+      ticket_id: "$.ticket.id"
+      status: "$.ticket.status"
+      updated_at: "$.ticket.updated_at"
+  compensate:
+    timeoutMs: 10000
+    method: PUT
+    url: "https://{{ .input.subdomain }}.zendesk.com/api/v2/tickets/{{ .input.ticket_id }}.json"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+    bodyTemplate: '{"ticket":{"status":"{{ .preflight.status }}"}}'
+  driftCheck:
+    mode: strict_cas
+    expression: "current.status == forward.status"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"

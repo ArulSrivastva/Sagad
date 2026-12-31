@@ -9,3 +9,5 @@
 3dc11237a53ce87b8372eb51c081e08701ad2358:packages/core/redact/redact_test.go:stripe-access-token:19
 3dc11237a53ce87b8372eb51c081e08701ad2358:packages/core/redact/redact_test.go:stripe-access-token:25
 3dc11237a53ce87b8372eb51c081e08701ad2358:packages/core/redact/redact_test.go:stripe-access-token:40
+7bc66c8bdc74cf57c8d25ba0d9d361d954a9f8e4:packages/core/verify/multirun_test.go:stripe-access-token:48
+7bc66c8bdc74cf57c8d25ba0d9d361d954a9f8e4:packages/core/verify/multirun_test.go:stripe-access-token:262

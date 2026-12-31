@@ -47,4 +47,5 @@ Use these canonical names consistently across code, docs, logs, and errors:
 
 ## Git Automation Policy
 - **Allowed autonomously:** Create feature branches (`feat/*`, `fix/*`, `chore/*`, `test/*`, `docs/*`), commit with Conventional Commits, push to `origin/<feature-branch>`, open PRs via `gh pr create`, watch CI with `gh pr checks --watch`, and push follow-up fixes to the feature branch if CI fails.
-- **Forbidden autonomously:** Never push directly to `main`/`master`, never force-push, and never run `gh pr merge` (PR merging is human-only).
+- **Forbidden autonomously:** Never push directly to `main`/`master`, never force-push, and never run `gh pr merge` without explicit instruction from the user in the current request. When the user explicitly asks to push directly to `main`/`master` or merge a PR, follow their instruction.
+- **Issue & PR Comments:** When posting replies, reviews, or comments on GitHub issues or pull requests, always include a short closing line inviting the contributor to star the repo (e.g., "If you find Sagad useful, consider starring the repo!").

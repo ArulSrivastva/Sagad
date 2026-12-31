@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,11 +26,18 @@ func newScoreCmd() *cobra.Command {
 		junitOut        string
 		reportOut       string
 		format          string
+		runs            int
+		resetCmd        string
+		resetAfter      bool
+		maxFailRate     float64
 	)
 	cmd := &cobra.Command{
 		Use:   "score",
 		Short: "Score an AI agent task from 0-100 on sandbox cleanliness",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := verify.ValidateMultiRunOptions(runs, maxFailRate); err != nil {
+				return err
+			}
 			var ignoreFields []string
 			for _, f := range strings.Split(ignoreFieldsRaw, ",") {
 				if t := strings.TrimSpace(f); t != "" {
@@ -39,6 +47,97 @@ func newScoreCmd() *cobra.Command {
 			expectedDiff, err := loadExpectedDiffPaths(expectedDiffRaw)
 			if err != nil {
 				return err
+			}
+
+			if runs > 1 {
+				mr, err := verify.RunMultiTrials(cmd.Context(), verify.MultiRunOptions{
+					Runs:        runs,
+					ResetCmd:    resetCmd,
+					ResetAfter:  resetAfter,
+					MaxFailRate: maxFailRate,
+					Timeout:     timeout,
+					Name:        "sagad.score",
+					WarnWriter:  cmd.ErrOrStderr(),
+				}, func(ctx context.Context, runIndex, _ int, trialEnv []string) (verify.TrialSummary, error) {
+					r, rErr := verify.RunScore(ctx, verify.ScoreOptions{
+						ProbeCmd:        probeCmd,
+						TaskCmd:         taskCmd,
+						ControlProbeCmd: controlProbeCmd,
+						IgnoreFields:    ignoreFields,
+						ExpectedDiff:    expectedDiff,
+						MinScore:        minScore,
+						Timeout:         timeout,
+						ExtraEnv:        append([]string(nil), trialEnv...),
+					})
+					if rErr != nil {
+						return verify.TrialSummary{RunIndex: runIndex, Status: "ERROR", ExitCode: 1, Diff: rErr.Error()}, rErr
+					}
+					scoreVal := r.Score
+					status := "PASS"
+					var failedPhases []string
+					if !r.Passed {
+						status = "FAIL"
+						if len(r.ControlDiffs) > 0 {
+							failedPhases = append(failedPhases, "CONTROL_PROBE_DRIFT")
+						}
+						if len(r.ResidualDiffs) > 0 {
+							failedPhases = append(failedPhases, "RESIDUAL_STATE_DRIFT")
+						}
+						if len(failedPhases) == 0 {
+							failedPhases = append(failedPhases, "SCORE_BELOW_MIN")
+						}
+					}
+					return verify.TrialSummary{
+						RunIndex:     runIndex,
+						Status:       status,
+						DurationMs:   r.DurationMs,
+						FailedPhases: failedPhases,
+						Score:        &scoreVal,
+						Diff:         r.DirtySummary,
+					}, nil
+				})
+				if err != nil {
+					return err
+				}
+				if reportOut != "" {
+					jb, err := mr.FormatJSON()
+					if err != nil {
+						return err
+					}
+					if err := os.WriteFile(filepath.Clean(reportOut), jb, 0o600); err != nil {
+						return fmt.Errorf("write report-out %s: %w", reportOut, err)
+					}
+				}
+				if junitOut != "" {
+					xb, err := mr.FormatJUnit()
+					if err != nil {
+						return err
+					}
+					cleanJUnit := filepath.Clean(junitOut)
+					if mkErr := os.MkdirAll(filepath.Dir(cleanJUnit), 0o750); mkErr != nil {
+						return fmt.Errorf("prepare junit dir %s: %w", cleanJUnit, mkErr)
+					}
+					if err := os.WriteFile(cleanJUnit, xb, 0o600); err != nil {
+						return fmt.Errorf("write junit %s: %w", junitOut, err)
+					}
+				}
+				switch strings.ToLower(strings.TrimSpace(format)) {
+				case "json":
+					jb, err := mr.FormatJSON()
+					if err != nil {
+						return err
+					}
+					_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(jb))
+				default:
+					_, _ = fmt.Fprint(cmd.OutOrStdout(), mr.FormatText())
+				}
+				if ec := mr.ExitCode(); ec != 0 {
+					return &exitCodeError{
+						code: ec,
+						err:  fmt.Errorf("multi-run score %s: %d/%d runs failed (%.1f%% > max %.1f%%)", mr.Verdict, mr.FailedRuns, mr.TotalRuns, mr.FailRate*100, mr.MaxFailRate*100),
+					}
+				}
+				return nil
 			}
 
 			rep, err := verify.RunScore(cmd.Context(), verify.ScoreOptions{
@@ -103,6 +202,10 @@ func newScoreCmd() *cobra.Command {
 	cmd.Flags().StringVar(&junitOut, "junit", "", "Optional path to write JUnit XML scorecard")
 	cmd.Flags().StringVar(&reportOut, "report-out", "", "Optional path to write JSON cleanliness report")
 	cmd.Flags().StringVar(&format, "format", "text", "Output format: text or json")
+	cmd.Flags().IntVar(&runs, "runs", 1, "Number of repeated score trials to execute (>= 1)")
+	cmd.Flags().StringVar(&resetCmd, "reset", "", "Optional fixture reset command executed before each trial")
+	cmd.Flags().BoolVar(&resetAfter, "reset-after", false, "Run --reset once after the final trial completes")
+	cmd.Flags().Float64Var(&maxFailRate, "max-fail-rate", 0.0, "Maximum allowed fraction of failed runs (0.0 to 1.0)")
 	_ = cmd.MarkFlagRequired("probe")
 	_ = cmd.MarkFlagRequired("task")
 	return cmd

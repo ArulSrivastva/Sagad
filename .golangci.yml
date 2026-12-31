@@ -54,6 +54,14 @@ linters:
         linters:
           - gosec
         text: "G204"
+      - path: packages/core/runner/mcp_stdio\.go
+        linters:
+          - gosec
+        text: "G204"
+      - path: packages/core/internal/procgroup/procgroup_windows\.go
+        linters:
+          - gosec
+        text: "G204"
       - path: packages/core/verify/github_live_test\.go
         linters:
           - gosec
