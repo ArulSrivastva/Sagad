@@ -1,0 +1,81 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: shopify.orders.cancel
+  version: 0.1.0
+  description: Cancels a Shopify order after human approval. Cancellation cannot be undone and may affect payments or inventory.
+  owner: commerce-platform
+spec:
+  reversibility: irreversible
+  driver: http
+  credentialRef: secret://shopify/admin_access_token
+  gatePolicy:
+    requireApproval: true
+    timeout: 15m
+    onTimeout: reject
+  # Shopify does not guarantee idempotency for this REST cancellation endpoint.
+  # Never automatically replay an ambiguous cancellation.
+  retryPolicy:
+    maxAttempts: 1
+  inputSchema:
+    type: object
+    required: [shop, order_id, reason]
+    additionalProperties: false
+    properties:
+      shop:
+        type: string
+        description: Shopify store subdomain (without .myshopify.com).
+        pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+        not:
+          pattern: "[^a-z0-9-]"
+      order_id:
+        type: string
+        pattern: "^[1-9][0-9]{0,19}$"
+        not:
+          pattern: "[^0-9]"
+      reason:
+        type: string
+        enum: [customer, inventory, fraud, declined, other]
+  preflight:
+    timeoutMs: 5000
+    method: GET
+    url: "https://{{ .input.shop }}.myshopify.com/admin/api/2026-10/orders/{{ .input.order_id }}.json"
+    headers:
+      X-Shopify-Access-Token: "{{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      order_id: "$.order.id"
+      cancelled_at: "$.order.cancelled_at"
+      updated_at: "$.order.updated_at"
+      financial_status: "$.order.financial_status"
+      fulfillment_status: "$.order.fulfillment_status"
+  forward:
+    timeoutMs: 10000
+    method: POST
+    url: "https://{{ .input.shop }}.myshopify.com/admin/api/2026-10/orders/{{ .input.order_id }}/cancel.json"
+    headers:
+      X-Shopify-Access-Token: "{{ .secret.value }}"
+      Accept: "application/json"
+      Content-Type: "application/json"
+    bodyTemplate: '{"reason":{{ json .input.reason }},"email":false}'
+    extract:
+      order_id: "$.order.id"
+      cancelled_at: "$.order.cancelled_at"
+      updated_at: "$.order.updated_at"
+  # The gate rechecks the preflight snapshot before dispatching forward.
+  # No compensate operation exists; this expression must not imply undoability.
+  driftCheck:
+    mode: strict_cas
+    expression: "current.updated_at == forward.updated_at"
+  irreversible_side_effects:
+    - kind: order_cancellation
+      description: Cancelled Shopify orders cannot be reopened; payments and inventory may also be affected.
+      suggested_remediation: Review the order and payment history before arranging a replacement order manually.
+  audit:
+    redactFields: ["$.headers.X-Shopify-Access-Token"]
+    retentionClass: financial
+  shadow:
+    resourceKey: "shopify_order:{{ .input.shop }}:{{ .input.order_id }}"
+    field: "cancelled"
+    initialValue: false
+    forwardValue: true
