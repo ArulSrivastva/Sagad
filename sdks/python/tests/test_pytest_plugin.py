@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import sys
 import tomllib
+import unittest
 from pathlib import Path
 
-import pytest
+try:
+    import pytest
+except ImportError:  # CI runs unittest discovery without pytest installed
+    raise unittest.SkipTest("pytest is not installed") from None
 
 SDK_ROOT = Path(__file__).resolve().parents[1]
 if str(SDK_ROOT / "src") not in sys.path:
