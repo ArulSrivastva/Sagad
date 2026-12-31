@@ -25,6 +25,10 @@ inputs:
     description: "Optional standalone upstream MCP URL (enables MCP tool-pair mode)"
     required: false
     default: ""
+  mcp-cmd:
+    description: "Optional standalone stdio MCP server command to spawn (enables MCP tool-pair mode over stdin/stdout)"
+    required: false
+    default: ""
   action-tool:
     description: "Action tool name for MCP tool-pair mode"
     required: false
@@ -193,7 +197,7 @@ runs:
 
     - name: Run sagactl verify
       id: run-verify
-      if: ${{ inputs.verify-manifest != '' || inputs.mcp-url != '' || inputs.probe-cmd != '' || inputs.act-cmd != '' || inputs.undo-cmd != '' }}
+      if: ${{ inputs.verify-manifest != '' || inputs.mcp-url != '' || inputs.mcp-cmd != '' || inputs.probe-cmd != '' || inputs.act-cmd != '' || inputs.undo-cmd != '' }}
       shell: bash
       env:
         SAGAD_TEMP: ${{ runner.temp }}
@@ -202,6 +206,7 @@ runs:
         INPUT_INPUT_FILE: ${{ inputs.input-file }}
         INPUT_TARGET_URL: ${{ inputs.target-url }}
         INPUT_MCP_URL: ${{ inputs.mcp-url }}
+        INPUT_MCP_CMD: ${{ inputs.mcp-cmd }}
         INPUT_ACTION_TOOL: ${{ inputs.action-tool }}
         INPUT_UNDO_TOOL: ${{ inputs.undo-tool }}
         INPUT_PROBE_TOOL: ${{ inputs.probe-tool }}
@@ -240,6 +245,9 @@ runs:
         fi
         if [ -n "$INPUT_MCP_URL" ]; then
           ARGS+=(--mcp-url "$INPUT_MCP_URL")
+        fi
+        if [ -n "$INPUT_MCP_CMD" ]; then
+          ARGS+=(--mcp-cmd "$INPUT_MCP_CMD")
         fi
         if [ -n "$INPUT_ACTION_TOOL" ]; then
           ARGS+=(--action-tool "$INPUT_ACTION_TOOL")

@@ -37,11 +37,17 @@ type Options struct {
 	DriftHook        string
 	GuardSetupHook   string
 	CompensationRule string
-	// Standalone MCP tool-pair mode fields.
-	MCPURL     string
-	ActionTool string
-	UndoTool   string
-	ProbeTool  string
+	// Standalone MCP tool-pair mode fields. Exactly one transport:
+	// MCPURL (Streamable HTTP) or MCPCmd (stdio, spawned locally).
+	MCPURL string
+	MCPCmd string
+	// MCPEnv holds explicit KEY=VALUE entries for a stdio MCP server;
+	// host secrets are never inherited unless MCPInheritEnv is set.
+	MCPEnv        []string
+	MCPInheritEnv bool
+	ActionTool    string
+	UndoTool      string
+	ProbeTool     string
 	// Language-agnostic script mode fields.
 	ProbeCmd         string
 	ActCmd           string
@@ -65,7 +71,7 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		switch {
 		case opts.ProbeCmd != "" || opts.ActCmd != "" || opts.UndoCmd != "":
 			opts.Mode = ModeScript
-		case opts.MCPURL != "":
+		case opts.MCPURL != "" || opts.MCPCmd != "":
 			opts.Mode = ModeMCP
 		default:
 			opts.Mode = ModeManifest
@@ -693,10 +699,13 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 }
 
 func runMCPMode(ctx context.Context, opts Options) (*Report, error) {
-	if opts.MCPURL == "" || opts.ActionTool == "" || opts.UndoTool == "" {
-		return nil, errors.New("verify: --mcp-url, --action-tool, and --undo-tool are required in mcp mode")
+	if (opts.MCPURL == "") == (opts.MCPCmd == "") || opts.ActionTool == "" || opts.UndoTool == "" {
+		return nil, errors.New("verify: exactly one of --mcp-url or --mcp-cmd, plus --action-tool and --undo-tool, are required in mcp mode")
 	}
 	report := &Report{ToolName: opts.ActionTool, Mode: ModeMCP}
+	if opts.MCPCmd != "" {
+		return runMCPStdioMode(ctx, opts, report)
+	}
 	client := &http.Client{Timeout: 10 * time.Second}
 	sessionID, protocolVer, _ := runner.DoMCPStreamableHandshake(ctx, client, opts.MCPURL, nil, "sagactl-verify")
 	if sessionID != "" {
@@ -770,6 +779,14 @@ func runMCPMode(ctx context.Context, opts Options) (*Report, error) {
 		return map[string]any{}, nil
 	}
 
+	appendMCPToolPairPhases(report, opts, callTool)
+	report.finalize()
+	return report, nil
+}
+
+// appendMCPToolPairPhases runs the standalone MCP tool-pair phases over
+// either transport (Streamable HTTP or stdio) via callTool.
+func appendMCPToolPairPhases(report *Report, opts Options, callTool func(name string, args map[string]any) (map[string]any, error)) {
 	report.Phases = append(report.Phases, runTimedPhase(PhaseHappyPathRoundtrip, func() (PhaseStatus, string, string, string) {
 		if opts.ProbeTool == "" {
 			return StatusUnverified, "no --probe-tool configured; cannot verify target state restoration", "", ""
@@ -822,6 +839,45 @@ func runMCPMode(ctx context.Context, opts Options) (*Report, error) {
 			Detail: "standalone MCP tool-pair mode (wrap with OCS manifest for full fault injection)",
 		})
 	}
+}
+
+// runMCPStdioMode spawns a local stdio MCP server (--mcp-cmd) and runs
+// the same tool-pair phases as Streamable HTTP mode. The process tree
+// is killed on timeout/cancellation and when verification finishes;
+// host secrets are not passed unless explicitly allowed.
+func runMCPStdioMode(ctx context.Context, opts Options, report *Report) (*Report, error) {
+	argv, err := runner.SplitCommandLine(opts.MCPCmd)
+	if err != nil {
+		return nil, fmt.Errorf("verify: --mcp-cmd: %w", err)
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	startCtx, cancel := context.WithTimeout(ctx, timeout)
+	client, err := runner.StartMCPStdio(startCtx, runner.MCPStdioConfig{
+		Command: argv[0], Args: argv[1:], Env: opts.MCPEnv,
+		InheritEnv: opts.MCPInheritEnv, ClientName: "sagactl-verify",
+	})
+	cancel()
+	if err != nil {
+		return nil, fmt.Errorf("verify: start stdio MCP server: %w", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	callTool := func(name string, args map[string]any) (map[string]any, error) {
+		callCtx, callCancel := context.WithTimeout(ctx, timeout)
+		defer callCancel()
+		result, err := client.CallTool(callCtx, name, args)
+		if err != nil {
+			return nil, err
+		}
+		if isErr, _ := result["isError"].(bool); isErr {
+			return nil, fmt.Errorf("mcp tool %q returned isError=true: %v", name, result["content"])
+		}
+		return result, nil
+	}
+	appendMCPToolPairPhases(report, opts, callTool)
 	report.finalize()
 	return report, nil
 }
