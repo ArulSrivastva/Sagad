@@ -159,6 +159,13 @@ type Operation struct {
 	SQL               string            `json:"sql,omitempty" yaml:"sql,omitempty"`
 	Params            []string          `json:"params,omitempty" yaml:"params,omitempty"`
 	ServerURL                 string            `json:"serverUrl,omitempty" yaml:"serverUrl,omitempty"`
+	// Command/Args select the stdio MCP transport instead of ServerURL:
+	// the driver spawns Command with Args and speaks JSON-RPC over
+	// stdin/stdout. Env entries are templated and are the only way a
+	// secret reaches the child (host env is not inherited by default).
+	Command                   string            `json:"command,omitempty" yaml:"command,omitempty"`
+	Args                      []string          `json:"args,omitempty" yaml:"args,omitempty"`
+	Env                       map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 	ToolName                  string            `json:"toolName,omitempty" yaml:"toolName,omitempty"`
 	ArgumentsTemplate         string            `json:"argumentsTemplate,omitempty" yaml:"argumentsTemplate,omitempty"`
 	DefiniteRejectionStatuses []int             `json:"definiteRejectionStatuses,omitempty" yaml:"definiteRejectionStatuses,omitempty"`

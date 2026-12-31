@@ -1,0 +1,60 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: demo.postgres.refund_api
+  version: 0.1.0
+  description: Issues and reverses a refund against a Postgres-backed HTTP refund service for fault-proxy verification.
+  owner: support-ops
+spec:
+  reversibility: reversible
+  driver: http
+  retryPolicy:
+    maxAttempts: 2
+    baseBackoffMs: 50
+    maxBackoffMs: 100
+  inputSchema:
+    type: object
+    required: ["order_id", "amount_cents", "reason"]
+    additionalProperties: false
+    properties:
+      order_id:
+        type: string
+        pattern: "^ord_[A-Za-z0-9_]+$"
+      amount_cents:
+        type: integer
+        minimum: 1
+      reason:
+        type: string
+        minLength: 1
+  preflight:
+    timeoutMs: 3000
+    method: GET
+    url: "http://127.0.0.1:18091/v1/orders/{{ .input.order_id }}/refund_state"
+    extract:
+      refunded_cents: "$.refunded_cents"
+      active_refund_count: "$.active_refund_count"
+  forward:
+    timeoutMs: 3000
+    method: POST
+    url: "http://127.0.0.1:18091/v1/refunds"
+    headers:
+      Content-Type: "application/json"
+      Idempotency-Key: "{{ .tx.forward_idempotency_key }}"
+    bodyTemplate: '{"order_id": {{ json .input.order_id }}, "amount_cents": {{ json .input.amount_cents }}, "reason": {{ json .input.reason }}}'
+    extract:
+      refund_id: "$.refund_id"
+      order_id: "$.order_id"
+      amount_cents: "$.amount_cents"
+      status: "$.status"
+  compensate:
+    timeoutMs: 3000
+    method: POST
+    url: "http://127.0.0.1:18091/v1/refunds/reverse"
+    headers:
+      Content-Type: "application/json"
+      Idempotency-Key: "{{ .tx.compensate_idempotency_key }}"
+    bodyTemplate: '{"refund_id": {{ json .forward.refund_id }}, "reason": "rollback:{{ .tx.compensate_idempotency_key }}"}'
+    extract:
+      refund_id: "$.refund_id"
+      status: "$.status"
+

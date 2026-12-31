@@ -245,3 +245,75 @@ func (s *Store) Summarize(ctx context.Context, since time.Duration) (*Summary, e
 	})
 	return sum, nil
 }
+
+// ExportEvents returns observed write events without verified undo coverage.
+func (s *Store) ExportEvents(ctx context.Context, since time.Duration) ([]Event, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("watch: store is closed")
+	}
+
+	query := `
+SELECT observed_at, method, tool_name, target_path,
+       classification, undo_coverage, status_code, redacted_detail
+FROM watch_events
+WHERE classification = ?
+  AND undo_coverage != ?
+`
+	args := []any{string(ClassWrite), string(CoverageVerifiedUndo)}
+
+	if since > 0 {
+		cutoff := time.Now().UTC().Add(-since).Format(time.RFC3339Nano)
+		query += ` AND observed_at >= ?`
+		args = append(args, cutoff)
+	}
+
+	query += ` ORDER BY observed_at ASC`
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("watch: export events: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	events := make([]Event, 0)
+
+	for rows.Next() {
+		var ev Event
+		var observedAt string
+		var classification, coverage string
+
+		if err := rows.Scan(
+			&observedAt,
+			&ev.Method,
+			&ev.ToolName,
+			&ev.TargetPath,
+			&classification,
+			&coverage,
+			&ev.StatusCode,
+			&ev.RedactedDetail,
+		); err != nil {
+			return nil, err
+		}
+
+		ev.ObservedAt, err = time.Parse(time.RFC3339Nano, observedAt)
+		if err != nil {
+			return nil, fmt.Errorf("watch: parse observed_at: %w", err)
+		}
+
+		ev.Classification = CallClass(classification)
+		ev.UndoCoverage = UndoCoverage(coverage)
+
+		ev.Method = redact.Scrub(ev.Method)
+		ev.ToolName = redact.Scrub(ev.ToolName)
+		ev.TargetPath = redact.Scrub(ev.TargetPath)
+		ev.RedactedDetail = redact.Scrub(ev.RedactedDetail)
+
+		events = append(events, ev)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return events, nil
+}

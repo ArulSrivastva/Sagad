@@ -63,6 +63,7 @@ func TestVerifyChainCommand(t *testing.T) {
 		{"with a manifest", []string{"--chain", honest, "--manifest", "x.yaml"}, 1, nil, "[chain manifest] were all set"},
 		{"with a suite", []string{"--chain", honest, "--suite", "x.yaml"}, 1, nil, "[chain suite] were all set"},
 		{"with a script", []string{"--chain", honest, "--probe", "x"}, 1, nil, "[chain probe] were all set"},
+		{"with an MCP server", []string{"--chain", honest, "--mcp-cmd", "x"}, 1, nil, "[chain mcp-cmd] were all set"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer

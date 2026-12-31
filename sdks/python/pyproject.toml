@@ -16,5 +16,8 @@ Homepage = "https://github.com/ArulSrivastva/Sagad"
 Repository = "https://github.com/ArulSrivastva/Sagad"
 Issues = "https://github.com/ArulSrivastva/Sagad/issues"
 
+[project.entry-points.pytest11]
+sagad = "sagad.pytest_plugin"
+
 [tool.setuptools.packages.find]
 where = ["src"]

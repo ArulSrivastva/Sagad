@@ -66,3 +66,50 @@ func FuzzSecretRedactor(f *testing.F) {
 		}
 	})
 }
+func TestScrubQueryParameterSecrets(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "API key",
+			input: "api_key=secret123&status=active",
+			want:  "api_key=[REDACTED]&status=active",
+		},
+		{
+			name:  "access token",
+			input: "/api/data?access_token=secret123&page=2",
+			want:  "/api/data?access_token=[REDACTED]&page=2",
+		},
+		{
+			name:  "client secret",
+			input: "client_secret=mysecretvalue",
+			want:  "client_secret=[REDACTED]",
+		},
+		{
+			name:  "password",
+			input: "username=admin&password=secret123",
+			want:  "username=admin&password=[REDACTED]",
+		},
+		{
+			name:  "case insensitive key",
+			input: "X-API-Key=secret123",
+			want:  "X-API-Key=[REDACTED]",
+		},
+		{
+			name:  "ordinary parameters remain unchanged",
+			input: "page=2&status=active",
+			want:  "page=2&status=active",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := Scrub(tt.input)
+			if got != tt.want {
+				t.Errorf("Scrub() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

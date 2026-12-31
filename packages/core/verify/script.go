@@ -71,7 +71,8 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 	report := &Report{ToolName: redact.Scrub(opts.ActCmd), Mode: ModeScript}
 
 	execCmd := func(phase, rawCmd, callKey, actStdout string, extraEnv ...string) (string, error) {
-		env := append(os.Environ(),
+		env := append(os.Environ(), opts.ExtraEnv...)
+		env = append(env,
 			"SAGAD_CALL_KEY="+callKey,
 			"SAGAD_PHASE="+phase,
 			"SAGAD_ACT_STDOUT="+actStdout,

@@ -7,8 +7,9 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/ArulSrivastva/Sagad/packages/core/internal/procgroup"
 )
 
 func runSubprocess(ctx context.Context, timeout time.Duration, rawCmd string, env []string) (stdoutStr, stderrStr string, err error) {
@@ -16,14 +17,8 @@ func runSubprocess(ctx context.Context, timeout time.Duration, rawCmd string, en
 	defer cancel()
 
 	cmd := exec.CommandContext(cctx, "sh", "-c", rawCmd)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = 500 * time.Millisecond
-	cmd.Cancel = func() error {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		return cmd.Process.Kill()
-	}
+	procgroup.Configure(cmd)
 
 	outBuf := &cappedBuffer{max: maxSubprocessOutputBytes}
 	errBuf := &cappedBuffer{max: maxSubprocessOutputBytes}

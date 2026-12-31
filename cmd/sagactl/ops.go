@@ -647,7 +647,44 @@ func newWatchCmd() *cobra.Command {
 	reportCmd.Flags().StringVar(&repSince, "since", "7d", "Lookback window (e.g., 24h, 7d, 30d, all)")
 	reportCmd.Flags().StringVar(&repFormat, "format", "text", "Output format: text, json, markdown")
 
-	cmd.AddCommand(proxyCmd, reportCmd)
+	var (
+		expDB     string
+		expSince  string
+		expFormat string
+		expOut    string
+	)
+
+	exportCmd := &cobra.Command{
+		Use:   "export",
+		Short: "Export observed write events without verified undo coverage",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			out := cmd.OutOrStdout()
+
+			if expOut != "" {
+				file, err := os.Create(expOut)
+				if err != nil {
+					return fmt.Errorf("create export file: %w", err)
+				}
+				defer func() { _ = file.Close() }()
+				out = file
+			}
+
+			return runWatchExport(
+				cmd.Context(),
+				out,
+				expDB,
+				expSince,
+				expFormat,
+			)
+		},
+	}
+
+	exportCmd.Flags().StringVar(&expDB, "db", "sagad-watch.db", "SQLite WAL telemetry database path")
+	exportCmd.Flags().StringVar(&expSince, "since", "7d", "Lookback window (e.g., 24h, 7d, 30d, all)")
+	exportCmd.Flags().StringVar(&expFormat, "format", "json", "Export format: json or csv")
+	exportCmd.Flags().StringVar(&expOut, "out", "", "Output file path (default: stdout)")
+
+	cmd.AddCommand(proxyCmd, reportCmd, exportCmd)
 	return cmd
 }
 
@@ -679,6 +716,33 @@ func runWatchReport(ctx context.Context, out io.Writer, dbPath, sinceStr, format
 		_, _ = fmt.Fprint(out, sum.FormatText())
 	}
 	return nil
+}
+
+func runWatchExport(ctx context.Context, out io.Writer, dbPath, sinceStr, format string) error {
+	since, err := parseLookbackDuration(sinceStr)
+	if err != nil {
+		return err
+	}
+
+	store, err := watch.OpenStore(ctx, dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = store.Close() }()
+
+	events, err := store.ExportEvents(ctx, since)
+	if err != nil {
+		return err
+	}
+
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "json":
+		return watch.WriteEventsJSON(out, events)
+	case "csv":
+		return watch.WriteEventsCSV(out, events)
+	default:
+		return fmt.Errorf("unsupported export format %q: expected json or csv", format)
+	}
 }
 
 func parseLookbackDuration(raw string) (time.Duration, error) {
