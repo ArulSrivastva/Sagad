@@ -23,6 +23,7 @@ const PRCommentMarker = "<!-- sagad-verify-pr-comment -->"
 // PRCommentInput holds sections rendered into the sticky GitHub PR comment.
 type PRCommentInput struct {
 	ReportMarkdown    string
+	TrendMarkdown     string
 	LeftoversMarkdown string
 	WatchMarkdown     string
 	UnverifiedActions []string
@@ -38,6 +39,10 @@ func RenderStickyPRComment(in PRCommentInput) string {
 		b.WriteString("\n\n")
 	} else {
 		b.WriteString("### Sagad Verify\n\n_No verify report output supplied._\n\n")
+	}
+	if strings.TrimSpace(in.TrendMarkdown) != "" {
+		b.WriteString(strings.TrimSpace(in.TrendMarkdown))
+		b.WriteString("\n\n")
 	}
 	if strings.TrimSpace(in.LeftoversMarkdown) != "" {
 		b.WriteString(strings.TrimSpace(in.LeftoversMarkdown))
