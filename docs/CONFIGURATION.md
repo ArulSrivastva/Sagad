@@ -107,7 +107,7 @@ Additional `sagactl verify` options for deeper fault hardening and CI triage:
 - `--torture` (alias `--nastier`): adds `LATE_UNDO_REPLAY`, `ODD_INPUTS_AND_CHAINS` (exact `9007199254740993` `json.Number` vs `float64`, `0`, `-1`, Unicode/emojis, seeded LIFO chains via `--seed`), and `MIDFLIGHT_PERMISSION_REVOKE` (`UNDO_PERMISSION_DENIED` check).
 - `--concurrent-act <cmd>`: interleaves an Agent B mutation between Agent A act and undo (`CONCURRENT_AGENT_SURVIVAL`) to detect stale snapshot overwrites.
 - `--leftovers-out <path>`: writes a scrubbed JSON Leftovers Report (`ResidualDiffs`, `Undone`, declared `spec.leftovers` / `spec.irreversible_side_effects`, and recommendations) on failure or `UNDO_PERMISSION_DENIED`.
-- `sagactl pr-comment`: posts or updates a sticky `<!-- sagad-verify-pr-comment -->` summary on GitHub PRs and optionally flags changed mutating handlers (`--scan-unverified`).
+- `sagactl pr-comment`: posts or updates a sticky `<!-- sagad-verify-pr-comment -->` summary on GitHub PRs and optionally flags changed mutating handlers (`--scan-unverified`). Pass `--report-json` with this run's verify JSON and `--previous-report` with a previous run's JSON to add a trend table (newly fixed, newly failing, changed, new, removed, unchanged). Wiring the trend into `action.yml` with a cached history artifact is a follow-up, not part of this change.
 
 ### Agent Cleanliness Scorer (`sagactl score`)
 

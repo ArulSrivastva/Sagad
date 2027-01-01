@@ -96,7 +96,7 @@ func newPRCommentCmd() *cobra.Command {
 	cmd.Flags().StringVar(&tokenEnv, "token-env", "GITHUB_TOKEN", "Env var containing GitHub API token")
 	cmd.Flags().StringVar(&apiURL, "api-url", "https://api.github.com", "GitHub REST API base URL")
 	cmd.Flags().StringVar(&reportFile, "report-file", "", "Markdown report file from sagactl verify --markdown")
-	cmd.Flags().StringVar(&reportJSON, "report-json", "", "JSON report from this run (sagactl verify --json or --suite --json) to diff against --previous-report")
+	cmd.Flags().StringVar(&reportJSON, "report-json", "", "JSON report from this run to diff against --previous-report: a single sagactl verify --json report or a suite --suite --json report (multi-run --runs reports are not supported)")
 	cmd.Flags().StringVar(&previousReport, "previous-report", "", "Previous run's verify JSON report; renders a newly fixed / newly failing / unchanged trend table")
 	cmd.Flags().StringVar(&leftoversFile, "leftovers-file", "", "Optional JSON leftovers report file")
 	cmd.Flags().StringVar(&watchDB, "watch-db", "", "Optional SQLite watch telemetry DB to include in comment")
