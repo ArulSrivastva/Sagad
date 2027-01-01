@@ -1,0 +1,98 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: airtable.records.update_notes
+  version: 0.1.0
+  description: Updates the Notes text field on an Airtable record and restores the prior value on rollback.
+  owner: community-connectors
+spec:
+  reversibility: reversible
+  driver: http
+  credentialRef: secret://airtable/api_key
+  retryPolicy:
+    maxAttempts: 3
+    baseBackoffMs: 250
+    maxBackoffMs: 2000
+    retryableStatusCodes: [408, 429, 500, 502, 503, 504]
+  inputSchema:
+    type: object
+    required: ["base_id", "table_id", "record_id", "notes"]
+    additionalProperties: false
+    properties:
+      base_id:
+        type: string
+        pattern: "^app[A-Za-z0-9]+$"
+      table_id:
+        type: string
+        pattern: "^tbl[A-Za-z0-9]+$"
+      record_id:
+        type: string
+        pattern: "^rec[A-Za-z0-9]+$"
+      notes:
+        type: string
+        minLength: 1
+        maxLength: 10000
+  # Scope: this connector updates one fixed Airtable text field named "Notes".
+  # It requires an existing, writable Notes text field with a restorable prior
+  # value. Records whose original Notes value is absent are refused (Airtable
+  # omits empty fields from GET responses) because there is no prior value to
+  # restore.
+  # The Accept header references the stored preflight snapshot. If the snapshot
+  # lacks prior_notes (missing key), template rendering fails before any PATCH
+  # is dispatched. A null prior_notes also fails rendering because the urlquery
+  # guard requires a string, so a malformed null snapshot cannot reach forward
+  # in any flow (gated or non-gated). Non-string falsy values (false, 0, empty
+  # collection) fail the same way. An explicit empty-string prior_notes passes
+  # the template and restores as {"fields":{"Notes":""}}; in the normal
+  # (non-gated) flow the undo_preflight assertion also rejects empty values.
+  preflight:
+    timeoutMs: 3000
+    method: GET
+    url: "https://api.airtable.com/v0/{{ .input.base_id }}/{{ .input.table_id }}/{{ .input.record_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+    definiteRejectionStatuses: [400, 401, 403, 404, 422]
+    extract:
+      record_id: "$.id"
+      prior_notes: "$.fields.Notes"
+  undo_preflight:
+    timeoutMs: 3000
+    method: GET
+    url: "https://api.airtable.com/v0/{{ .input.base_id }}/{{ .input.table_id }}/{{ .input.record_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "{{ if .preflight.prior_notes }}application/json{{ else }}{{ urlquery .preflight.prior_notes }}{{ end }}"
+    expected_status: [200]
+    assertions:
+      - path: "$.fields.Notes"
+        not_equals: ""
+  forward:
+    timeoutMs: 5000
+    method: PATCH
+    url: "https://api.airtable.com/v0/{{ .input.base_id }}/{{ .input.table_id }}/{{ .input.record_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+      Accept: "{{ if .preflight.prior_notes }}application/json{{ else }}{{ urlquery .preflight.prior_notes }}{{ end }}"
+    definiteRejectionStatuses: [400, 401, 403, 404, 422]
+    bodyTemplate: '{"fields":{"Notes":{{ json .input.notes }}}}'
+    extract:
+      record_id: "$.id"
+      applied_notes: "$.fields.Notes"
+  compensate:
+    timeoutMs: 5000
+    method: PATCH
+    url: "https://api.airtable.com/v0/{{ .input.base_id }}/{{ .input.table_id }}/{{ .input.record_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+    definiteRejectionStatuses: [400, 401, 403, 404, 422]
+    bodyTemplate: '{"fields":{"Notes":{{ json .preflight.prior_notes }}}}'
+    extract:
+      restored_notes: "$.fields.Notes"
+  driftCheck:
+    mode: strict_cas
+    expression: "current.prior_notes == forward.applied_notes"
+  audit:
+    redactFields: ["$.headers.Authorization"]
+    retentionClass: pii
