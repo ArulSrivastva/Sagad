@@ -27,6 +27,10 @@ const (
 // before its first phase ran). It keeps that entry visible in the trend.
 const trendEntryPhase = "ENTRY_VERDICT"
 
+// trendErrorVerdict is the suite verdict RunSuite records when an entry errors
+// before its phases run.
+const trendErrorVerdict = "ERROR"
+
 // trendPriority orders rendered rows: regressions first, unchanged last.
 var trendPriority = map[TrendChange]int{
 	TrendNewlyFailing: 0,
@@ -151,9 +155,11 @@ func (s *TrendSnapshot) addReportData(data []byte, depth int) error {
 				status = string(StatusUnverified)
 			}
 			if !isEntryVerdict(status) {
-				return fmt.Errorf("verify: target %q has unknown verdict %q", label, status)
+				return fmt.Errorf("verify: target %q has unknown verdict %q", redact.Scrub(label), status)
 			}
-			s.set(label, trendEntryPhase, status)
+			if err := s.set(label, trendEntryPhase, status); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -165,7 +171,7 @@ func (s *TrendSnapshot) addReportData(data []byte, depth int) error {
 
 func (s *TrendSnapshot) addPhases(target string, phases []trendPhase) error {
 	if len(phases) == 0 {
-		return fmt.Errorf("verify: target %q has no phases", target)
+		return fmt.Errorf("verify: target %q has no phases", redact.Scrub(target))
 	}
 	for _, phase := range phases {
 		name := strings.TrimSpace(phase.Phase)
@@ -173,16 +179,18 @@ func (s *TrendSnapshot) addPhases(target string, phases []trendPhase) error {
 			name = strings.TrimSpace(phase.Name)
 		}
 		if name == "" {
-			return fmt.Errorf("verify: target %q has a phase with no name", target)
+			return fmt.Errorf("verify: target %q has a phase with no name", redact.Scrub(target))
 		}
 		status := strings.ToUpper(redact.Scrub(strings.TrimSpace(phase.Status)))
 		if status == "" {
-			return fmt.Errorf("verify: phase %q of target %q has no status", name, target)
+			return fmt.Errorf("verify: phase %q of target %q has no status", redact.Scrub(name), redact.Scrub(target))
 		}
 		if !isPhaseStatus(status) {
-			return fmt.Errorf("verify: phase %q of target %q has unknown status %q", name, target, status)
+			return fmt.Errorf("verify: phase %q of target %q has unknown status %q", redact.Scrub(name), redact.Scrub(target), status)
 		}
-		s.set(target, name, status)
+		if err := s.set(target, name, status); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -201,11 +209,16 @@ func (s *TrendSnapshot) uniqueLabel(label string) string {
 	}
 }
 
-func (s *TrendSnapshot) set(target, phase, status string) {
+func (s *TrendSnapshot) set(target, phase, status string) error {
 	if s.Targets[target] == nil {
 		s.Targets[target] = map[string]string{}
 	}
+	if existing, ok := s.Targets[target][phase]; ok && existing != status {
+		return fmt.Errorf("verify: target %q reports phase %q twice with %q and %q",
+			redact.Scrub(target), redact.Scrub(phase), existing, status)
+	}
 	s.Targets[target][phase] = status
+	return nil
 }
 
 // ComputeTrend compares a previous snapshot against the current one and returns
@@ -221,6 +234,11 @@ func ComputeTrend(prev, cur *TrendSnapshot) []TrendRow {
 		seen[target] = map[string]bool{}
 		entryStatus, hasEntry := cur.Targets[target][trendEntryPhase]
 		carryForward := hasEntry && prev != nil && hasPhaseReport(prev.Targets[target])
+		// The mirror case: the entry only had a verdict last run and now reports
+		// phases, so each new phase starts from that verdict. ERROR -> PASS is a
+		// recovery, not a set of new phases.
+		prevEntryStatus, prevHadEntry := lookupStatus(prev, target, trendEntryPhase)
+		recovered := prevHadEntry && !hasPhaseReport(prev.Targets[target])
 		for _, phase := range sortedMapKeys(cur.Targets[target]) {
 			if phase == trendEntryPhase && carryForward {
 				seen[target][phase] = true
@@ -228,6 +246,9 @@ func ComputeTrend(prev, cur *TrendSnapshot) []TrendRow {
 			}
 			seen[target][phase] = true
 			before, existed := lookupStatus(prev, target, phase)
+			if !existed && recovered && phase != trendEntryPhase {
+				before, existed = prevEntryStatus, true
+			}
 			after := cur.Targets[target][phase]
 			rows = append(rows, TrendRow{
 				Target: target,
@@ -259,8 +280,14 @@ func ComputeTrend(prev, cur *TrendSnapshot) []TrendRow {
 	}
 	if prev != nil {
 		for _, target := range sortedMapKeys(prev.Targets) {
+			curHasPhases := hasPhaseReport(cur.Targets[target])
 			for _, phase := range sortedMapKeys(prev.Targets[target]) {
 				if seen[target][phase] {
+					continue
+				}
+				// A verdict-only previous run is not a "removed" phase once the
+				// entry reports phases again; it was carried into those rows.
+				if phase == trendEntryPhase && curHasPhases {
 					continue
 				}
 				rows = append(rows, TrendRow{
@@ -315,7 +342,7 @@ func isPhaseStatus(status string) bool {
 // isEntryVerdict reports whether a suite verdict is one RunSuite can emit.
 func isEntryVerdict(verdict string) bool {
 	switch verdict {
-	case string(StatusPass), string(StatusFail), "ERROR":
+	case string(StatusPass), string(StatusFail), trendErrorVerdict:
 		return true
 	default:
 		return false
@@ -326,7 +353,10 @@ func isEntryVerdict(verdict string) bool {
 // rollback. SKIP is neither a pass nor a failure: a move to or from SKIP is
 // reported as changed, not as a fix or a regression.
 func isFailingStatus(status string) bool {
-	return status == string(StatusFail) || status == string(StatusUnverified)
+	// ERROR is the suite verdict RunSuite sets when an entry fails before it
+	// can produce phases (suite.go), so a previously passing phase that now
+	// carries an ERROR verdict is a regression, not an unrelated change.
+	return status == string(StatusFail) || status == string(StatusUnverified) || status == trendErrorVerdict
 }
 
 func hasPhaseReport(phases map[string]string) bool {

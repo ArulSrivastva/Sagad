@@ -31,7 +31,7 @@ const trendSuiteReportJSON = `{
         ]
       }
     },
-    {"name": "http-broken", "verdict": "FAIL", "error": "boom"}
+    {"name": "http-broken", "verdict": "ERROR", "error": "boom"}
   ],
   "all_passed": false
 }`
@@ -61,7 +61,7 @@ func TestLoadTrendSnapshotAcceptsSuiteReportAndEntryVerdicts(t *testing.T) {
 	if snap.Targets["stripe-refund"]["CONCURRENT_DRIFT_CAS"] != "UNVERIFIED" {
 		t.Fatalf("nested suite phase lost: %#v", snap.Targets["stripe-refund"])
 	}
-	if snap.Targets["http-broken"]["ENTRY_VERDICT"] != "FAIL" {
+	if snap.Targets["http-broken"]["ENTRY_VERDICT"] != "ERROR" {
 		t.Fatalf("entry without a phase report must keep its verdict: %#v", snap.Targets["http-broken"])
 	}
 }
@@ -184,11 +184,11 @@ func TestComputeTrendWithoutPreviousRunMarksEverythingNew(t *testing.T) {
 func TestRenderTrendMarkdownSummarisesAndEscapes(t *testing.T) {
 	previous := `{"suite_name":"nightly","entries":[
 		{"name":"stripe|refund","verdict":"FAIL","report":{"phases":[{"phase":"HAPPY_PATH_ROUNDTRIP","status":"FAIL"}]}},
-		{"name":"http-broken","verdict":"FAIL"}
+		{"name":"http-broken","verdict":"ERROR"}
 	]}`
 	current := `{"suite_name":"nightly","entries":[
 		{"name":"stripe|refund","verdict":"PASS","report":{"phases":[{"phase":"HAPPY_PATH_ROUNDTRIP","status":"PASS"}]}},
-		{"name":"http-broken","verdict":"FAIL"}
+		{"name":"http-broken","verdict":"ERROR"}
 	]}`
 	prevSnap, err := verify.LoadTrendSnapshot([]byte(previous))
 	if err != nil {
@@ -205,7 +205,7 @@ func TestRenderTrendMarkdownSummarisesAndEscapes(t *testing.T) {
 		"Compared with `previous.json`: 1 newly fixed, 0 newly failing, 0 changed, 0 new, 0 removed, 1 unchanged.",
 		"| Target | Phase | Before | After | Change |",
 		"| stripe\\|refund | HAPPY_PATH_ROUNDTRIP | FAIL | PASS | newly fixed |",
-		"| http-broken | ENTRY_VERDICT | FAIL | FAIL | unchanged |",
+		"| http-broken | ENTRY_VERDICT | ERROR | ERROR | unchanged |",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("rendered trend missing %q:\n%s", want, out)
@@ -333,7 +333,7 @@ func TestComputeTrendCarriesPhasesForwardWhenAnEntryOnlyReportsAVerdict(t *testi
 		{"phase":"IDEMPOTENT_UNDO_REPEAT","status":"PASS"}
 	]}}]}`
 	// This run the entry errored before any phase ran, so it only has a verdict.
-	current := `{"entries":[{"name":"stripe-refund","verdict":"FAIL","error":"upstream 500"}]}`
+	current := `{"entries":[{"name":"stripe-refund","verdict":"ERROR","error":"upstream 500"}]}`
 	prevSnap, err := verify.LoadTrendSnapshot([]byte(previous))
 	if err != nil {
 		t.Fatalf("previous snapshot: %v", err)
@@ -357,5 +357,39 @@ func TestLoadTrendSnapshotRejectsStrayTrailingDelimiter(t *testing.T) {
 	_, err := verify.LoadTrendSnapshot([]byte(`{"phases":[{"phase":"A","status":"PASS"}]} ]`))
 	if err == nil || !strings.Contains(err.Error(), "trailing data") {
 		t.Fatalf("want a trailing-data error, got %v", err)
+	}
+}
+
+func TestComputeTrendRecoversFromAnEntryError(t *testing.T) {
+	// RunSuite records verdict ERROR with no report when an entry fails before
+	// its phases, so the recovery direction must read as newly fixed.
+	previous := `{"entries":[{"name":"stripe-refund","verdict":"ERROR","error":"upstream 500"}]}`
+	current := `{"entries":[{"name":"stripe-refund","verdict":"PASS","report":{"phases":[
+		{"phase":"HAPPY_PATH_ROUNDTRIP","status":"PASS"}
+	]}}]}`
+	prevSnap, err := verify.LoadTrendSnapshot([]byte(previous))
+	if err != nil {
+		t.Fatalf("previous snapshot: %v", err)
+	}
+	curSnap, err := verify.LoadTrendSnapshot([]byte(current))
+	if err != nil {
+		t.Fatalf("current snapshot: %v", err)
+	}
+	rows := verify.ComputeTrend(prevSnap, curSnap)
+	if len(rows) != 1 {
+		t.Fatalf("want 1 row, got %#v", rows)
+	}
+	if rows[0].Change != verify.TrendNewlyFixed {
+		t.Fatalf("recovery from an entry ERROR must read as newly fixed, got %#v", rows[0])
+	}
+}
+
+func TestLoadTrendSnapshotRejectsDuplicatePhases(t *testing.T) {
+	_, err := verify.LoadTrendSnapshot([]byte(`{"phases":[
+		{"phase":"HAPPY_PATH_ROUNDTRIP","status":"FAIL"},
+		{"phase":"HAPPY_PATH_ROUNDTRIP","status":"PASS"}
+	]}`))
+	if err == nil || !strings.Contains(err.Error(), "twice") {
+		t.Fatalf("want a duplicate-phase error, got %v", err)
 	}
 }
