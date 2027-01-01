@@ -72,8 +72,13 @@ func TestLoadTrendSnapshotAcceptsReportList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadTrendSnapshot(list): %v", err)
 	}
-	if len(snap.Targets) != 1 {
-		t.Fatalf("want 1 merged target, got %#v", snap.Targets)
+	// Two runs of the same target stay distinct and are labelled in list order,
+	// so the same list always produces the same labels on both sides of a diff.
+	if len(snap.Targets) != 2 {
+		t.Fatalf("want 2 targets for 2 reports, got %#v", snap.Targets)
+	}
+	if _, ok := snap.Targets["checkout#2"]; !ok {
+		t.Fatalf("second run of the same target must get a stable label, got %#v", snap.Targets)
 	}
 }
 
@@ -248,5 +253,107 @@ func TestRenderStickyPRCommentIncludesTrend(t *testing.T) {
 	}
 	if strings.Count(body, verify.PRCommentMarker) != 1 {
 		t.Fatalf("expected exactly one sticky marker:\n%s", body)
+	}
+}
+
+func TestComputeTrendTreatsSkipAsChangedNotFixedOrFailing(t *testing.T) {
+	cases := []struct {
+		name   string
+		before string
+		after  string
+		want   verify.TrendChange
+	}{
+		{name: "pass to skip", before: "PASS", after: "SKIP", want: verify.TrendChanged},
+		{name: "skip to pass", before: "SKIP", after: "PASS", want: verify.TrendChanged},
+		{name: "fail to pass", before: "FAIL", after: "PASS", want: verify.TrendNewlyFixed},
+		{name: "unverified to pass", before: "UNVERIFIED", after: "PASS", want: verify.TrendNewlyFixed},
+		{name: "pass to unverified", before: "PASS", after: "UNVERIFIED", want: verify.TrendNewlyFailing},
+		{name: "fail to unverified", before: "FAIL", after: "UNVERIFIED", want: verify.TrendChanged},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			previous := `{"tool_name":"checkout","phases":[{"phase":"HAPPY_PATH_ROUNDTRIP","status":"` + tc.before + `"}]}`
+			current := `{"tool_name":"checkout","phases":[{"phase":"HAPPY_PATH_ROUNDTRIP","status":"` + tc.after + `"}]}`
+			prevSnap, err := verify.LoadTrendSnapshot([]byte(previous))
+			if err != nil {
+				t.Fatalf("previous snapshot: %v", err)
+			}
+			curSnap, err := verify.LoadTrendSnapshot([]byte(current))
+			if err != nil {
+				t.Fatalf("current snapshot: %v", err)
+			}
+			rows := verify.ComputeTrend(prevSnap, curSnap)
+			if len(rows) != 1 || rows[0].Change != tc.want {
+				t.Fatalf("%s -> %s classified %#v, want %q", tc.before, tc.after, rows, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadTrendSnapshotKeepsDuplicateEntryNamesApart(t *testing.T) {
+	// Two entries share a name; the second passes while the first fails. If the
+	// label collided, the later PASS would overwrite the FAIL and hide a
+	// regression against a previous run.
+	previous := `{"entries":[
+		{"name":"refund","verdict":"PASS","report":{"phases":[{"phase":"HAPPY_PATH_ROUNDTRIP","status":"PASS"}]}},
+		{"name":"refund","verdict":"PASS","report":{"phases":[{"phase":"HAPPY_PATH_ROUNDTRIP","status":"PASS"}]}}
+	]}`
+	current := `{"entries":[
+		{"name":"refund","verdict":"FAIL","report":{"phases":[{"phase":"HAPPY_PATH_ROUNDTRIP","status":"FAIL"}]}},
+		{"name":"refund","verdict":"PASS","report":{"phases":[{"phase":"HAPPY_PATH_ROUNDTRIP","status":"PASS"}]}}
+	]}`
+	prevSnap, err := verify.LoadTrendSnapshot([]byte(previous))
+	if err != nil {
+		t.Fatalf("previous snapshot: %v", err)
+	}
+	curSnap, err := verify.LoadTrendSnapshot([]byte(current))
+	if err != nil {
+		t.Fatalf("current snapshot: %v", err)
+	}
+	if len(curSnap.Targets) != 2 {
+		t.Fatalf("want 2 distinct targets for duplicate names, got %#v", curSnap.Targets)
+	}
+	rows := verify.ComputeTrend(prevSnap, curSnap)
+	failing := 0
+	for _, row := range rows {
+		if row.Change == verify.TrendNewlyFailing {
+			failing++
+		}
+	}
+	if failing != 1 {
+		t.Fatalf("want exactly 1 newly failing row, got %d: %#v", failing, rows)
+	}
+}
+
+func TestComputeTrendCarriesPhasesForwardWhenAnEntryOnlyReportsAVerdict(t *testing.T) {
+	previous := `{"entries":[{"name":"stripe-refund","verdict":"PASS","report":{"phases":[
+		{"phase":"HAPPY_PATH_ROUNDTRIP","status":"PASS"},
+		{"phase":"IDEMPOTENT_UNDO_REPEAT","status":"PASS"}
+	]}}]}`
+	// This run the entry errored before any phase ran, so it only has a verdict.
+	current := `{"entries":[{"name":"stripe-refund","verdict":"FAIL","error":"upstream 500"}]}`
+	prevSnap, err := verify.LoadTrendSnapshot([]byte(previous))
+	if err != nil {
+		t.Fatalf("previous snapshot: %v", err)
+	}
+	curSnap, err := verify.LoadTrendSnapshot([]byte(current))
+	if err != nil {
+		t.Fatalf("current snapshot: %v", err)
+	}
+	rows := verify.ComputeTrend(prevSnap, curSnap)
+	if len(rows) != 2 {
+		t.Fatalf("want the 2 previous phases carried forward, got %#v", rows)
+	}
+	for _, row := range rows {
+		if row.Change != verify.TrendNewlyFailing {
+			t.Fatalf("row %#v: an entry that stopped reporting phases must read as a regression", row)
+		}
+	}
+}
+
+func TestLoadTrendSnapshotRejectsStrayTrailingDelimiter(t *testing.T) {
+	_, err := verify.LoadTrendSnapshot([]byte(`{"phases":[{"phase":"A","status":"PASS"}]} ]`))
+	if err == nil || !strings.Contains(err.Error(), "trailing data") {
+		t.Fatalf("want a trailing-data error, got %v", err)
 	}
 }

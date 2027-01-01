@@ -128,8 +128,10 @@ func (s *TrendSnapshot) addReportData(data []byte, depth int) error {
 	if err := dec.Decode(&doc); err != nil {
 		return fmt.Errorf("verify: parse report: %w", err)
 	}
-	if dec.More() {
-		return fmt.Errorf("verify: trailing data after JSON object")
+	if offset := dec.InputOffset(); offset < int64(len(data)) {
+		if trailing := strings.TrimSpace(string(data[offset:])); trailing != "" {
+			return fmt.Errorf("verify: trailing data after JSON object")
+		}
 	}
 	if len(doc.Entries) > 0 {
 		for i, entry := range doc.Entries {
@@ -137,13 +139,14 @@ func (s *TrendSnapshot) addReportData(data []byte, depth int) error {
 			if label == "" {
 				label = fmt.Sprintf("entry-%d", i+1)
 			}
+			label = s.uniqueLabel(label)
 			if entry.Report != nil {
 				if err := s.addPhases(label, entry.Report.Phases); err != nil {
 					return err
 				}
 				continue
 			}
-			status := strings.ToUpper(strings.TrimSpace(entry.Verdict))
+			status := strings.ToUpper(redact.Scrub(strings.TrimSpace(entry.Verdict)))
 			if status == "" {
 				status = string(StatusUnverified)
 			}
@@ -152,7 +155,7 @@ func (s *TrendSnapshot) addReportData(data []byte, depth int) error {
 		return nil
 	}
 	if len(doc.Phases) > 0 {
-		return s.addPhases(firstNonEmpty(doc.Target, doc.ToolName, doc.Name, "verify"), doc.Phases)
+		return s.addPhases(s.uniqueLabel(firstNonEmpty(doc.Target, doc.ToolName, doc.Name, "verify")), doc.Phases)
 	}
 	return fmt.Errorf("verify: report has no phases")
 }
@@ -169,13 +172,27 @@ func (s *TrendSnapshot) addPhases(target string, phases []trendPhase) error {
 		if name == "" {
 			return fmt.Errorf("verify: target %q has a phase with no name", target)
 		}
-		status := strings.ToUpper(strings.TrimSpace(phase.Status))
+		status := strings.ToUpper(redact.Scrub(strings.TrimSpace(phase.Status)))
 		if status == "" {
 			return fmt.Errorf("verify: phase %q of target %q has no status", name, target)
 		}
 		s.set(target, name, status)
 	}
 	return nil
+}
+
+// uniqueLabel keeps two suite entries with the same name from collapsing into
+// one target, where a later PASS could hide an earlier FAIL.
+func (s *TrendSnapshot) uniqueLabel(label string) string {
+	if _, exists := s.Targets[label]; !exists {
+		return label
+	}
+	for i := 2; ; i++ {
+		candidate := fmt.Sprintf("%s#%d", label, i)
+		if _, exists := s.Targets[candidate]; !exists {
+			return candidate
+		}
+	}
 }
 
 func (s *TrendSnapshot) set(target, phase, status string) {
@@ -196,7 +213,13 @@ func ComputeTrend(prev, cur *TrendSnapshot) []TrendRow {
 	seen := map[string]map[string]bool{}
 	for _, target := range sortedMapKeys(cur.Targets) {
 		seen[target] = map[string]bool{}
+		entryStatus, hasEntry := cur.Targets[target][trendEntryPhase]
+		carryForward := hasEntry && prev != nil && hasPhaseReport(prev.Targets[target])
 		for _, phase := range sortedMapKeys(cur.Targets[target]) {
+			if phase == trendEntryPhase && carryForward {
+				seen[target][phase] = true
+				continue
+			}
 			seen[target][phase] = true
 			before, existed := lookupStatus(prev, target, phase)
 			after := cur.Targets[target][phase]
@@ -207,6 +230,25 @@ func ComputeTrend(prev, cur *TrendSnapshot) []TrendRow {
 				After:  after,
 				Change: classifyTrend(before, after, existed),
 			})
+		}
+		// An entry that reported phases last run but only a verdict this run
+		// (it errored before its first phase) must show as regressions of its
+		// previous phases, not as one new row plus a pile of removals.
+		if carryForward {
+			for _, phase := range sortedMapKeys(prev.Targets[target]) {
+				if phase == trendEntryPhase || seen[target][phase] {
+					continue
+				}
+				seen[target][phase] = true
+				before := prev.Targets[target][phase]
+				rows = append(rows, TrendRow{
+					Target: target,
+					Phase:  phase,
+					Before: before,
+					After:  entryStatus,
+					Change: classifyTrend(before, entryStatus, true),
+				})
+			}
 		}
 	}
 	if prev != nil {
@@ -243,13 +285,29 @@ func classifyTrend(before, after string, existed bool) TrendChange {
 		return TrendNew
 	case before == after:
 		return TrendUnchanged
-	case after == string(StatusPass):
+	case isFailingStatus(before) && after == string(StatusPass):
 		return TrendNewlyFixed
-	case before == string(StatusPass):
+	case before == string(StatusPass) && isFailingStatus(after):
 		return TrendNewlyFailing
 	default:
 		return TrendChanged
 	}
+}
+
+// isFailingStatus reports whether a status records a failed or unproven
+// rollback. SKIP is neither a pass nor a failure: a move to or from SKIP is
+// reported as changed, not as a fix or a regression.
+func isFailingStatus(status string) bool {
+	return status == string(StatusFail) || status == string(StatusUnverified)
+}
+
+func hasPhaseReport(phases map[string]string) bool {
+	for phase := range phases {
+		if phase != trendEntryPhase {
+			return true
+		}
+	}
+	return false
 }
 
 func lookupStatus(snap *TrendSnapshot, target, phase string) (string, bool) {
