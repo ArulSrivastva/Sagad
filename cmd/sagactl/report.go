@@ -14,7 +14,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// reportSummary is the dated, redacted aggregate written by `sagactl report`.
+// reportSummary is the dated, redacted aggregate export written by `sagactl report`.
 // It intentionally contains counts and scrubbed failure details only: raw
 // phase before/after snapshots and other input fields are never copied out.
 type reportSummary struct {
