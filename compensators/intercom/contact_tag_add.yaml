@@ -1,0 +1,54 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: intercom.contacts.add_tag
+  version: 0.1.0
+  description: Attach a new tag to a contact and remove it on rollback.
+spec:
+  driver: http
+  reversibility: reversible
+  credentialRef: secret://intercom/access_token
+  inputSchema:
+    type: object
+    required: [contact_id, tag_id]
+    additionalProperties: false
+    properties:
+      contact_id:
+        type: string
+        pattern: "^[a-zA-Z0-9_-]+$"
+      tag_id:
+        type: string
+        pattern: "^[0-9]+$"
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://api.intercom.io/contacts/{{ .input.contact_id }}/tags"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: application/json
+    extract:
+      tags: "$.data"
+  forward:
+    timeoutMs: 10000
+    method: POST
+    url: "https://api.intercom.io/contacts/{{ .input.contact_id }}/tags"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: application/json
+      Content-Type: application/json
+    bodyTemplate: '{"id":"{{ .input.tag_id }}"}'
+    extract:
+      tag_id: "$.id"
+  compensate:
+    timeoutMs: 10000
+    method: DELETE
+    url: "https://api.intercom.io/contacts/{{ .input.contact_id }}/tags/{{ .forward.tag_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: application/json
+  # Compare membership by ID. Intercom does not guarantee tag order.
+  driftCheck:
+    mode: strict_cas
+    expression: "current.tags added_id forward.tag_id"
+  audit:
+    redactFields: ["$.headers.Authorization"]

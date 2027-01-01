@@ -463,12 +463,20 @@ func isRetryableHTTPStatus(m *ocs.Manifest, code int) bool {
 	return false
 }
 
-// EvalConditionExpression safely evaluates simple "lhs == rhs" or "lhs != rhs" expressions
+// EvalConditionExpression checks equality, inequality or a single ID addition
 // without arbitrary eval. Field lookups resolve against current preflight, forward, or literal booleans/strings.
 func EvalConditionExpression(expr string, current, preflight, forward map[string]any) (bool, error) {
 	trimmed := strings.TrimSpace(expr)
 	if trimmed == "" {
 		return true, nil
+	}
+	if fields := strings.Fields(trimmed); len(fields) == 3 && fields[1] == "added_id" {
+		if !strings.HasPrefix(fields[0], "current.") || !strings.HasPrefix(fields[2], "forward.") {
+			return false, errors.New("added_id requires current and forward fields")
+		}
+		key := strings.TrimPrefix(fields[0], "current.")
+		id, _ := forward[strings.TrimPrefix(fields[2], "forward.")].(string)
+		return singleIDAdded(preflight[key], current[key], id)
 	}
 	var op string
 	var parts []string
@@ -528,4 +536,42 @@ func resolveDriftOperand(token string, current, preflight, forward map[string]an
 		}
 		return ExtractDotPath(forward, token)
 	}
+}
+
+// singleIDAdded requires exactly one new membership. A reordered list is
+// equivalent, but a duplicate, missing ID or concurrent change is unsafe.
+func singleIDAdded(before, after any, id string) (bool, error) {
+	ids := func(value any) (map[string]bool, error) {
+		rows, ok := value.([]any)
+		if !ok || rows == nil {
+			return nil, errors.New("added_id expects a JSON array")
+		}
+		seen := make(map[string]bool, len(rows))
+		for _, row := range rows {
+			obj, _ := row.(map[string]any)
+			key, _ := obj["id"].(string)
+			if key == "" || seen[key] {
+				return nil, errors.New("added_id requires unique nonempty string IDs")
+			}
+			seen[key] = true
+		}
+		return seen, nil
+	}
+	original, err := ids(before)
+	if err != nil {
+		return false, err
+	}
+	current, err := ids(after)
+	if err != nil {
+		return false, err
+	}
+	if original[id] || !current[id] || len(current) != len(original)+1 {
+		return false, nil
+	}
+	for key := range original {
+		if !current[key] {
+			return false, nil
+		}
+	}
+	return true, nil
 }
