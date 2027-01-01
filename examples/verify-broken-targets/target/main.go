@@ -1,5 +1,5 @@
-// Command target implements the 10 runnable broken-undo benchmark modes
-// (01-honest + 9 broken modes) backed by a local JSON state file.
+// Command target implements the runnable broken-undo benchmark modes
+// (honest/fixed controls + broken modes) backed by a local JSON state file.
 package main
 
 import (
@@ -14,9 +14,10 @@ import (
 )
 
 type callDelta struct {
-	Amount   int64  `json:"amount"`
-	PrevNote string `json:"prev_note,omitempty"`
-	HadNote  bool   `json:"had_note,omitempty"`
+	Amount        int64  `json:"amount"`
+	PrevNote      string `json:"prev_note,omitempty"`
+	HadNote       bool   `json:"had_note,omitempty"`
+	PrevScheduled string `json:"prev_scheduled,omitempty"`
 }
 
 type state struct {
@@ -30,6 +31,7 @@ type state struct {
 	SnapshotNote      string               `json:"snapshot_note,omitempty"`
 	SnapshotAgentB    int64                `json:"snapshot_agent_b,omitempty"`
 	PrecCorrupted     bool                 `json:"prec_corrupted,omitempty"`
+	ScheduledAt       string               `json:"scheduled_at,omitempty"`
 	UpdatedAt         string               `json:"updated_at"`
 }
 
@@ -63,6 +65,51 @@ func saveState(path string, s state) {
 	_ = os.WriteFile(path, raw, 0o600)
 }
 
+const (
+	dstBrokenMode = "16-timezone-dst-drift"
+	dstFixedMode  = "16-timezone-dst-drift-fixed"
+
+	// 01:30 EST on 2026-11-01: the second time New York clocks read 01:30 that night.
+	dstInstant = "2026-11-01T06:30:00Z"
+	naiveTime  = "2006-01-02T15:04:05"
+)
+
+// Fixed offsets keep the scenario independent of the host timezone and tzdata.
+var (
+	edt = time.FixedZone("EDT", -4*60*60)
+	est = time.FixedZone("EST", -5*60*60)
+)
+
+func isTimezoneMode(mode string) bool {
+	return mode == dstBrokenMode || mode == dstFixedMode
+}
+
+// postpone returns the instant one day after scheduled, plus the value undo will restore from.
+func postpone(mode, scheduled string) (next, saved string, err error) {
+	at, err := time.Parse(time.RFC3339, scheduled)
+	if err != nil {
+		return "", "", err
+	}
+	next = at.Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	if mode == dstBrokenMode {
+		// Bug: keeps only the local wall clock and drops the UTC offset.
+		return next, at.In(est).Format(naiveTime), nil
+	}
+	return next, at.UTC().Format(time.RFC3339), nil
+}
+
+func restoreScheduled(mode, saved string) (string, error) {
+	if mode == dstBrokenMode {
+		// An ambiguous wall time resolves to its first occurrence, still on daylight time.
+		at, err := time.ParseInLocation(naiveTime, saved, edt)
+		if err != nil {
+			return "", err
+		}
+		return at.UTC().Format(time.RFC3339), nil
+	}
+	return saved, nil
+}
+
 func normalizeMode(m string) string {
 	switch m {
 	case "honest", "01-honest":
@@ -85,6 +132,10 @@ func normalizeMode(m string) string {
 		return "09-silent-auth-swallow"
 	case "unicode-precision-corrupt", "10-unicode-precision-corrupt":
 		return "10-unicode-precision-corrupt"
+	case "timezone-dst-drift", dstBrokenMode:
+		return dstBrokenMode
+	case "timezone-dst-drift-fixed", dstFixedMode:
+		return dstFixedMode
 	default:
 		return m
 	}
@@ -136,7 +187,7 @@ func parseDelta(mode string, defaultDelta int64) (int64, string, bool) {
 }
 
 func main() {
-	modeFlag := flag.String("mode", "01-honest", "Target behavior mode (01-honest through 10-unicode-precision-corrupt)")
+	modeFlag := flag.String("mode", "01-honest", "Target behavior mode (for example 01-honest or 16-timezone-dst-drift)")
 	stateFile := flag.String("state", "state.json", "Path to local state JSON file")
 	op := flag.String("op", "probe", "Operation: probe, act, undo, concurrent_act")
 	deltaFlag := flag.Int64("delta", 4500, "Default delta amount in cents")
@@ -145,6 +196,9 @@ func main() {
 	mode := normalizeMode(*modeFlag)
 	callKey := os.Getenv("SAGAD_CALL_KEY")
 	s := loadState(*stateFile)
+	if isTimezoneMode(mode) && s.ScheduledAt == "" {
+		s.ScheduledAt = dstInstant
+	}
 
 	switch *op {
 	case "probe":
@@ -153,6 +207,9 @@ func main() {
 			"note":          s.Note,
 			"agent_b_edits": s.AgentBEdits,
 			"updated_at":    s.UpdatedAt,
+		}
+		if isTimezoneMode(mode) {
+			out["scheduled_at"] = s.ScheduledAt
 		}
 		raw, _ := json.Marshal(out)
 		fmt.Println(string(raw))
@@ -181,6 +238,14 @@ func main() {
 		rec := callDelta{Amount: amt, PrevNote: s.Note, HadNote: hasNote}
 		if mode == "10-unicode-precision-corrupt" && hasNote && len(note) > 0 && strings.ContainsRune(note, '\ufffd') {
 			s.PrecCorrupted = true
+		}
+		if isTimezoneMode(mode) {
+			next, saved, err := postpone(mode, s.ScheduledAt)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "reschedule: %v\n", err)
+				os.Exit(1)
+			}
+			s.ScheduledAt, rec.PrevScheduled = next, saved
 		}
 		s.Balance += amt
 		if hasNote {
@@ -274,6 +339,14 @@ func main() {
 				amt = rec.Amount
 				if rec.HadNote {
 					s.Note = rec.PrevNote
+				}
+				if isTimezoneMode(mode) {
+					restored, err := restoreScheduled(mode, rec.PrevScheduled)
+					if err != nil {
+						fmt.Fprintf(os.Stderr, "restore schedule: %v\n", err)
+						os.Exit(1)
+					}
+					s.ScheduledAt = restored
 				}
 			}
 			s.Balance -= amt

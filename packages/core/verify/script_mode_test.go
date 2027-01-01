@@ -53,6 +53,8 @@ func TestCompiledCLIAll10BrokenTargetsAndTortureModes(t *testing.T) {
 		{mode: "08-snapshot-clobbers-agent-b", wantExitCode: 2, wantSubstring: "CONCURRENT_AGENT_SURVIVAL", withConcurrent: true},
 		{mode: "09-silent-auth-swallow", wantExitCode: 2, wantSubstring: "UNDO_PERMISSION_DENIED", checkLeftovers: true},
 		{mode: "10-unicode-precision-corrupt", wantExitCode: 2, wantSubstring: "ODD_INPUTS_AND_CHAINS"},
+		{mode: "16-timezone-dst-drift", wantExitCode: 2, wantSubstring: "2026-11-01T05:30:00Z", withConcurrent: true},
+		{mode: "16-timezone-dst-drift-fixed", wantExitCode: 0, wantSubstring: "LATE_UNDO_REPLAY", withConcurrent: true},
 	}
 
 	for _, tc := range cases {
