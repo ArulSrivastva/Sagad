@@ -70,6 +70,16 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 
 	report := &Report{ToolName: redact.Scrub(opts.ActCmd), Mode: ModeScript}
 
+	var proxy *faultProxy
+	if opts.FaultProxyUpstream != "" {
+		p, err := newScriptFaultProxy(opts.FaultProxyUpstream)
+		if err != nil {
+			return nil, err
+		}
+		defer p.close()
+		proxy = p
+	}
+
 	execCmd := func(phase, rawCmd, callKey, actStdout string, extraEnv ...string) (string, error) {
 		env := append(os.Environ(), opts.ExtraEnv...)
 		env = append(env,
@@ -78,6 +88,11 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 			"SAGAD_ACT_STDOUT="+actStdout,
 		)
 		env = append(env, extraEnv...)
+		// Probes keep talking to the upstream directly, so faults never hide state.
+		if proxy != nil && !strings.Contains(phase, "probe") {
+			proxy.undoing.Store(strings.Contains(phase, "undo"))
+			env = append(env, faultProxyEnv+"="+proxy.url())
+		}
 		outStr, _, err := runSubprocess(ctx, timeout, rawCmd, env)
 		return outStr, err
 	}
@@ -574,9 +589,52 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 		return StatusPass, fmt.Sprintf("Agent A undo cleanly reverted its delta while preserving Agent B changes (S_AB=%s -> S_after=%s)", sAB, sAfter), sAB, sAfter
 	}))
 
+	if proxy != nil {
+		report.Phases = append(report.Phases, runTimedPhase(PhaseMidForwardTimeout, func() (PhaseStatus, string, string, string) {
+			k := newCallKey()
+			s0, s0Val, err := probe("timeout_probe_s0", k)
+			if err != nil {
+				return StatusFail, fmt.Sprintf("baseline probe failed: %v", err), "", ""
+			}
+			seen := proxy.forwardsObserved.Load()
+			proxy.dropNextForward.Store(true)
+			actOut, actErr := execCmd("timeout_act", opts.ActCmd, k, "")
+			proxy.dropNextForward.Store(false)
+			if proxy.forwardsObserved.Load() == seen {
+				return StatusUnverified, "act sent no mutating request through " + faultProxyEnv, s0, ""
+			}
+			waitSettle()
+			s1, _, err := probe("timeout_probe_s1", k)
+			if err != nil {
+				return StatusFail, fmt.Sprintf("post-timeout probe failed: %v", err), s0, ""
+			}
+			if s1 == s0 {
+				return StatusUnverified, "upstream did not commit before the 504; nothing to undo", s0, s1
+			}
+			_, undoErr := execCmd("timeout_undo", opts.UndoCmd, k, strings.TrimSpace(actOut))
+			waitSettle()
+			s2, s2Val, err := probe("timeout_probe_s2", k)
+			if err != nil {
+				return StatusFail, fmt.Sprintf("post-undo probe failed: %v", err), s0, ""
+			}
+			if s2 != s0 {
+				diffs, diffStr := ComputeStateDiffs(s0Val, s2Val, s0, s2)
+				ensureLeftovers("TIMEOUT_AFTER_WRITE", diffs, nil, "Make undo reconcile by SAGAD_CALL_KEY when act gets no response.")
+				return StatusFail, fmt.Sprintf("timeout-after-write left state behind: %s", diffStr), s0, s2
+			}
+			if undoErr != nil {
+				return StatusFail, fmt.Sprintf("undo failed after timeout-after-write: %v", undoErr), s0, s2
+			}
+			if actErr == nil {
+				return StatusFail, "act exited 0 on a 504 gateway timeout (swallowed unknown outcome)", s0, s2
+			}
+			return StatusPass, "504 after commit was reported by act and reconciled by undo", s0, s2
+		}))
+	}
+
 	// Phase 7: MIDFLIGHT_PERMISSION_REVOKE (inject revoked auth on undo; fail on silent 401/403 swallow)
 	report.Phases = append(report.Phases, runTimedPhase(PhaseMidflightPermissionRevoke, func() (PhaseStatus, string, string, string) {
-		if !opts.Torture {
+		if !opts.Torture && proxy == nil {
 			return StatusSkip, "enable --torture to run MIDFLIGHT_PERMISSION_REVOKE", "", ""
 		}
 		k := newCallKey()
@@ -597,14 +655,33 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusFail, fmt.Sprintf("forward act did not mutate state: S0=%s S1=%s", s0, s1), s0, s1
 		}
 
+		var served int64
+		if proxy != nil {
+			served = proxy.revocationsServed.Load()
+			proxy.revokeUndoAuth.Store(true)
+		}
 		_, revokeErr := execCmd("revoke_undo", opts.UndoCmd, k, strings.TrimSpace(actOut), "SAGAD_SIMULATE_REVOKE_AUTH=1")
+		if proxy != nil {
+			proxy.revokeUndoAuth.Store(false)
+		}
 		waitSettle()
 		sMid, sMidVal, pErr := probe("revoke_sMid", k)
 		if pErr != nil {
 			return StatusFail, fmt.Sprintf("post-revoked-undo probe failed: %v", pErr), s0, ""
 		}
 
+		if proxy != nil && proxy.revocationsServed.Load() == served {
+			// The 403 was never delivered, so this run proves nothing.
+			if sMid != s0 {
+				_, _ = execCmd("revoke_cleanup_undo", opts.UndoCmd, k, strings.TrimSpace(actOut))
+			}
+			return StatusUnverified, "undo sent no mutating request through " + faultProxyEnv, s0, sMid
+		}
+
 		if revokeErr == nil {
+			if sMid == s0 && proxy != nil {
+				return StatusUnverified, "state restored despite 403; undo writes around " + faultProxyEnv, s0, sMid
+			}
 			if sMid == s0 {
 				return StatusSkip, "script has no auth-revocation simulation hook; state restored cleanly", s0, sMid
 			}
@@ -646,12 +723,15 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 		return StatusPass, fmt.Sprintf("target refused revoked-auth undo loudly (UNDO_PERMISSION_DENIED) and recovered cleanly to S0=%s", s2), s0, s2
 	}))
 
-	for _, skipped := range []PhaseName{
-		PhaseMidForwardTimeout,
+	manifestOnly := []PhaseName{
 		PhaseConcurrentDriftCAS,
 		PhaseMidCompensateRecovery,
 		PhaseGuardOrGateBoundary,
-	} {
+	}
+	if proxy == nil {
+		manifestOnly = append([]PhaseName{PhaseMidForwardTimeout}, manifestOnly...)
+	}
+	for _, skipped := range manifestOnly {
 		report.Phases = append(report.Phases, PhaseResult{
 			Phase:  skipped,
 			Status: StatusSkip,

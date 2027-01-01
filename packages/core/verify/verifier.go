@@ -61,7 +61,10 @@ type Options struct {
 	Timeout          time.Duration
 	Torture          bool
 	Seed             int64
-	ExtraEnv         []string
+	// FaultProxyUpstream, when set, starts a local fault proxy in script mode
+	// and exports its URL to the act and undo commands.
+	FaultProxyUpstream string
+	ExtraEnv           []string
 }
 
 // Run executes the deterministic fault matrix and returns a Report.

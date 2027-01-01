@@ -93,6 +93,25 @@ func ssrfDialControl(_, address string, _ syscall.RawConn) error {
 	return nil
 }
 
+// LinkLocalDialControl is a net.Dialer.Control hook that blocks link-local
+// (including cloud metadata), multicast and unspecified addresses while still
+// allowing loopback and private sandbox targets.
+func LinkLocalDialControl(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("%w: invalid address %q", ErrSSRFBlocked, address)
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("%w: unparseable IP %q", ErrSSRFBlocked, host)
+	}
+	addr = addr.Unmap()
+	if addr.IsLinkLocalUnicast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return fmt.Errorf("%w: destination %s is not allowed", ErrSSRFBlocked, addr)
+	}
+	return nil
+}
+
 // ExecutePreflight runs the read-only preflight HTTP operation.
 func (d *HTTPDriver) ExecutePreflight(ctx context.Context, req ExecRequest) (*ExecResult, error) {
 	return d.do(ctx, req.Manifest, req.Operation, req.Context)

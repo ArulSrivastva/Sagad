@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"sync/atomic"
+
+	"github.com/ArulSrivastva/Sagad/packages/core/redact"
 )
 
 // faultProxy forwards HTTP traffic to a sandbox target while deterministically
@@ -25,6 +27,12 @@ type faultProxy struct {
 	// undoing is set by a chain, which knows when it rolls back. The single tool
 	// phases leave it nil and the proxy goes by the body.
 	undoing *atomic.Bool
+	// Script mode: answer a committed forward with 504 instead of dropping the
+	// connection, and keep undo auth revoked until the flag is cleared.
+	gatewayTimeout    bool
+	revokeUndoAuth    atomic.Bool
+	revocationsServed atomic.Int64
+
 	// lost is the last answer dropped by dropNextForward.
 	lost atomic.Pointer[lostAnswer]
 }
@@ -34,7 +42,9 @@ type lostAnswer struct {
 	body   []byte
 }
 
-func newFaultProxy(targetURL string) (*faultProxy, error) {
+// newFaultProxy applies configure before the server starts, so handlers never
+// race with setup.
+func newFaultProxy(targetURL string, configure ...func(*faultProxy)) (*faultProxy, error) {
 	parsed, err := url.Parse(targetURL)
 	if err != nil {
 		return nil, err
@@ -42,6 +52,9 @@ func newFaultProxy(targetURL string) (*faultProxy, error) {
 	fp := &faultProxy{
 		target: parsed,
 		client: &http.Client{},
+	}
+	for _, apply := range configure {
+		apply(fp)
 	}
 	fp.server = httptest.NewServer(http.HandlerFunc(fp.handle))
 	return fp, nil
@@ -87,6 +100,11 @@ func (fp *faultProxy) handle(w http.ResponseWriter, r *http.Request) {
 
 	isMutating := r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete
 	isComp := isMutating && fp.isUndo(body)
+	if isComp && fp.revokeUndoAuth.Load() {
+		fp.revocationsServed.Add(1)
+		http.Error(w, "403 Forbidden: undo token lacks permission (UNDO_PERMISSION_DENIED)", http.StatusForbidden)
+		return
+	}
 	if isComp && fp.revokeNextCompAuth.CompareAndSwap(true, false) {
 		http.Error(w, "403 Forbidden: undo token lacks permission (UNDO_PERMISSION_DENIED)", http.StatusForbidden)
 		return
@@ -101,7 +119,7 @@ func (fp *faultProxy) handle(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := fp.client.Do(outReq)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		http.Error(w, redact.Scrub(err.Error()), http.StatusBadGateway)
 		return
 	}
 	respBody, _ := io.ReadAll(resp.Body)
@@ -110,6 +128,10 @@ func (fp *faultProxy) handle(w http.ResponseWriter, r *http.Request) {
 	// Fault injection: drop response AFTER target committed the mutation.
 	if isMutating && !isComp && fp.dropNextForward.Load() {
 		fp.lost.Store(&lostAnswer{status: resp.StatusCode, body: respBody})
+		if fp.gatewayTimeout {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
 		if hj, ok := w.(http.Hijacker); ok {
 			if conn, _, hErr := hj.Hijack(); hErr == nil {
 				_ = conn.Close()
