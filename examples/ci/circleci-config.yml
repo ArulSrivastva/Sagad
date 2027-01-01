@@ -1,0 +1,49 @@
+# Sagad verify and score on CircleCI.
+# Copy to .circleci/config.yml and replace the script paths with your own.
+# Secrets (staging credentials) belong in CircleCI project settings or a
+# context, never in this file.
+version: 2.1
+
+jobs:
+  sagad-verify:
+    docker:
+      - image: cimg/go:1.24
+    steps:
+      - checkout
+      - run:
+          name: Install sagactl
+          command: go install github.com/ArulSrivastva/Sagad/cmd/sagactl@v0.3.1
+      - run:
+          name: Verify write and undo path
+          command: |
+            mkdir -p reports
+            sagactl verify \
+              --probe ./probe.sh \
+              --act ./act.sh \
+              --undo ./undo.sh \
+              --ignore-fields updated_at \
+              --leftovers-out reports/leftovers.json \
+              --junit-out reports/sagad-verify.xml
+      - run:
+          name: Score agent run against canary record
+          command: |
+            sagactl score \
+              --probe ./read_target.sh \
+              --control-probe ./read_canary.sh \
+              --task ./run_agent.sh \
+              --reset ./reset_fixture.sh \
+              --runs 3 \
+              --max-fail-rate 0.0 \
+              --ignore-fields updated_at \
+              --min-score 100 \
+              --junit reports/sagad-score.xml \
+              --report-out reports/sagad-score.json
+      - store_artifacts:
+          path: reports
+      - store_test_results:
+          path: reports
+
+workflows:
+  sagad:
+    jobs:
+      - sagad-verify
