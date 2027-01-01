@@ -272,6 +272,7 @@ func (h *AdminHTTPHandler) handleDashboard(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	//nolint:gosec // G124: Secure mirrors request TLS state so local non-TLS dev/tests still work.
 	http.SetCookie(w, &http.Cookie{
 		Name:     adminCSRFCookieName,
 		Value:    csrfTok,

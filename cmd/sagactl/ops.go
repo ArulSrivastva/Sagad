@@ -661,7 +661,7 @@ func newWatchCmd() *cobra.Command {
 			out := cmd.OutOrStdout()
 
 			if expOut != "" {
-				file, err := os.Create(expOut)
+				file, err := os.Create(filepath.Clean(expOut)) //nolint:gosec // G304: user-provided CLI --out path.
 				if err != nil {
 					return fmt.Errorf("create export file: %w", err)
 				}

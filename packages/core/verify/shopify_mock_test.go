@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	shopifyTestToken  = "mock-shopify-admin-token"
+	shopifyTestToken  = "mock-shopify-admin-token" //nolint:gosec // G101: mock test fixture value.
 	shopifyTestOrigin = "https://test-shop.myshopify.com"
 	shopifyOrderPath  = "/admin/api/2026-10/orders/42.json"
 	shopifyCancelPath = "/admin/api/2026-10/orders/42/cancel.json"
