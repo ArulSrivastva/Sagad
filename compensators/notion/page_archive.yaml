@@ -1,0 +1,63 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: notion.pages.archive
+  version: 0.1.0
+  description: Archives a Notion page and restores its prior archived state on rollback.
+spec:
+  driver: http
+  reversibility: reversible
+  credentialRef: secret://notion/api_token
+  retryPolicy:
+    maxAttempts: 4
+    baseBackoffMs: 250
+    maxBackoffMs: 4000
+    retryableStatusCodes: [408, 429, 500, 502, 503, 504]
+  inputSchema:
+    type: object
+    required: [page_id]
+    additionalProperties: false
+    properties:
+      page_id:
+        type: string
+        pattern: "^[0-9a-fA-F-]{32,36}$"
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://api.notion.com/v1/pages/{{ .input.page_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Notion-Version: "2022-06-28"
+    extract:
+      prior_archived: "$.archived"
+  forward:
+    timeoutMs: 10000
+    method: PATCH
+    url: "https://api.notion.com/v1/pages/{{ .input.page_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Notion-Version: "2022-06-28"
+      Content-Type: "application/json"
+    bodyTemplate: '{"archived":true}'
+    extract:
+      page_id: "$.id"
+      archived: "$.archived"
+      last_edited_time: "$.last_edited_time"
+  compensate:
+    timeoutMs: 10000
+    method: PATCH
+    url: "https://api.notion.com/v1/pages/{{ .input.page_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Notion-Version: "2022-06-28"
+      Content-Type: "application/json"
+    bodyTemplate: '{"archived":{{ .preflight.prior_archived }}}'
+    extract:
+      page_id: "$.id"
+      archived: "$.archived"
+  driftCheck:
+    mode: strict_cas
+    expression: "current.prior_archived == forward.archived"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"
