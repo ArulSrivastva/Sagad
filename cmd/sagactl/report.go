@@ -114,7 +114,7 @@ func newReportCmd() *cobra.Command {
 				return err
 			}
 			for _, p := range paths {
-				fmt.Fprintln(cmd.OutOrStdout(), p)
+				if _, err := fmt.Fprintln(cmd.OutOrStdout(), p); err != nil { return err }
 			}
 			return nil
 		},
@@ -138,7 +138,7 @@ func aggregateReports(paths []string, now time.Time) (*reportSummary, error) {
 	}
 	targets := map[string]bool{}
 	for _, path := range paths {
-		data, err := os.ReadFile(path)
+		data, err := os.ReadFile(path) //nolint:gosec // path is a user-supplied CLI argument
 		if err != nil {
 			return nil, fmt.Errorf("read report %s: %w", filepath.Base(path), err)
 		}
@@ -333,13 +333,13 @@ func writeReportSummary(summary *reportSummary, outDir, format string) ([]string
 	if format != "md" && format != "json" && format != "both" {
 		return nil, fmt.Errorf("invalid --format %q: want md, json, or both", format)
 	}
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
+	if err := os.MkdirAll(outDir, 0o750); err != nil {
 		return nil, fmt.Errorf("create report directory: %w", err)
 	}
 	var paths []string
 	if format == "md" || format == "both" {
 		path := filepath.Join(outDir, "sagad-report-"+summary.Date+".md")
-		if err := os.WriteFile(path, []byte(renderReportMarkdown(summary)), 0o644); err != nil {
+		if err := os.WriteFile(path, []byte(renderReportMarkdown(summary)), 0o600); err != nil {
 			return nil, fmt.Errorf("write report: %w", err)
 		}
 		paths = append(paths, path)
@@ -350,7 +350,7 @@ func writeReportSummary(summary *reportSummary, outDir, format string) ([]string
 			return nil, fmt.Errorf("encode report: %w", err)
 		}
 		path := filepath.Join(outDir, "sagad-report-"+summary.Date+".json")
-		if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
+		if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
 			return nil, fmt.Errorf("write report: %w", err)
 		}
 		paths = append(paths, path)
