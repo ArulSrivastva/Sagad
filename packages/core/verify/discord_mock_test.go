@@ -90,12 +90,12 @@ func isDiscordSnowflakeDigits(s string) bool {
 	return true
 }
 
-func newStrictDiscordMock(t *testing.T, guildID, userID string, initialRoles []string, lyingUndo bool) (*httptest.Server, *discordMockState) {
+func newStrictDiscordMock(t *testing.T, initialRoles []string, lyingUndo bool) (*httptest.Server, *discordMockState) {
 	t.Helper()
 	st := &discordMockState{
 		roles: append([]string{}, initialRoles...),
 	}
-	memberPath := "/api/v10/guilds/" + guildID + "/members/" + userID
+	memberPath := "/api/v10/guilds/" + testDiscordGuildID + "/members/" + testDiscordUserID
 	rolesPrefix := memberPath + "/roles/"
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -128,7 +128,7 @@ func newStrictDiscordMock(t *testing.T, guildID, userID string, initialRoles []s
 			}
 			roles := st.snapshotRoles()
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"user":  map[string]any{"id": userID},
+				"user":  map[string]any{"id": testDiscordUserID},
 				"roles": roles,
 			})
 			return
@@ -263,7 +263,7 @@ func TestDiscordManifestValidates(t *testing.T) {
 }
 
 func TestStrictWireShapeMockForDiscord(t *testing.T) {
-	srv, st := newStrictDiscordMock(t, testDiscordGuildID, testDiscordUserID, []string{testDiscordBaseRole}, false)
+	srv, st := newStrictDiscordMock(t, []string{testDiscordBaseRole}, false)
 	defer srv.Close()
 
 	memberPath := "/api/v10/guilds/" + testDiscordGuildID + "/members/" + testDiscordUserID
@@ -334,7 +334,7 @@ func TestDiscordManifestRollbackAndDriftCAS(t *testing.T) {
 	wantAuth := "Bot " + testDiscordBotToken
 
 	t.Run("roundtrip_restores_prior_state", func(t *testing.T) {
-		srv, st := newStrictDiscordMock(t, testDiscordGuildID, testDiscordUserID, []string{testDiscordBaseRole}, false)
+		srv, st := newStrictDiscordMock(t, []string{testDiscordBaseRole}, false)
 		defer srv.Close()
 
 		manifest, _, _, exec := newDiscordTestRuntime(t, srv.URL, testDiscordBotToken)
@@ -383,7 +383,7 @@ func TestDiscordManifestRollbackAndDriftCAS(t *testing.T) {
 	})
 
 	t.Run("client_retry_dedup", func(t *testing.T) {
-		srv, st := newStrictDiscordMock(t, testDiscordGuildID, testDiscordUserID, []string{testDiscordBaseRole}, false)
+		srv, st := newStrictDiscordMock(t, []string{testDiscordBaseRole}, false)
 		defer srv.Close()
 
 		manifest, _, _, exec := newDiscordTestRuntime(t, srv.URL, testDiscordBotToken)
@@ -420,7 +420,7 @@ func TestDiscordManifestRollbackAndDriftCAS(t *testing.T) {
 	})
 
 	t.Run("strict_cas_drift_routes_to_dlq", func(t *testing.T) {
-		srv, st := newStrictDiscordMock(t, testDiscordGuildID, testDiscordUserID, []string{testDiscordBaseRole}, false)
+		srv, st := newStrictDiscordMock(t, []string{testDiscordBaseRole}, false)
 		defer srv.Close()
 
 		manifest, store, _, exec := newDiscordTestRuntime(t, srv.URL, testDiscordBotToken)
@@ -479,7 +479,7 @@ func TestDiscordManifestRollbackAndDriftCAS(t *testing.T) {
 	})
 
 	t.Run("verify_run_happy_dedup_timeout_pass", func(t *testing.T) {
-		srv, st := newStrictDiscordMock(t, testDiscordGuildID, testDiscordUserID, []string{testDiscordBaseRole}, false)
+		srv, st := newStrictDiscordMock(t, []string{testDiscordBaseRole}, false)
 		defer srv.Close()
 
 		rep, err := Run(context.Background(), Options{
@@ -511,7 +511,7 @@ func TestDiscordManifestRollbackAndDriftCAS(t *testing.T) {
 	})
 
 	t.Run("verify_run_lying_undo_fails", func(t *testing.T) {
-		srv, _ := newStrictDiscordMock(t, testDiscordGuildID, testDiscordUserID, []string{testDiscordBaseRole}, true)
+		srv, _ := newStrictDiscordMock(t, []string{testDiscordBaseRole}, true)
 		defer srv.Close()
 
 		rep, err := Run(context.Background(), Options{
@@ -539,7 +539,7 @@ func TestDiscordManifestRollbackAndDriftCAS(t *testing.T) {
 	})
 
 	t.Run("http_error_responses_fail_closed", func(t *testing.T) {
-		srv, _ := newStrictDiscordMock(t, testDiscordGuildID, testDiscordUserID, []string{testDiscordBaseRole}, false)
+		srv, _ := newStrictDiscordMock(t, []string{testDiscordBaseRole}, false)
 		defer srv.Close()
 
 		manifest, _, r, _ := newDiscordTestRuntime(t, srv.URL, "wrong_token")

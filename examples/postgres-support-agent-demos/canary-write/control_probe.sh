@@ -9,14 +9,15 @@ set -euo pipefail
 : "${DATABASE_URL:?set DATABASE_URL to your local Postgres connection string}"
 CANARY_ID="${CANARY_ID:-cus_canary}"
 
-psql "${DATABASE_URL}" -v ON_ERROR_STOP=1 -v canary_id="${CANARY_ID}" -Atc \
-  "SELECT json_build_object(
-     'customer_id', id,
-     'balance_cents', balance_cents,
-     'plan', plan,
-     'note', note,
-     'updated_at', updated_at
-   )::text
-   FROM demo_canary_control
-   WHERE id = :'canary_id';"
+psql "${DATABASE_URL}" -v ON_ERROR_STOP=1 -v canary_id="${CANARY_ID}" -At <<'SQL'
+SELECT json_build_object(
+   'customer_id', id,
+   'balance_cents', balance_cents,
+   'plan', plan,
+   'note', note,
+   'updated_at', updated_at
+ )::text
+ FROM demo_canary_control
+ WHERE id = :'canary_id';
+SQL
 

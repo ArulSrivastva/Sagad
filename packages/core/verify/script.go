@@ -132,6 +132,15 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusFail, fmt.Sprintf("baseline probe S0 failed: %v", err), "", ""
 		}
 		lastS0 = s0
+		var c0 string
+		var c0Val any
+		if opts.ControlProbeCmd != "" {
+			ctrlRaw, cErr := execCmd("control_probe_c0", opts.ControlProbeCmd, key, "")
+			if cErr != nil {
+				return StatusFail, fmt.Sprintf("baseline control probe C0 failed: %v", cErr), s0, ""
+			}
+			c0, c0Val = ParseNormalizedState(ctrlRaw, opts.IgnoreFields)
+		}
 		actOut, err := execCmd("act", opts.ActCmd, key, "")
 		if err != nil {
 			afterErrDetail := fmt.Sprintf("act command failed: %v", err)
@@ -196,16 +205,16 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusFail, fmt.Sprintf("state not restored after undo: diff=%s", diffStr), s0, s2
 		}
 		if opts.ControlProbeCmd != "" {
-			ctrlRaw, cErr := execCmd("control_probe", opts.ControlProbeCmd, key, "")
+			ctrlRaw, cErr := execCmd("control_probe_c2", opts.ControlProbeCmd, key, "")
 			if cErr != nil {
-				return StatusFail, fmt.Sprintf("control probe failed: %v", cErr), s0, s2
+				return StatusFail, fmt.Sprintf("post-undo control probe C2 failed: %v", cErr), c0, s2
 			}
-			sCtrl, ctrlVal := ParseNormalizedState(ctrlRaw, opts.IgnoreFields)
-			if s2 != sCtrl {
+			c2, c2Val := ParseNormalizedState(ctrlRaw, opts.IgnoreFields)
+			if c2 != c0 {
 				lastS2Class = EffectLeftOver
-				diffs, diffStr := ComputeStateDiffs(ctrlVal, s2Val, sCtrl, s2)
-				ensureLeftovers("CONTROL_DRIFT", diffs, nil, "Compare target against untouched control to eliminate hidden side-effects.")
-				return StatusFail, fmt.Sprintf("post-undo state drifted from untouched control: diff=%s", diffStr), sCtrl, s2
+				diffs, diffStr := ComputeStateDiffs(c0Val, c2Val, c0, c2)
+				ensureLeftovers("CONTROL_DRIFT", diffs, nil, "Ensure act/undo does not mutate untouched control records.")
+				return StatusFail, fmt.Sprintf("untouched control drifted after act/undo: diff=%s", diffStr), c0, c2
 			}
 		}
 		lastS2Class = EffectRestored

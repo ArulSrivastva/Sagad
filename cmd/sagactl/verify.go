@@ -445,7 +445,7 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&probeCmd, "probe", "", "Read-only state probe command printing JSON or text to stdout (script mode)")
 	cmd.Flags().StringVar(&actCmd, "act", "", "Forward mutation command receiving SAGAD_CALL_KEY and SAGAD_PHASE (script mode)")
 	cmd.Flags().StringVar(&undoCmd, "undo", "", "Undo command receiving SAGAD_CALL_KEY, SAGAD_PHASE, and SAGAD_ACT_STDOUT (script mode)")
-	cmd.Flags().StringVar(&controlProbeCmd, "control-probe", "", "Optional untouched control target probe command asserted equal to S2 after undo (script mode)")
+	cmd.Flags().StringVar(&controlProbeCmd, "control-probe", "", "Optional untouched control target probe command asserted unchanged (C2 == C0) after undo (script mode)")
 	cmd.Flags().StringVar(&concurrentActCmd, "concurrent-act", "", "Optional concurrent Agent B mutation command for CONCURRENT_AGENT_SURVIVAL (script mode)")
 	cmd.Flags().BoolVar(&torture, "torture", false, "Run extra nastier torture checks (LATE_UNDO_REPLAY, ODD_INPUTS_AND_CHAINS, MIDFLIGHT_PERMISSION_REVOKE)")
 	cmd.Flags().BoolVar(&torture, "nastier", false, "Alias for --torture")

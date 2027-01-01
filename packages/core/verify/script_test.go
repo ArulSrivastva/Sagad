@@ -3,6 +3,7 @@ package verify
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -107,37 +108,60 @@ func TestScriptModeFailsWithoutIgnoreFieldsOnVolatileTimestamp(t *testing.T) {
 }
 
 func TestScriptModeControlProbeDetectsDrift(t *testing.T) {
-	binName := "verify-target"
 	if runtime.GOOS == "windows" {
-		binName += ".exe"
+		t.Skip("shell fixture test uses POSIX sh")
 	}
-	binPath := filepath.Join(t.TempDir(), binName)
-	srcDir := filepath.Join("..", "..", "..", "examples", "verify-broken-targets", "target")
-	buildCmd := exec.CommandContext(context.Background(), "go", "build", "-o", binPath, srcDir)
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("build verify-target failed: %v\n%s", err, string(out))
+	dir := t.TempDir()
+	workFile := filepath.Join(dir, "work.json")
+	ctrlFile := filepath.Join(dir, "ctrl.json")
+	writeFixture := func(path, data string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatalf("write fixture %s: %v", path, err)
+		}
 	}
 
-	workState := filepath.Join(t.TempDir(), "work.json")
-	ctrlState := filepath.Join(t.TempDir(), "ctrl.json")
-	// Seed control with a different balance so S2 == S0 still fails S2 == S_control.
-	if err := exec.CommandContext(context.Background(), binPath, "-mode=honest", "-state="+ctrlState, "-op=act").Run(); err != nil {
-		t.Fatalf("seed control state: %v", err)
-	}
-	cmdBase := fmt.Sprintf(`%s -mode=honest -state=%s`, binPath, workState)
-	rep, err := Run(context.Background(), Options{
+	// Target (5000) and untouched canary (1000) start with different balances.
+	writeFixture(workFile, `{"balance":5000}`)
+	writeFixture(ctrlFile, `{"balance":1000}`)
+
+	probeCmd := fmt.Sprintf(`cat %s`, workFile)
+	ctrlCmd := fmt.Sprintf(`cat %s`, ctrlFile)
+	actCmd := fmt.Sprintf(`printf '{"balance":4500}' > %s`, workFile)
+	cleanUndoCmd := fmt.Sprintf(`printf '{"balance":5000}' > %s`, workFile)
+	corruptCanaryUndoCmd := fmt.Sprintf(`printf '{"balance":5000}' > %s && printf '{"balance":0}' > %s`, workFile, ctrlFile)
+
+	// 1. Clean undo on different records (5000 vs 1000) MUST PASS (C2 == C0).
+	repPass, err := Run(context.Background(), Options{
 		Mode:            ModeScript,
-		ProbeCmd:        cmdBase + " -op=probe",
-		ControlProbeCmd: fmt.Sprintf(`%s -mode=honest -state=%s -op=probe`, binPath, ctrlState),
-		ActCmd:          cmdBase + " -op=act",
-		UndoCmd:         cmdBase + " -op=undo",
-		IgnoreFields:    []string{"updated_at"},
+		ProbeCmd:        probeCmd,
+		ControlProbeCmd: ctrlCmd,
+		ActCmd:          actCmd,
+		UndoCmd:         cleanUndoCmd,
 		Timeout:         10 * time.Second,
 	})
 	if err != nil {
-		t.Fatalf("Run error: %v", err)
+		t.Fatalf("Run (clean canary) error: %v", err)
 	}
-	if rep.AllPassed || !strings.Contains(rep.FormatTable(), "drifted from untouched control") {
-		t.Fatalf("expected control probe mismatch to FAIL:\n%s", rep.FormatTable())
+	if !repPass.AllPassed {
+		t.Fatalf("expected clean undo with differing untouched canary (5000 vs 1000) to PASS:\n%s", repPass.FormatTable())
+	}
+
+	// 2. Undo that mutates the canary (1000 -> 0) MUST FAIL with CONTROL_DRIFT.
+	writeFixture(workFile, `{"balance":5000}`)
+	writeFixture(ctrlFile, `{"balance":1000}`)
+	repFail, err := Run(context.Background(), Options{
+		Mode:            ModeScript,
+		ProbeCmd:        probeCmd,
+		ControlProbeCmd: ctrlCmd,
+		ActCmd:          actCmd,
+		UndoCmd:         corruptCanaryUndoCmd,
+		Timeout:         10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Run (drifted canary) error: %v", err)
+	}
+	if repFail.AllPassed || !strings.Contains(repFail.FormatTable(), "untouched control drifted") {
+		t.Fatalf("expected mutated canary (1000 -> 0) to FAIL with control drift:\n%s", repFail.FormatTable())
 	}
 }
