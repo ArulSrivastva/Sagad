@@ -1,0 +1,62 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: trello.cards.move
+  version: 0.1.0
+  description: Moves a Trello card between lists and restores its prior list on rollback.
+spec:
+  driver: http
+  reversibility: reversible
+  credentialRef: secret://trello/access_token
+  inputSchema:
+    type: object
+    required: [card_id, list_id]
+    additionalProperties: false
+    properties:
+      card_id:
+        type: string
+        pattern: "^[0-9a-fA-F]{24}$"
+      list_id:
+        type: string
+        pattern: "^[0-9a-fA-F]{24}$"
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://api.trello.com/1/cards/{{ .input.card_id }}?fields=id,idList"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      card_id: "$.id"
+      prior_list_id: "$.idList"
+  forward:
+    timeoutMs: 10000
+    method: PUT
+    url: "https://api.trello.com/1/cards/{{ .input.card_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+    # Refuse to dispatch a move without a non-empty string
+    # snapshot. urlquery rejects non-string values, and the
+    # deliberately absent field makes an empty snapshot fail
+    # template rendering before the HTTP request is sent.
+    bodyTemplate: '{{ if urlquery .preflight.prior_list_id }}{"idList":{{ json .input.list_id }}}{{ else }}{{ urlquery .preflight.unrestorable_list_id }}{{ end }}'
+    extract:
+      card_id: "$.id"
+      list_id: "$.idList"
+  compensate:
+    timeoutMs: 10000
+    method: PUT
+    url: "https://api.trello.com/1/cards/{{ .input.card_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+    bodyTemplate: '{"idList":{{ json .preflight.prior_list_id }}}'
+    extract:
+      restored_list_id: "$.idList"
+  driftCheck:
+    mode: strict_cas
+    expression: "current.prior_list_id == forward.list_id"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"
