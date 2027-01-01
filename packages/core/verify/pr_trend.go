@@ -150,6 +150,9 @@ func (s *TrendSnapshot) addReportData(data []byte, depth int) error {
 			if status == "" {
 				status = string(StatusUnverified)
 			}
+			if !isEntryVerdict(status) {
+				return fmt.Errorf("verify: target %q has unknown verdict %q", label, status)
+			}
 			s.set(label, trendEntryPhase, status)
 		}
 		return nil
@@ -175,6 +178,9 @@ func (s *TrendSnapshot) addPhases(target string, phases []trendPhase) error {
 		status := strings.ToUpper(redact.Scrub(strings.TrimSpace(phase.Status)))
 		if status == "" {
 			return fmt.Errorf("verify: phase %q of target %q has no status", name, target)
+		}
+		if !isPhaseStatus(status) {
+			return fmt.Errorf("verify: phase %q of target %q has unknown status %q", name, target, status)
 		}
 		s.set(target, name, status)
 	}
@@ -294,6 +300,28 @@ func classifyTrend(before, after string, existed bool) TrendChange {
 	}
 }
 
+// isPhaseStatus reports whether a status is one the verifier can emit
+// (PhaseStatus in types.go). Anything else is rejected rather than compared,
+// so a typo or a foreign report cannot invent a transition.
+func isPhaseStatus(status string) bool {
+	switch status {
+	case string(StatusPass), string(StatusFail), string(StatusSkip), string(StatusUnverified):
+		return true
+	default:
+		return false
+	}
+}
+
+// isEntryVerdict reports whether a suite verdict is one RunSuite can emit.
+func isEntryVerdict(verdict string) bool {
+	switch verdict {
+	case string(StatusPass), string(StatusFail), "ERROR":
+		return true
+	default:
+		return false
+	}
+}
+
 // isFailingStatus reports whether a status records a failed or unproven
 // rollback. SKIP is neither a pass nor a failure: a move to or from SKIP is
 // reported as changed, not as a fix or a regression.
@@ -362,7 +390,9 @@ func trendSourceLabel(label string) string {
 	if label == "" {
 		return "the previous run"
 	}
-	return "`" + label + "`"
+	// A backtick in a file name would close the code span early and let the
+	// rest of the name render as Markdown.
+	return "`" + strings.ReplaceAll(label, "`", "'") + "`"
 }
 
 func trendStatusCell(status string) string {
@@ -376,6 +406,7 @@ func trendStatusCell(status string) string {
 // that would break a Markdown table row.
 func markdownCell(value string) string {
 	cell := strings.TrimSpace(redact.Scrub(value))
+	cell = strings.ReplaceAll(cell, `\`, `\\`)
 	cell = strings.ReplaceAll(cell, "|", `\|`)
 	cell = strings.ReplaceAll(cell, "\r", " ")
 	cell = strings.ReplaceAll(cell, "\n", " ")

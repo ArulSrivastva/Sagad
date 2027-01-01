@@ -31,7 +31,7 @@ const cmdTrendCurrentJSON = `{
   "entries": [
     {
       "name": "stripe-refund",
-      "verdict": "PASS",
+      "verdict": "FAIL",
       "report": {
         "tool_name": "stripe",
         "phases": [
@@ -83,7 +83,7 @@ func TestPRCommentTrendFlagRendersDelta(t *testing.T) {
 	}
 }
 
-func TestPRCommentWithoutPreviousReportHasNoTrendSection(t *testing.T) {
+func TestPRCommentReportJSONAloneIsRejected(t *testing.T) {
 	dir := t.TempDir()
 	current := writeTrendReport(t, dir, "current.json", cmdTrendCurrentJSON)
 
@@ -94,6 +94,21 @@ func TestPRCommentWithoutPreviousReportHasNoTrendSection(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "--previous-report") {
 		t.Fatalf("error must name the missing flag, got %q", stderr.String())
+	}
+}
+
+func TestPRCommentNoFlagsRendersFirstRunWithoutTrend(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"pr-comment", "--dry-run"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, stderr = %q", code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "sagad-verify-pr-comment") {
+		t.Fatalf("first run must still render the sticky comment:\n%s", out)
+	}
+	if strings.Contains(out, "Sagad Verify Trend") {
+		t.Fatalf("first run must not render a trend section:\n%s", out)
 	}
 }
 

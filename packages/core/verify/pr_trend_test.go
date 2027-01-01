@@ -95,6 +95,8 @@ func TestLoadTrendSnapshotRejectsMalformed(t *testing.T) {
 		{name: "phase without status", data: `{"phases":[{"phase":"HAPPY_PATH_ROUNDTRIP"}]}`, want: "has no status"},
 		{name: "phase without name", data: `{"phases":[{"status":"PASS"}]}`, want: "phase with no name"},
 		{name: "trailing data", data: `{"phases":[{"phase":"A","status":"PASS"}]} {"phases":[]}`, want: "trailing data"},
+		{name: "unknown phase status", data: `{"phases":[{"phase":"A","status":"PASSED"}]}`, want: "unknown status"},
+		{name: "unknown suite verdict", data: `{"entries":[{"name":"t","verdict":"BROKEN"}]}`, want: "unknown verdict"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
