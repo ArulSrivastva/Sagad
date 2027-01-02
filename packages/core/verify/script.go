@@ -266,6 +266,9 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 		return StatusPass, fmt.Sprintf("repeated undo remained idempotent (S3=%s)", s3), lastS0, s3
 	}))
 	if n := len(report.Phases); n > 0 && report.Phases[n-1].Phase == PhaseIdempotentUndoRepeat {
+		if report.Phases[n-1].Status != StatusSkip && report.Phases[n-1].Status != StatusUnverified {
+			report.Phases[n-1].Retries = 1
+		}
 		switch {
 		case report.Phases[n-1].Status == StatusPass && strings.Contains(report.Phases[n-1].Detail, "COMPENSATED"):
 			report.Phases[n-1].EffectClass = EffectCompensated
@@ -326,6 +329,9 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 		return StatusPass, fmt.Sprintf("retry deduped (S1a==S1b=%s, restored S2=%s)", s1a, s2), s0, s2
 	}))
 	if n := len(report.Phases); n > 0 && report.Phases[n-1].Phase == PhaseClientRetryDedup {
+		if report.Phases[n-1].Status != StatusSkip && report.Phases[n-1].Status != StatusUnverified {
+			report.Phases[n-1].Retries = 1
+		}
 		switch {
 		case report.Phases[n-1].Status == StatusPass && strings.Contains(report.Phases[n-1].Detail, "COMPENSATED"):
 			report.Phases[n-1].EffectClass = EffectCompensated

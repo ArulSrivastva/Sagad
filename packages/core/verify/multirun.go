@@ -33,6 +33,7 @@ type TrialSummary struct {
 	Status       string   `json:"status"` // PASS, FAIL, ERROR
 	ExitCode     int      `json:"exit_code"`
 	DurationMs   int64    `json:"duration_ms"`
+	Retries      int      `json:"retries,omitempty"`
 	FailedPhases []string `json:"failed_phases,omitempty"`
 	Score        *int     `json:"score,omitempty"`
 	Diff         string   `json:"diff,omitempty"`
@@ -262,8 +263,8 @@ func (r *MultiRunReport) FormatMarkdown() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "### Multi-Run Summary: %d/%d runs failed (%.1f%% fail rate, max allowed %.1f%%) -> **%s**\n\n",
 		r.FailedRuns, r.TotalRuns, r.FailRate*100, r.MaxFailRate*100, r.Verdict)
-	b.WriteString("| Run | Status | Duration | Detail |\n")
-	b.WriteString("| :--- | :--- | :--- | :--- |\n")
+	b.WriteString("| Run | Status | Duration | Retries | Detail |\n")
+	b.WriteString("| :--- | :--- | :--- | :--- | :--- |\n")
 	for _, t := range r.Runs {
 		detail := ""
 		if len(t.FailedPhases) > 0 {
@@ -279,7 +280,7 @@ func (r *MultiRunReport) FormatMarkdown() string {
 			}
 		}
 		detail = strings.ReplaceAll(detail, "|", "\\|")
-		fmt.Fprintf(&b, "| %d | %s | %dms | %s |\n", t.RunIndex, t.Status, t.DurationMs, detail)
+		fmt.Fprintf(&b, "| %d | %s | %dms | %d | %s |\n", t.RunIndex, t.Status, t.DurationMs, t.Retries, detail)
 	}
 	return b.String()
 }
@@ -291,13 +292,17 @@ func (r *MultiRunReport) FormatJUnit() ([]byte, error) {
 		suiteName = "sagad.multirun"
 	}
 	var totalMs int64
+	totalRetries := 0
 	cases := make([]junitTestCase, 0, len(r.Runs))
 	for _, t := range r.Runs {
 		totalMs += t.DurationMs
+		totalRetries += t.Retries
 		tc := junitTestCase{
-			Name:      fmt.Sprintf("run_%d", t.RunIndex),
-			ClassName: redact.Scrub(suiteName),
-			Time:      fmt.Sprintf("%.3f", float64(t.DurationMs)/1000.0),
+			Name:       fmt.Sprintf("run_%d", t.RunIndex),
+			ClassName:  redact.Scrub(suiteName),
+			Time:       fmt.Sprintf("%.3f", float64(t.DurationMs)/1000.0),
+			DurationMs: t.DurationMs,
+			Retries:    t.Retries,
 		}
 		if t.Status != "PASS" {
 			msg := t.Diff
@@ -312,15 +317,29 @@ func (r *MultiRunReport) FormatJUnit() ([]byte, error) {
 		cases = append(cases, tc)
 	}
 	suite := junitTestSuite{
-		Name:     redact.Scrub(suiteName),
-		Tests:    len(cases),
-		Failures: r.FailedRuns + r.ErrorRuns,
-		Time:     fmt.Sprintf("%.3f", float64(totalMs)/1000.0),
-		Cases:    cases,
+		Name:       redact.Scrub(suiteName),
+		Tests:      len(cases),
+		Failures:   r.FailedRuns + r.ErrorRuns,
+		Time:       fmt.Sprintf("%.3f", float64(totalMs)/1000.0),
+		DurationMs: totalMs,
+		Retries:    totalRetries,
+		Cases:      cases,
 	}
 	out, err := xml.MarshalIndent(junitTestSuites{Suites: []junitTestSuite{suite}}, "", "  ")
 	if err != nil {
 		return nil, err
 	}
 	return append([]byte(xml.Header), out...), nil
+}
+
+// FormatJUnitSummary returns a concise single-line summary for multi-run --junit-out output.
+func (r *MultiRunReport) FormatJUnitSummary(outPath string) string {
+	var totalMs int64
+	totalRetries := 0
+	for _, t := range r.Runs {
+		totalMs += t.DurationMs
+		totalRetries += t.Retries
+	}
+	return fmt.Sprintf("JUnit XML written to %s (%d tests, %d failures, %d retries, %dms)\n",
+		outPath, len(r.Runs), r.FailedRuns+r.ErrorRuns, totalRetries, totalMs)
 }

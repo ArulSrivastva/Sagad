@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -322,5 +323,98 @@ func TestValidateDriftWarning(t *testing.T) {
 		if code != 0 || !json.Valid(out.Bytes()) || strings.Contains(stderr.String(), "etagPath and ifMatchHeader") == complete {
 			t.Fatalf("complete=%v code=%d out=%s stderr=%s", complete, code, &out, &stderr)
 		}
+	}
+}
+
+func TestVerifyJUnitOutStdoutSummaryAndExitCodes(t *testing.T) {
+	tmp := t.TempDir()
+	script := filepath.Join(tmp, "tool.py")
+	pyCode := `import json, os, sys
+op, st_path, fail_mode = sys.argv[1], sys.argv[2], sys.argv[3]
+st = {"balance": 0, "applied": [], "undone": []}
+if os.path.exists(st_path):
+    st = json.load(open(st_path))
+k = os.environ.get("SAGAD_CALL_KEY", "")
+if op == "probe":
+    print(json.dumps({"balance": st["balance"]}))
+elif op == "act":
+    if k not in st["applied"]:
+        st["applied"].append(k)
+        st["balance"] += 100
+    json.dump(st, open(st_path, "w"))
+    print(json.dumps({"balance": st["balance"]}))
+elif op == "undo":
+    if fail_mode == "pass" and k in st["undone"]:
+        pass
+    else:
+        st["undone"].append(k)
+        st["balance"] -= 100
+    json.dump(st, open(st_path, "w"))
+    print(json.dumps({"balance": st["balance"]}))
+`
+	if err := os.WriteFile(script, []byte(pyCode), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pyBin := "python3"
+	if _, err := exec.LookPath(pyBin); err != nil {
+		pyBin = "python"
+	}
+
+	cases := []struct {
+		name      string
+		mode      string
+		extraArgs []string
+		wantCode  int
+		wantJSON  bool
+	}{
+		{name: "table_pass", mode: "pass", extraArgs: nil, wantCode: 0},
+		{name: "markdown_pass", mode: "pass", extraArgs: []string{"--markdown"}, wantCode: 0},
+		{name: "table_fail", mode: "fail", extraArgs: nil, wantCode: 2},
+		{name: "json_fail_preserves_stdout_json", mode: "fail", extraArgs: []string{"--json"}, wantCode: 2, wantJSON: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stPath := filepath.Join(tmp, tc.name+"_state.json")
+			junitPath := filepath.Join(tmp, tc.name+"_report.xml")
+			base := pyBin + " " + script + " "
+			args := []string{
+				"verify",
+				"--probe", base + "probe " + stPath + " " + tc.mode,
+				"--act", base + "act " + stPath + " " + tc.mode,
+				"--undo", base + "undo " + stPath + " " + tc.mode,
+				"--junit-out", junitPath,
+			}
+			args = append(args, tc.extraArgs...)
+			var stdout, stderr bytes.Buffer
+			code := run(args, &stdout, &stderr)
+			if code != tc.wantCode {
+				t.Fatalf("exit code = %d, want %d\nstdout:\n%s\nstderr:\n%s", code, tc.wantCode, stdout.String(), stderr.String())
+			}
+			if tc.wantJSON {
+				if !json.Valid(stdout.Bytes()) {
+					t.Fatalf("expected valid JSON on stdout:\n%s", stdout.String())
+				}
+				if !strings.Contains(stderr.String(), "JUnit XML written to") {
+					t.Fatalf("expected JUnit summary on stderr for --json mode, got:\n%s", stderr.String())
+				}
+			} else {
+				if !strings.Contains(stdout.String(), "JUnit XML written to") || !strings.Contains(stdout.String(), "retries") {
+					t.Fatalf("expected JUnit stdout summary with retries, got:\n%s", stdout.String())
+				}
+			}
+			raw, err := os.ReadFile(filepath.Clean(junitPath))
+			if err != nil {
+				t.Fatalf("read junit file: %v", err)
+			}
+			if err := xml.Unmarshal(raw, new(struct{})); err != nil {
+				t.Fatalf("invalid JUnit XML: %v\n%s", err, raw)
+			}
+			for _, want := range []string{"duration_ms=", "retries="} {
+				if !strings.Contains(string(raw), want) {
+					t.Fatalf("expected %q in JUnit XML:\n%s", want, raw)
+				}
+			}
+		})
 	}
 }

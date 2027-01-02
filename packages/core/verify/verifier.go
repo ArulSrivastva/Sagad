@@ -372,6 +372,11 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		}
 		return StatusPass, fmt.Sprintf("retry deduped (step_seq=%d, S1==S1_retry=%s, restored S2=%s)", r1.StepSeq, s1, s2), s0, s2
 	}))
+	if n := len(report.Phases); n > 0 && report.Phases[n-1].Phase == PhaseClientRetryDedup {
+		if report.Phases[n-1].Status != StatusSkip && report.Phases[n-1].Status != StatusUnverified {
+			report.Phases[n-1].Retries = 1
+		}
+	}
 
 	// Phase 3: MID_FORWARD_TIMEOUT_UNKNOWN
 	report.Phases = append(report.Phases, runTimedPhase(PhaseMidForwardTimeout, func() (PhaseStatus, string, string, string) {

@@ -65,6 +65,7 @@ type PhaseResult struct {
 	Status      PhaseStatus `json:"status"`
 	EffectClass EffectClass `json:"effect_class,omitempty"`
 	DurationMs  int64       `json:"duration_ms"`
+	Retries     int         `json:"retries,omitempty"`
 	Detail      string      `json:"detail,omitempty"`
 	Before      string      `json:"before,omitempty"`
 	After       string      `json:"after,omitempty"`
@@ -72,16 +73,17 @@ type PhaseResult struct {
 
 // Report is the complete output emitted by sagactl verify.
 type Report struct {
-	ToolName   string            `json:"tool_name"`
-	Mode       Mode              `json:"mode"`
-	Phases     []PhaseResult     `json:"phases"`
-	Passed     int               `json:"passed"`
-	Failed     int               `json:"failed"`
-	Skipped    int               `json:"skipped"`
-	Unverified int               `json:"unverified,omitempty"`
-	AllPassed  bool              `json:"all_passed"`
-	DurationMs int64             `json:"duration_ms"`
-	Leftovers  *leftovers.Report `json:"leftovers,omitempty"`
+	ToolName     string            `json:"tool_name"`
+	Mode         Mode              `json:"mode"`
+	Phases       []PhaseResult     `json:"phases"`
+	Passed       int               `json:"passed"`
+	Failed       int               `json:"failed"`
+	Skipped      int               `json:"skipped"`
+	Unverified   int               `json:"unverified,omitempty"`
+	AllPassed    bool              `json:"all_passed"`
+	DurationMs   int64             `json:"duration_ms"`
+	TotalRetries int               `json:"total_retries,omitempty"`
+	Leftovers    *leftovers.Report `json:"leftovers,omitempty"`
 }
 
 func (r *Report) finalize() {
@@ -90,6 +92,7 @@ func (r *Report) finalize() {
 	r.Failed = 0
 	r.Skipped = 0
 	r.Unverified = 0
+	r.TotalRetries = 0
 	var total int64
 	for i := range r.Phases {
 		p := &r.Phases[i]
@@ -97,6 +100,7 @@ func (r *Report) finalize() {
 		p.Before = redact.Scrub(p.Before)
 		p.After = redact.Scrub(p.After)
 		total += p.DurationMs
+		r.TotalRetries += p.Retries
 		switch p.Status {
 		case StatusPass:
 			r.Passed++
@@ -169,13 +173,15 @@ func (r *Report) FormatJSON() ([]byte, error) {
 func (r *Report) FormatMarkdown() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "### Sagad Verify: `%s` (`%s`)\n\n", redact.Scrub(r.ToolName), r.Mode)
-	b.WriteString("| Phase | Status | Time | Detail |\n")
-	b.WriteString("|---|---|---|---|\n")
+	b.WriteString("| Phase | Status | Time | Retries | Detail |\n")
+	b.WriteString("|---|---|---|---|---|\n")
+	totalRetries := 0
 	for _, p := range r.Phases {
+		totalRetries += p.Retries
 		detail := strings.ReplaceAll(redact.Scrub(p.Detail), "|", "\\|")
-		fmt.Fprintf(&b, "| `%s` | **%s** | %dms | %s |\n", p.Phase, p.Status, p.DurationMs, detail)
+		fmt.Fprintf(&b, "| `%s` | **%s** | %dms | %d | %s |\n", p.Phase, p.Status, p.DurationMs, p.Retries, detail)
 	}
-	fmt.Fprintf(&b, "\n**Summary:** %d passed, %d failed, %d skipped (%dms)\n", r.Passed, r.Failed, r.Skipped, r.DurationMs)
+	fmt.Fprintf(&b, "\n**Summary:** %d passed, %d failed, %d skipped, %d retries (%dms)\n", r.Passed, r.Failed, r.Skipped, totalRetries, r.DurationMs)
 	if r.Leftovers != nil && !r.Leftovers.IsEmpty() {
 		b.WriteString("\n")
 		b.WriteString(r.Leftovers.FormatMarkdown())
@@ -189,20 +195,24 @@ type junitTestSuites struct {
 }
 
 type junitTestSuite struct {
-	Name     string          `xml:"name,attr"`
-	Tests    int             `xml:"tests,attr"`
-	Failures int             `xml:"failures,attr"`
-	Skipped  int             `xml:"skipped,attr"`
-	Time     string          `xml:"time,attr"`
-	Cases    []junitTestCase `xml:"testcase"`
+	Name       string          `xml:"name,attr"`
+	Tests      int             `xml:"tests,attr"`
+	Failures   int             `xml:"failures,attr"`
+	Skipped    int             `xml:"skipped,attr"`
+	Time       string          `xml:"time,attr"`
+	DurationMs int64           `xml:"duration_ms,attr"`
+	Retries    int             `xml:"retries,attr"`
+	Cases      []junitTestCase `xml:"testcase"`
 }
 
 type junitTestCase struct {
-	Name      string        `xml:"name,attr"`
-	ClassName string        `xml:"classname,attr"`
-	Time      string        `xml:"time,attr"`
-	Failure   *junitFailure `xml:"failure,omitempty"`
-	Skipped   *junitSkipped `xml:"skipped,omitempty"`
+	Name       string        `xml:"name,attr"`
+	ClassName  string        `xml:"classname,attr"`
+	Time       string        `xml:"time,attr"`
+	DurationMs int64         `xml:"duration_ms,attr"`
+	Retries    int           `xml:"retries,attr"`
+	Failure    *junitFailure `xml:"failure,omitempty"`
+	Skipped    *junitSkipped `xml:"skipped,omitempty"`
 }
 
 type junitFailure struct {
@@ -216,19 +226,16 @@ type junitSkipped struct {
 
 // FormatJUnit renders a JUnit XML report consumable by GitHub Actions, GitLab, and Buildkite.
 func (r *Report) FormatJUnit() ([]byte, error) {
-	suite := junitTestSuite{
-		Name:     fmt.Sprintf("sagad.verify.%s", redact.Scrub(r.ToolName)),
-		Tests:    len(r.Phases),
-		Failures: r.Failed,
-		Skipped:  r.Skipped,
-		Time:     fmt.Sprintf("%.3f", float64(r.DurationMs)/1000.0),
-		Cases:    make([]junitTestCase, 0, len(r.Phases)),
-	}
+	totalRetries := 0
+	cases := make([]junitTestCase, 0, len(r.Phases))
 	for _, p := range r.Phases {
+		totalRetries += p.Retries
 		tc := junitTestCase{
-			Name:      string(p.Phase),
-			ClassName: redact.Scrub(r.ToolName),
-			Time:      fmt.Sprintf("%.3f", float64(p.DurationMs)/1000.0),
+			Name:       string(p.Phase),
+			ClassName:  redact.Scrub(r.ToolName),
+			Time:       fmt.Sprintf("%.3f", float64(p.DurationMs)/1000.0),
+			DurationMs: p.DurationMs,
+			Retries:    p.Retries,
 		}
 		detail := redact.Scrub(p.Detail)
 		switch p.Status {
@@ -237,11 +244,31 @@ func (r *Report) FormatJUnit() ([]byte, error) {
 		case StatusSkip:
 			tc.Skipped = &junitSkipped{Message: detail}
 		}
-		suite.Cases = append(suite.Cases, tc)
+		cases = append(cases, tc)
+	}
+	suite := junitTestSuite{
+		Name:       fmt.Sprintf("sagad.verify.%s", redact.Scrub(r.ToolName)),
+		Tests:      len(r.Phases),
+		Failures:   r.Failed,
+		Skipped:    r.Skipped,
+		Time:       fmt.Sprintf("%.3f", float64(r.DurationMs)/1000.0),
+		DurationMs: r.DurationMs,
+		Retries:    totalRetries,
+		Cases:      cases,
 	}
 	out, err := xml.MarshalIndent(junitTestSuites{Suites: []junitTestSuite{suite}}, "", "  ")
 	if err != nil {
 		return nil, err
 	}
 	return append([]byte(xml.Header), out...), nil
+}
+
+// FormatJUnitSummary returns a concise single-line summary for --junit-out output.
+func (r *Report) FormatJUnitSummary(outPath string) string {
+	totalRetries := 0
+	for _, p := range r.Phases {
+		totalRetries += p.Retries
+	}
+	return fmt.Sprintf("JUnit XML written to %s (%d tests, %d failures, %d skipped, %d retries, %dms)\n",
+		outPath, len(r.Phases), r.Failed, r.Skipped, totalRetries, r.DurationMs)
 }

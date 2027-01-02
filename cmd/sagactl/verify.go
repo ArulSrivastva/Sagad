@@ -221,7 +221,9 @@ func newVerifyCmd() *cobra.Command {
 					}
 					var failedPhases []string
 					var firstDiff string
+					var trialRetries int
 					for _, p := range r.Phases {
+						trialRetries += p.Retries
 						if p.Status == verify.StatusFail || p.Status == verify.StatusUnverified {
 							failedPhases = append(failedPhases, string(p.Phase))
 							if firstDiff == "" {
@@ -237,6 +239,7 @@ func newVerifyCmd() *cobra.Command {
 						RunIndex:     runIndex,
 						Status:       status,
 						DurationMs:   r.DurationMs,
+						Retries:      trialRetries,
 						FailedPhases: failedPhases,
 						Diff:         firstDiff,
 					}, nil
@@ -247,19 +250,6 @@ func newVerifyCmd() *cobra.Command {
 				if reportOut != "" {
 					if err := os.WriteFile(filepath.Clean(reportOut), []byte(mr.FormatMarkdown()), 0o600); err != nil {
 						return fmt.Errorf("write report-out %s: %w", reportOut, err)
-					}
-				}
-				if junitOut != "" {
-					jb, jErr := mr.FormatJUnit()
-					if jErr != nil {
-						return fmt.Errorf("format junit-out: %w", jErr)
-					}
-					cleanJUnit := filepath.Clean(junitOut)
-					if mkErr := os.MkdirAll(filepath.Dir(cleanJUnit), 0o750); mkErr != nil {
-						return fmt.Errorf("prepare junit-out dir %s: %w", cleanJUnit, mkErr)
-					}
-					if jErr := os.WriteFile(cleanJUnit, jb, 0o600); jErr != nil {
-						return fmt.Errorf("write junit-out %s: %w", junitOut, jErr)
 					}
 				}
 				switch {
@@ -279,6 +269,24 @@ func newVerifyCmd() *cobra.Command {
 					_, _ = fmt.Fprint(cmd.OutOrStdout(), mr.FormatMarkdown())
 				default:
 					_, _ = fmt.Fprint(cmd.OutOrStdout(), mr.FormatText())
+				}
+				if junitOut != "" {
+					jb, jErr := mr.FormatJUnit()
+					if jErr != nil {
+						return fmt.Errorf("format junit-out: %w", jErr)
+					}
+					cleanJUnit := filepath.Clean(junitOut)
+					if mkErr := os.MkdirAll(filepath.Dir(cleanJUnit), 0o750); mkErr != nil {
+						return fmt.Errorf("prepare junit-out dir %s: %w", cleanJUnit, mkErr)
+					}
+					if jErr := os.WriteFile(cleanJUnit, jb, 0o600); jErr != nil {
+						return fmt.Errorf("write junit-out %s: %w", junitOut, jErr)
+					}
+					if !asJSON && !asJUnit {
+						_, _ = fmt.Fprint(cmd.OutOrStdout(), mr.FormatJUnitSummary(cleanJUnit))
+					} else {
+						_, _ = fmt.Fprint(cmd.ErrOrStderr(), mr.FormatJUnitSummary(cleanJUnit))
+					}
 				}
 				if ec := mr.ExitCode(); ec != 0 {
 					return &exitCodeError{
@@ -307,7 +315,9 @@ func newVerifyCmd() *cobra.Command {
 					}
 					var failedPhases []string
 					var firstDiff string
+					var trialRetries int
 					for _, p := range r.Phases {
+						trialRetries += p.Retries
 						if p.Status == verify.StatusFail || p.Status == verify.StatusUnverified {
 							failedPhases = append(failedPhases, string(p.Phase))
 							if firstDiff == "" {
@@ -323,6 +333,7 @@ func newVerifyCmd() *cobra.Command {
 						RunIndex:     runIndex,
 						Status:       status,
 						DurationMs:   r.DurationMs,
+						Retries:      trialRetries,
 						FailedPhases: failedPhases,
 						Diff:         firstDiff,
 					}, nil
@@ -333,19 +344,6 @@ func newVerifyCmd() *cobra.Command {
 				if reportOut != "" {
 					if err := os.WriteFile(filepath.Clean(reportOut), []byte(mr.FormatMarkdown()), 0o600); err != nil {
 						return fmt.Errorf("write report-out %s: %w", reportOut, err)
-					}
-				}
-				if junitOut != "" {
-					jb, jErr := mr.FormatJUnit()
-					if jErr != nil {
-						return fmt.Errorf("format junit-out: %w", jErr)
-					}
-					cleanJUnit := filepath.Clean(junitOut)
-					if mkErr := os.MkdirAll(filepath.Dir(cleanJUnit), 0o750); mkErr != nil {
-						return fmt.Errorf("prepare junit-out dir %s: %w", cleanJUnit, mkErr)
-					}
-					if jErr := os.WriteFile(cleanJUnit, jb, 0o600); jErr != nil {
-						return fmt.Errorf("write junit-out %s: %w", junitOut, jErr)
 					}
 				}
 				switch {
@@ -365,6 +363,24 @@ func newVerifyCmd() *cobra.Command {
 					_, _ = fmt.Fprint(cmd.OutOrStdout(), mr.FormatMarkdown())
 				default:
 					_, _ = fmt.Fprint(cmd.OutOrStdout(), mr.FormatText())
+				}
+				if junitOut != "" {
+					jb, jErr := mr.FormatJUnit()
+					if jErr != nil {
+						return fmt.Errorf("format junit-out: %w", jErr)
+					}
+					cleanJUnit := filepath.Clean(junitOut)
+					if mkErr := os.MkdirAll(filepath.Dir(cleanJUnit), 0o750); mkErr != nil {
+						return fmt.Errorf("prepare junit-out dir %s: %w", cleanJUnit, mkErr)
+					}
+					if jErr := os.WriteFile(cleanJUnit, jb, 0o600); jErr != nil {
+						return fmt.Errorf("write junit-out %s: %w", junitOut, jErr)
+					}
+					if !asJSON && !asJUnit {
+						_, _ = fmt.Fprint(cmd.OutOrStdout(), mr.FormatJUnitSummary(cleanJUnit))
+					} else {
+						_, _ = fmt.Fprint(cmd.ErrOrStderr(), mr.FormatJUnitSummary(cleanJUnit))
+					}
 				}
 				if ec := mr.ExitCode(); ec != 0 {
 					return &exitCodeError{
@@ -424,6 +440,14 @@ func newVerifyCmd() *cobra.Command {
 				_, _ = fmt.Fprint(cmd.OutOrStdout(), report.FormatMarkdown())
 			default:
 				_, _ = fmt.Fprint(cmd.OutOrStdout(), report.FormatTable())
+			}
+			if junitOut != "" {
+				cleanJUnit := filepath.Clean(junitOut)
+				if !asJSON && !asJUnit {
+					_, _ = fmt.Fprint(cmd.OutOrStdout(), report.FormatJUnitSummary(cleanJUnit))
+				} else {
+					_, _ = fmt.Fprint(cmd.ErrOrStderr(), report.FormatJUnitSummary(cleanJUnit))
+				}
 			}
 
 			if !report.AllPassed {
