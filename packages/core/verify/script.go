@@ -81,6 +81,7 @@ func runScriptMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report,
 			return nil, err
 		}
 		defer p.close()
+		p.events = opts.events
 		proxy = p
 		if opts.tape != nil {
 			opts.tape.attach(proxy)
@@ -297,6 +298,7 @@ func runScriptMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report,
 			}
 		}
 		repeated, residual := repeatUndo(ctx, opts.RepeatUndo, initial, func() error {
+			opts.events.add("retry", "kind", "undo_repeat")
 			_, err := execCmd("undo_repeat", opts.UndoCmd, lastKey, lastActStdout)
 			return err
 		}, func() (string, any, error) {
@@ -335,6 +337,7 @@ func runScriptMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report,
 		if err != nil {
 			return StatusFail, fmt.Sprintf("probe S1a after first act failed: %v", err), s0, ""
 		}
+		opts.events.add("retry", "kind", "client_replay")
 		if _, err := execCmd("dedup_act_2", opts.ActCmd, key, ""); err != nil {
 			return StatusFail, fmt.Sprintf("retry act with identical SAGAD_CALL_KEY failed: %v", err), s0, s1a
 		}

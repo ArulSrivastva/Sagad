@@ -23,6 +23,7 @@ type faultProxy struct {
 	forwardsObserved   atomic.Int64
 	compsObserved      atomic.Int64
 	client             *http.Client
+	events             *eventLog
 
 	// probing is set by script mode while a probe uses the proxy: its requests
 	// are neither counted nor faulted.
@@ -73,6 +74,10 @@ func (fp *faultProxy) url() string {
 	return fp.server.URL
 }
 
+func (fp *faultProxy) injected(fault, method string) {
+	fp.events.add("fault_injection", "fault", fault, "http.request.method", method)
+}
+
 // isUndo tells an undo from a forward. The markers in the body are those of the
 // Stripe manifests: an undo of GitHub, Linear or Slack has none of them.
 func (fp *faultProxy) isUndo(body []byte) bool {
@@ -104,11 +109,13 @@ func (fp *faultProxy) handle(w http.ResponseWriter, r *http.Request) {
 	isMutating := !fp.probing.Load() && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete)
 	isComp := isMutating && fp.isUndo(body)
 	if isComp && fp.revokeUndoAuth.Load() {
+		fp.injected("revoked_undo_auth", r.Method)
 		fp.revocationsServed.Add(1)
 		http.Error(w, "403 Forbidden: undo token lacks permission (UNDO_PERMISSION_DENIED)", http.StatusForbidden)
 		return
 	}
 	if isComp && fp.revokeNextCompAuth.CompareAndSwap(true, false) {
+		fp.injected("revoked_undo_auth", r.Method)
 		http.Error(w, "403 Forbidden: undo token lacks permission (UNDO_PERMISSION_DENIED)", http.StatusForbidden)
 		return
 	}
@@ -131,6 +138,7 @@ func (fp *faultProxy) handle(w http.ResponseWriter, r *http.Request) {
 	// Fault injection: drop response AFTER target committed the mutation.
 	if isMutating && !isComp && fp.dropNextForward.Load() {
 		fp.lost.Store(&lostAnswer{status: resp.StatusCode, body: respBody})
+		fp.injected("lost_forward_response", r.Method)
 		if fp.gatewayTimeout {
 			w.WriteHeader(http.StatusGatewayTimeout)
 			return
@@ -145,6 +153,7 @@ func (fp *faultProxy) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if isComp && fp.dropNextComp.CompareAndSwap(true, false) {
+		fp.injected("lost_undo_response", r.Method)
 		if hj, ok := w.(http.Hijacker); ok {
 			if conn, _, hErr := hj.Hijack(); hErr == nil {
 				_ = conn.Close()

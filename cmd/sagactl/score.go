@@ -32,6 +32,7 @@ func newScoreCmd() *cobra.Command {
 		resetAfter      bool
 		maxFailRate     float64
 		envFile         string
+		traceOut        string
 		quiet           bool
 		verbose         bool
 	)
@@ -45,6 +46,11 @@ func newScoreCmd() *cobra.Command {
 			if err := verify.ValidateMultiRunOptions(runs, maxFailRate); err != nil {
 				return err
 			}
+			trace, err := openTrace(traceOut)
+			if err != nil {
+				return err
+			}
+			defer trace.close()
 			fileEnv, err := loadEnvFile(envFile)
 			if err != nil {
 				return err
@@ -70,7 +76,7 @@ func newScoreCmd() *cobra.Command {
 					Name:        "sagad.score",
 					WarnWriter:  cmd.ErrOrStderr(),
 				}, func(ctx context.Context, runIndex, _ int, trialEnv []string) (verify.TrialSummary, error) {
-					r, rErr := verify.RunScore(ctx, verify.ScoreOptions{
+					r, rErr := trace.score(ctx, verify.ScoreOptions{
 						ProbeCmd:        probeCmd,
 						TaskCmd:         taskCmd,
 						ControlProbeCmd: controlProbeCmd,
@@ -158,7 +164,7 @@ func newScoreCmd() *cobra.Command {
 				return nil
 			}
 
-			rep, err := verify.RunScore(cmd.Context(), verify.ScoreOptions{
+			rep, err := trace.score(cmd.Context(), verify.ScoreOptions{
 				ProbeCmd:        probeCmd,
 				TaskCmd:         taskCmd,
 				ControlProbeCmd: controlProbeCmd,
@@ -236,6 +242,7 @@ func newScoreCmd() *cobra.Command {
 	cmd.Flags().StringVar(&resetCmd, "reset", "", "Optional fixture reset command executed before each trial")
 	cmd.Flags().BoolVar(&resetAfter, "reset-after", false, "Run --reset once after the final trial completes")
 	cmd.Flags().Float64Var(&maxFailRate, "max-fail-rate", 0.0, "Maximum allowed fraction of failed runs (0.0 to 1.0)")
+	cmd.Flags().StringVar(&traceOut, "trace-out", "", "Write OpenTelemetry (OTLP/JSON lines) spans for each run to this file")
 	cmd.Flags().StringVar(&envFile, "env-file", "", "Path to KEY=VALUE env file for probe/task subprocesses (blank lines and # comments ignored; variables already set in the environment take precedence; values are never printed)")
 	cmd.Flags().BoolVar(&quiet, "quiet", false, "Print only a summary and errors for text output")
 	cmd.Flags().BoolVar(&verbose, "verbose", false, "Emit redacted JSON diagnostic events to stderr")
