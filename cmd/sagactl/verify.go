@@ -58,6 +58,8 @@ func newVerifyCmd() *cobra.Command {
 		maxFailRate      float64
 		envFile          string
 		watchFiles       string
+		filterPhasesRaw  []string
+		skipPhasesRaw    []string
 	)
 
 	cmd := &cobra.Command{
@@ -70,6 +72,17 @@ func newVerifyCmd() *cobra.Command {
 			if err := verify.ValidateMultiRunOptions(runs, maxFailRate); err != nil {
 				return err
 			}
+			filterPhases, err := verify.ParsePhaseFlags(filterPhasesRaw)
+			if err != nil {
+				return err
+			}
+			skipPhases, err := verify.ParsePhaseFlags(skipPhasesRaw)
+			if err != nil {
+				return err
+			}
+			if _, err := verify.NewPhaseFilter(filterPhases, skipPhases); err != nil {
+				return err
+			}
 			fileEnv, err := loadEnvFile(envFile)
 			if err != nil {
 				return err
@@ -79,7 +92,10 @@ func newVerifyCmd() *cobra.Command {
 			}
 
 			if suitePath != "" {
-				sr, err := verify.RunSuite(cmd.Context(), suitePath, "")
+				sr, err := verify.RunSuiteWithOptions(cmd.Context(), suitePath, "", verify.SuiteRunOptions{
+					FilterPhases: filterPhases,
+					SkipPhases:   skipPhases,
+				})
 				if err != nil {
 					return err
 				}
@@ -189,6 +205,8 @@ func newVerifyCmd() *cobra.Command {
 				Seed:             seed,
 
 				FaultProxyUpstream: faultUpstream,
+				FilterPhases:       filterPhases,
+				SkipPhases:         skipPhases,
 			}
 			switch {
 			case chainPath != "":
@@ -487,6 +505,8 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&resetCmd, "reset", "", "Optional fixture reset command executed before each trial")
 	cmd.Flags().BoolVar(&resetAfter, "reset-after", false, "Run --reset once after the final trial completes")
 	cmd.Flags().Float64Var(&maxFailRate, "max-fail-rate", 0.0, "Maximum allowed fraction of failed runs (0.0 to 1.0)")
+	cmd.Flags().StringArrayVar(&filterPhasesRaw, "filter-phase", nil, "Run only the specified fault phase name(s) (repeatable or comma-separated, e.g. HAPPY_PATH_ROUNDTRIP,CLIENT_RETRY_DEDUP)")
+	cmd.Flags().StringArrayVar(&skipPhasesRaw, "skip-phase", nil, "Skip the specified fault phase name(s) (repeatable or comma-separated, e.g. CONCURRENT_DRIFT_CAS,GUARD_OR_GATE_BOUNDARY)")
 
 	// A chain file describes its steps completely, so a flag for a single tool would be ignored.
 	for _, single := range []string{
@@ -495,8 +515,11 @@ func newVerifyCmd() *cobra.Command {
 		"action-tool", "undo-tool", "probe-tool",
 		"probe", "act", "undo", "control-probe", "concurrent-act", "torture", "nastier", "seed",
 		"ignore-fields", "settle-ms", "timeout", "fault-proxy-upstream",
+		"filter-phase", "skip-phase",
 	} {
 		cmd.MarkFlagsMutuallyExclusive("chain", single)
 	}
+	cmd.MarkFlagsMutuallyExclusive("stamp", "filter-phase")
+	cmd.MarkFlagsMutuallyExclusive("stamp", "skip-phase")
 	return cmd
 }
