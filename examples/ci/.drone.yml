@@ -1,0 +1,35 @@
+# Copy to .drone.yml in your project's root and supply executable ./ci/ scripts.
+# Use Drone secrets for any application-specific credentials, not this file.
+kind: pipeline
+type: docker
+name: sagad
+
+steps:
+  - name: sagad-verify-and-score
+    image: golang:1.26
+    commands:
+      - go install github.com/ArulSrivastva/Sagad/cmd/sagactl@v0.3.1
+      - export PATH="$(go env GOPATH)/bin:$PATH"
+      - mkdir -p reports
+      - |
+        verify_status=0
+        sagactl verify \
+          --probe ./ci/probe.sh \
+          --act ./ci/act.sh \
+          --undo ./ci/undo.sh \
+          --leftovers-out reports/sagad-leftovers.json \
+          --junit > reports/sagad-verify.xml || verify_status=$?
+        score_status=0
+        sagactl score \
+          --probe ./ci/read_target.sh \
+          --control-probe ./ci/read_canary.sh \
+          --task ./ci/run_agent.sh \
+          --ignore-fields updated_at \
+          --min-score 100 \
+          --junit reports/sagad-score.xml \
+          --report-out reports/sagad-score.json || score_status=$?
+        # Run both checks, but retain a failing step status if either fails.
+        if [ "$verify_status" -ne 0 ]; then
+          exit "$verify_status"
+        fi
+        exit "$score_status"
