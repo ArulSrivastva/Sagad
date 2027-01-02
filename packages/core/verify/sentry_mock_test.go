@@ -30,16 +30,25 @@ const (
 )
 
 type sentryMockState struct {
-	mu     sync.Mutex
-	status string
-	calls  []string
-	bodies []string
+	mu      sync.Mutex
+	status  string
+	details map[string]any
+	calls   []string
+	bodies  []string
+	rejects []string
 }
 
-func (s *sentryMockState) snapshot() (string, []string, []string) {
+func (s *sentryMockState) snapshot() (string, map[string]any, []string, []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.status, append([]string(nil), s.calls...), append([]string(nil), s.bodies...)
+	return s.status, s.details, append([]string(nil), s.calls...), append([]string(nil), s.bodies...)
+}
+
+func (s *sentryMockState) seed(status string, details map[string]any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.status = status
+	s.details = details
 }
 
 // newStrictSentryMock serves the two Sentry issue endpoints and rejects
@@ -72,6 +81,7 @@ func newStrictSentryMock(t *testing.T) (*httptest.Server, *sentryMockState) {
 			}
 		case http.MethodPut:
 			if r.Header.Get("Content-Type") != "application/json" {
+				state.rejects = append(state.rejects, "400 content-type "+r.Header.Get("Content-Type"))
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
@@ -81,35 +91,45 @@ func newStrictSentryMock(t *testing.T) (*httptest.Server, *sentryMockState) {
 				return
 			}
 			var payload struct {
-				Status string `json:"status"`
+				Status        string         `json:"status"`
+				StatusDetails map[string]any `json:"statusDetails"`
 			}
 			decoder := json.NewDecoder(strings.NewReader(string(raw)))
 			decoder.DisallowUnknownFields()
 			if err := decoder.Decode(&payload); err != nil {
+				state.rejects = append(state.rejects, "400 decode "+err.Error()+" body="+string(raw))
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 			if err := decoder.Decode(new(any)); err != io.EOF {
+				state.rejects = append(state.rejects, "400 trailing data body="+string(raw))
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 			if payload.Status != "resolved" && payload.Status != "unresolved" &&
 				payload.Status != "ignored" && payload.Status != "resolvedInNextRelease" &&
 				payload.Status != "muted" {
+				state.rejects = append(state.rejects, "400 status "+payload.Status)
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 			state.bodies = append(state.bodies, string(raw))
 			state.status = payload.Status
+			state.details = payload.StatusDetails
 		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
 
 		w.Header().Set("Content-Type", "application/json")
+		details := state.details
+		if details == nil {
+			details = map[string]any{}
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id":     sentryIssueID,
-			"status": state.status,
+			"id":            sentryIssueID,
+			"status":        state.status,
+			"statusDetails": details,
 		})
 	}))
 
@@ -240,74 +260,113 @@ func TestSentryIssueStatusWireContract(t *testing.T) {
 }
 
 func TestSentryIssueStatusActAndRollback(t *testing.T) {
-	server, state := newStrictSentryMock(t)
-	m, store, exec := newSentryTestRuntime(t, server.URL)
-
-	ctx := context.Background()
-	runID := "sentry-rollback"
-
-	res, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
-		RunID:    runID,
-		AgentID:  "verifier",
-		ToolName: m.Metadata.Name,
-		Input: map[string]any{
-			"organization_id_or_slug": sentryOrg,
-			"issue_id":                sentryIssueID,
-			"status":                  "resolved",
+	// The prior status is varied on purpose: a compensation that hard-codes
+	// "unresolved" would pass a fixture that always starts there and would
+	// silently reopen an ignored or resolved issue.
+	cases := []struct {
+		name        string
+		priorStatus string
+		priorDetail map[string]any
+		wantBody    string
+	}{
+		{
+			name:        "restores_unresolved",
+			priorStatus: "unresolved",
+			wantBody:    `{"status":"unresolved"}`,
 		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.State != saga.StateCommitted {
-		t.Fatalf("expected COMMITTED, got %s", res.State)
-	}
-
-	status, calls, bodies := state.snapshot()
-	if status != "resolved" {
-		t.Fatalf("issue was not resolved: %q", status)
-	}
-	if !slices.Equal(calls, []string{"GET", "PUT"}) {
-		t.Fatalf("unexpected forward calls: %v", calls)
-	}
-	if !slices.Equal(bodies, []string{`{"status":"resolved"}`}) {
-		t.Fatalf("unexpected forward body: %v", bodies)
+		{
+			name:        "restores_ignored_with_details",
+			priorStatus: "ignored",
+			priorDetail: map[string]any{"ignoreDuration": float64(60)},
+			wantBody:    `{"status":"ignored","statusDetails":{"ignoreDuration":60}}`,
+		},
+		{
+			name:        "restores_resolved",
+			priorStatus: "resolved",
+			wantBody:    `{"status":"resolved"}`,
+		},
 	}
 
-	rb, err := exec.RollbackRun(ctx, runID, "verifier", "test rollback")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rb.Status != string(saga.RunCompensated) || rb.DlqCount != 0 {
-		t.Fatalf("rollback failed: %+v", rb)
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server, state := newStrictSentryMock(t)
+			state.seed(tc.priorStatus, tc.priorDetail)
+			m, store, exec := newSentryTestRuntime(t, server.URL)
 
-	status, calls, bodies = state.snapshot()
-	if status != "unresolved" {
-		t.Fatalf("issue status was not restored to its prior value: %q", status)
-	}
-	if !slices.Equal(calls, []string{"GET", "PUT", "GET", "PUT"}) {
-		t.Fatalf("unexpected rollback calls: %v", calls)
-	}
-	if !slices.Equal(bodies, []string{`{"status":"resolved"}`, `{"status":"unresolved"}`}) {
-		t.Fatalf("compensate did not send the preflight status: %v", bodies)
-	}
+			ctx := context.Background()
+			runID := "sentry-rollback-" + tc.name
 
-	var events []*ledger.AuditEvent
-	if err := store.WithTx(ctx, func(tx ledger.Tx) error {
-		var txErr error
-		events, txErr = tx.ListAuditEvents(ctx, runID)
-		return txErr
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if len(events) == 0 {
-		t.Fatal("expected audit events")
-	}
-	for _, ev := range events {
-		if strings.Contains(string(ev.PayloadJSON), sentryTestToken) {
-			t.Fatal("credential leaked into audit records")
-		}
+			res, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
+				RunID:    runID,
+				AgentID:  "verifier",
+				ToolName: m.Metadata.Name,
+				Input: map[string]any{
+					"organization_id_or_slug": sentryOrg,
+					"issue_id":                sentryIssueID,
+					"status":                  "resolved",
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.State != saga.StateCommitted {
+				t.Fatalf("expected COMMITTED, got %s", res.State)
+			}
+
+			status, _, calls, bodies := state.snapshot()
+			if status != "resolved" {
+				t.Fatalf("issue was not resolved: %q", status)
+			}
+			if !slices.Equal(calls, []string{"GET", "PUT"}) {
+				t.Fatalf("unexpected forward calls: %v", calls)
+			}
+			if !slices.Equal(bodies, []string{`{"status":"resolved"}`}) {
+				t.Fatalf("unexpected forward body: %v", bodies)
+			}
+
+			rb, err := exec.RollbackRun(ctx, runID, "verifier", "test rollback")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rb.Status != string(saga.RunCompensated) || rb.DlqCount != 0 {
+				t.Fatalf("rollback failed: %+v", rb)
+			}
+
+			status, details, calls, bodies := state.snapshot()
+			if status != tc.priorStatus {
+				t.Fatalf("issue status restored to %q, want %q", status, tc.priorStatus)
+			}
+			if tc.priorDetail != nil {
+				if details == nil || details["ignoreDuration"] != tc.priorDetail["ignoreDuration"] {
+					t.Fatalf("statusDetails not restored: %#v", details)
+				}
+			} else if details != nil {
+				t.Fatalf("unexpected statusDetails after rollback: %#v", details)
+			}
+			if !slices.Equal(calls, []string{"GET", "PUT", "GET", "PUT"}) {
+				t.Fatalf("unexpected rollback calls: %v", calls)
+			}
+			if !slices.Equal(bodies, []string{`{"status":"resolved"}`, tc.wantBody}) {
+				t.Fatalf("compensate did not send the preflight state: %v", bodies)
+			}
+
+			var events []*ledger.AuditEvent
+			if err := store.WithTx(ctx, func(tx ledger.Tx) error {
+				var txErr error
+				events, txErr = tx.ListAuditEvents(ctx, runID)
+				return txErr
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(events) == 0 {
+				t.Fatal("expected audit events")
+			}
+			for _, ev := range events {
+				if strings.Contains(string(ev.PayloadJSON), sentryTestToken) {
+					t.Fatal("credential leaked into audit records")
+				}
+			}
+		})
 	}
 }
 
@@ -355,7 +414,7 @@ func TestSentryIssueStatusRejectsUnsafeInput(t *testing.T) {
 				},
 			)
 
-			_, calls, _ := state.snapshot()
+			_, _, calls, _ := state.snapshot()
 			if len(calls) != 0 {
 				t.Fatalf("unsafe input reached the network: %v", calls)
 			}

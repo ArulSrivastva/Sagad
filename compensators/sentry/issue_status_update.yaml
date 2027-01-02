@@ -34,6 +34,7 @@ spec:
     extract:
       id: "$.id"
       status: "$.status"
+      statusDetails: "$.statusDetails"
   forward:
     timeoutMs: 10000
     method: PUT
@@ -55,10 +56,15 @@ spec:
     headers:
       Authorization: "Bearer {{ .secret.value }}"
       Content-Type: "application/json"
-    bodyTemplate: '{{ if urlquery .preflight.status }}{"status":{{ json .preflight.status }}}{{ else }}{{ urlquery .preflight.unrestorable_status }}{{ end }}'
+    # Restore the status and, when Sentry returned one, the resolution
+    # details: a timed ignore or a release-pinned resolution carries meaning
+    # that the bare status string does not, so replaying only the status can
+    # roll back to a different behaviour than the one that was there.
+    bodyTemplate: '{{ if urlquery .preflight.status }}{"status":{{ json .preflight.status }}{{ if .preflight.statusDetails }},"statusDetails":{{ json .preflight.statusDetails }}{{ end }}}{{ else }}{{ urlquery .preflight.unrestorable_status }}{{ end }}'
     extract:
       id: "$.id"
       status: "$.status"
+      statusDetails: "$.statusDetails"
   driftCheck:
     mode: strict_cas
     expression: "current.status == forward.status"
