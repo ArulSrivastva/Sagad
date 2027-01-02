@@ -1,0 +1,72 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: confluence.pages.update_title
+  version: 0.1.0
+  description: Renames a current Confluence Cloud page and restores its original title on rollback.
+spec:
+  driver: http
+  reversibility: reversible
+  # OAuth 2.0 access token with read:page:confluence and write:page:confluence.
+  credentialRef: secret://confluence/oauth_token
+  inputSchema:
+    type: object
+    required: [cloud_id, page_id, title]
+    additionalProperties: false
+    properties:
+      cloud_id:
+        type: string
+        pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+      page_id:
+        type: string
+        pattern: "^[0-9]+$"
+      title:
+        type: string
+        minLength: 1
+        maxLength: 255
+        pattern: '\S'
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://api.atlassian.com/ex/confluence/{{ .input.cloud_id }}/wiki/api/v2/pages/{{ .input.page_id }}?status=current"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: application/json
+    extract:
+      title: "$.title"
+      status: "$.status"
+  forward:
+    timeoutMs: 10000
+    method: PUT
+    # The dedicated title endpoint leaves the page body untouched.
+    url: "https://api.atlassian.com/ex/confluence/{{ .input.cloud_id }}/wiki/api/v2/pages/{{ .input.page_id }}/title"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: application/json
+      Content-Type: application/json
+    bodyTemplate: '{"status":"current","title":{{ json .input.title }}}'
+    extract:
+      title: "$.title"
+      status: "$.status"
+  compensate:
+    timeoutMs: 10000
+    method: PUT
+    url: "https://api.atlassian.com/ex/confluence/{{ .input.cloud_id }}/wiki/api/v2/pages/{{ .input.page_id }}/title"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: application/json
+      Content-Type: application/json
+    bodyTemplate: '{"status":"current","title":{{ json .preflight.title }}}'
+    extract:
+      title: "$.title"
+      status: "$.status"
+  reversibilityGuard:
+    condition: 'current.status == "current"'
+    onViolation: route_dlq
+    reason: Page is no longer current
+  driftCheck:
+    mode: strict_cas
+    expression: "current.title == forward.title"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"
