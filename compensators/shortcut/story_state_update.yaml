@@ -1,0 +1,67 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: shortcut.stories.update_state
+  version: 0.1.0
+  description: Moves a Shortcut story to another workflow state and restores its prior state on rollback.
+  owner: community-connectors
+spec:
+  reversibility: reversible
+  driver: http
+  credentialRef: secret://shortcut/api_token
+  retryPolicy:
+    maxAttempts: 3
+    baseBackoffMs: 250
+    maxBackoffMs: 2000
+    retryableStatusCodes: [408, 429, 500, 502, 503, 504]
+  inputSchema:
+    type: object
+    required: [story_id, workflow_state_id]
+    additionalProperties: false
+    properties:
+      story_id:
+        type: string
+        pattern: "^[1-9][0-9]*$"
+      workflow_state_id:
+        type: integer
+        minimum: 1
+  preflight:
+    timeoutMs: 5000
+    method: GET
+    url: "https://api.app.shortcut.com/api/v3/stories/{{ .input.story_id }}"
+    headers:
+      Shortcut-Token: "{{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      story_id: "$.id"
+      prior_state_id: "$.workflow_state_id"
+  forward:
+    timeoutMs: 10000
+    method: PUT
+    url: "https://api.app.shortcut.com/api/v3/stories/{{ .input.story_id }}"
+    headers:
+      Shortcut-Token: "{{ .secret.value }}"
+      Content-Type: "application/json"
+      Accept: "application/json"
+    # Without a prior state there is nothing to restore, so a missing or null
+    # snapshot fails template rendering before the PUT is sent.
+    bodyTemplate: '{{ if .preflight.prior_state_id }}{"workflow_state_id":{{ json .input.workflow_state_id }}}{{ else }}{{ .preflight.unrestorable_state_id }}{{ end }}'
+    extract:
+      story_id: "$.id"
+      state_id: "$.workflow_state_id"
+  compensate:
+    timeoutMs: 10000
+    method: PUT
+    url: "https://api.app.shortcut.com/api/v3/stories/{{ .input.story_id }}"
+    headers:
+      Shortcut-Token: "{{ .secret.value }}"
+      Content-Type: "application/json"
+      Accept: "application/json"
+    bodyTemplate: '{"workflow_state_id":{{ json .preflight.prior_state_id }}}'
+    extract:
+      restored_state_id: "$.workflow_state_id"
+  driftCheck:
+    mode: strict_cas
+    expression: "current.prior_state_id == forward.state_id"
+  audit:
+    redactFields: ["$.headers.Shortcut-Token"]
