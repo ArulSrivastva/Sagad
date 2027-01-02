@@ -1,0 +1,63 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: mailchimp.lists.add_member_tag
+  version: 0.1.0
+  description: Adds a tag to a Mailchimp list member and deactivates it on rollback.
+spec:
+  driver: http
+  reversibility: reversible
+  credentialRef: secret://mailchimp/api_key
+  inputSchema:
+    type: object
+    required: [data_center, list_id, subscriber_hash, tag_name]
+    additionalProperties: false
+    properties:
+      data_center:
+        type: string
+        minLength: 1
+        pattern: "^[a-z]{2}[0-9]+$"
+      list_id:
+        type: string
+        minLength: 1
+        pattern: "^[A-Za-z0-9_-]+$"
+      subscriber_hash:
+        type: string
+        pattern: "^[a-f0-9]{32}$"
+      tag_name:
+        type: string
+        minLength: 1
+        pattern: "^[A-Za-z0-9 _-]+$"
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://{{ .input.data_center }}.api.mailchimp.com/3.0/lists/{{ .input.list_id }}/members/{{ .input.subscriber_hash }}/tags"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      tags: "$.tags"
+  forward:
+    timeoutMs: 10000
+    method: POST
+    url: "https://{{ .input.data_center }}.api.mailchimp.com/3.0/lists/{{ .input.list_id }}/members/{{ .input.subscriber_hash }}/tags"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+      Content-Type: "application/json"
+    bodyTemplate: '{"tags":[{"name":{{ json .input.tag_name }},"status":"active"}]}'
+  compensate:
+    timeoutMs: 10000
+    method: POST
+    url: "https://{{ .input.data_center }}.api.mailchimp.com/3.0/lists/{{ .input.list_id }}/members/{{ .input.subscriber_hash }}/tags"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+      Content-Type: "application/json"
+    bodyTemplate: '{"tags":[{"name":{{ json .input.tag_name }},"status":"inactive"}]}'
+  driftCheck:
+    mode: strict_cas
+    expression: "current.tags != preflight.tags"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"
