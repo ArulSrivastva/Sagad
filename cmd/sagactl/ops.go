@@ -188,11 +188,38 @@ func newRunsCmd() *cobra.Command {
 
 func newDiffCmd() *cobra.Command {
 	var flags adminConnFlags
+	var failOnRegression bool
 	cmd := &cobra.Command{
-		Use:   "diff <run_id>",
-		Short: "Render a unified diff of all steps, snapshots, and gated payloads for a run",
-		Args:  cobra.ExactArgs(1),
+		Use:   "diff <run_id | old.yaml new.yaml>",
+		Short: "Render a run diff (1 arg) or breaking safety diff between two OCS manifests (2 args)",
+		Args:  cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 2 {
+				oldM, err := ocs.ParseManifestFile(args[0])
+				if err != nil {
+					return err
+				}
+				newM, err := ocs.ParseManifestFile(args[1])
+				if err != nil {
+					return err
+				}
+				diff := ocs.DiffManifests(oldM, newM)
+				if flags.asJSON {
+					if err := writeJSON(cmd.OutOrStdout(), diff); err != nil {
+						return err
+					}
+				} else {
+					_, _ = fmt.Fprint(cmd.OutOrStdout(), diff.FormatText())
+				}
+				if failOnRegression && diff.HasRegressions {
+					return &exitCodeError{
+						code: 2,
+						err:  fmt.Errorf("manifest diff detected %d safety regression(s)", len(diff.Regressions)),
+					}
+				}
+				return nil
+			}
+
 			ctx, cancel, cc, client, err := flags.dial(cmd.Context())
 			if err != nil {
 				return err
@@ -233,6 +260,7 @@ func newDiffCmd() *cobra.Command {
 		},
 	}
 	flags.bind(cmd)
+	cmd.Flags().BoolVar(&failOnRegression, "fail-on-regression", false, "Exit with code 2 when manifest diff detects safety regressions")
 	return cmd
 }
 
