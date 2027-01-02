@@ -1,0 +1,89 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: vercel.projects.update_env_var
+  version: 0.1.0
+  description: Updates an existing Vercel project environment variable and restores its prior configuration on rollback.
+  owner: community-connectors
+spec:
+  driver: http
+  reversibility: reversible
+  credentialRef: secret://vercel/api_token
+  retryPolicy:
+    maxAttempts: 3
+    baseBackoffMs: 250
+    maxBackoffMs: 2000
+    retryableStatusCodes: [408, 429, 500, 502, 503, 504]
+  inputSchema:
+    type: object
+    required: [project_id, env_id, value, target, type]
+    additionalProperties: false
+    properties:
+      project_id:
+        type: string
+        pattern: "^[A-Za-z0-9_-]{3,128}$"
+      env_id:
+        type: string
+        pattern: "^[A-Za-z0-9_-]{3,128}$"
+      value:
+        type: string
+        minLength: 1
+      target:
+        type: array
+        minItems: 1
+        maxItems: 3
+        items:
+          type: string
+          enum: [production, preview, development]
+      type:
+        type: string
+        enum: [plain, encrypted, sensitive]
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://api.vercel.com/v9/projects/{{ .input.project_id }}/env/{{ .input.env_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      env_id: "$.id"
+      prior_value: "$.value"
+      prior_target: "$.target"
+      prior_type: "$.type"
+      updated_at: "$.updatedAt"
+  forward:
+    timeoutMs: 10000
+    method: PATCH
+    url: "https://api.vercel.com/v9/projects/{{ .input.project_id }}/env/{{ .input.env_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+      Content-Type: "application/json"
+    # Fail closed before dispatching PATCH if the existing value cannot be read back for rollback.
+    bodyTemplate: '{{ if urlquery .preflight.prior_value }}{"value":{{ json .input.value }},"target":{{ json .input.target }},"type":{{ json .input.type }}}{{ else }}{{ urlquery .preflight.unrestorable_value }}{{ end }}'
+    extract:
+      env_id: "$.id"
+      updated_at: "$.updatedAt"
+  compensate:
+    timeoutMs: 10000
+    method: PATCH
+    url: "https://api.vercel.com/v9/projects/{{ .input.project_id }}/env/{{ .input.env_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+      Content-Type: "application/json"
+    bodyTemplate: '{"value":{{ json .preflight.prior_value }},"target":{{ json .preflight.prior_target }},"type":{{ json .preflight.prior_type }}}'
+    extract:
+      env_id: "$.id"
+      updated_at: "$.updatedAt"
+  driftCheck:
+    mode: strict_cas
+    expression: "current.updated_at == forward.updated_at"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"
+      - "$.input.value"
+      - "$.body.value"
+      - "$.value"
+      - "$.preflight.prior_value"
+    retentionClass: standard

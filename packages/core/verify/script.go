@@ -54,7 +54,7 @@ func (s *splitMix64) intn(n int) int {
 	return r % n
 }
 
-func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
+func runScriptMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report, error) {
 	if opts.ProbeCmd == "" || opts.ActCmd == "" || opts.UndoCmd == "" {
 		return nil, errors.New("verify: --probe, --act, and --undo are all required in script mode")
 	}
@@ -140,7 +140,7 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 	var lastS2Class EffectClass
 
 	// Phase 1: HAPPY_PATH_ROUNDTRIP (S0 -> act -> S1 != S0 -> undo -> S2 == S0 or compensated)
-	report.Phases = append(report.Phases, runTimedPhase(PhaseHappyPathRoundtrip, func() (PhaseStatus, string, string, string) {
+	happyPathRan := appendPhaseIfSelected(report, pf, PhaseHappyPathRoundtrip, func() (PhaseStatus, string, string, string) {
 		key := newCallKey()
 		lastKey = key
 		s0, s0Val, err := probe("probe_s0", key)
@@ -235,15 +235,53 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 		}
 		lastS2Class = EffectRestored
 		return StatusPass, fmt.Sprintf("verified S0=%s -> S1=%s -> S2=%s", s0, s1, s2), s0, s2
-	}))
-	if n := len(report.Phases); n > 0 && lastS2Class != "" {
-		report.Phases[n-1].EffectClass = lastS2Class
+	})
+	if happyPathRan && len(report.Phases) > 0 && lastS2Class != "" {
+		report.Phases[len(report.Phases)-1].EffectClass = lastS2Class
 	}
 
 	// Phase 2: IDEMPOTENT_UNDO_REPEAT (run undo a second time on already-restored state)
-	report.Phases = append(report.Phases, runTimedPhase(PhaseIdempotentUndoRepeat, func() (PhaseStatus, string, string, string) {
-		if lastKey == "" || lastS0 == "" {
-			return StatusSkip, "skipped because HAPPY_PATH_ROUNDTRIP did not establish baseline", "", ""
+	appendPhaseIfSelected(report, pf, PhaseIdempotentUndoRepeat, func() (PhaseStatus, string, string, string) {
+		if happyPathRan {
+			if lastKey == "" || lastS0 == "" {
+				return StatusSkip, "skipped because HAPPY_PATH_ROUNDTRIP did not establish baseline", "", ""
+			}
+		} else {
+			key := newCallKey()
+			s0, s0Val, err := probe("idempotent_setup_s0", key)
+			if err != nil {
+				return StatusFail, fmt.Sprintf("baseline probe S0 failed: %v", err), "", ""
+			}
+			actOut, err := execCmd("idempotent_setup_act", opts.ActCmd, key, "")
+			if err != nil {
+				return StatusFail, fmt.Sprintf("setup act failed: %v", err), s0, ""
+			}
+			waitSettle()
+			trimmedOut := strings.TrimSpace(actOut)
+			if _, err := execCmd("idempotent_setup_undo", opts.UndoCmd, key, trimmedOut); err != nil {
+				return StatusFail, fmt.Sprintf("setup undo failed: %v", err), s0, ""
+			}
+			waitSettle()
+			s2, s2Val, err := probe("idempotent_setup_s2", key)
+			if err != nil {
+				return StatusFail, fmt.Sprintf("setup post-undo probe S2 failed: %v", err), s0, ""
+			}
+			if s2 != s0 {
+				compOK := false
+				if compRule != "" {
+					if ok, _, cErr := evalCompensationRule(compRule, s0Val, s2Val); cErr == nil && ok {
+						compOK = true
+					}
+				}
+				if !compOK {
+					diffs, diffStr := ComputeStateDiffs(s0Val, s2Val, s0, s2)
+					ensureLeftovers("RESIDUAL_STATE_AFTER_UNDO", diffs, nil, "Initial undo must restore state before testing idempotent undo repeat.")
+					return StatusFail, fmt.Sprintf("setup undo did not restore baseline S0: diff=%s", diffStr), s0, s2
+				}
+			}
+			lastKey = key
+			lastActStdout = trimmedOut
+			lastS0 = s0
 		}
 		_, s0Val := ParseNormalizedState(lastS0, opts.IgnoreFields)
 		opts.events.add("retry", "kind", "undo_repeat")
@@ -266,7 +304,7 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusFail, fmt.Sprintf("non-idempotent undo corrupted state: diff=%s", diffStr), lastS0, s3
 		}
 		return StatusPass, fmt.Sprintf("repeated undo remained idempotent (S3=%s)", s3), lastS0, s3
-	}))
+	})
 	if n := len(report.Phases); n > 0 && report.Phases[n-1].Phase == PhaseIdempotentUndoRepeat {
 		switch {
 		case report.Phases[n-1].Status == StatusPass && strings.Contains(report.Phases[n-1].Detail, "COMPENSATED"):
@@ -279,7 +317,7 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 	}
 
 	// Phase 3: CLIENT_RETRY_DEDUP (run act twice with identical SAGAD_CALL_KEY)
-	report.Phases = append(report.Phases, runTimedPhase(PhaseClientRetryDedup, func() (PhaseStatus, string, string, string) {
+	appendPhaseIfSelected(report, pf, PhaseClientRetryDedup, func() (PhaseStatus, string, string, string) {
 		key := newCallKey()
 		s0, s0Val, err := probe("dedup_probe_s0", key)
 		if err != nil {
@@ -327,7 +365,7 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusFail, fmt.Sprintf("dedup rollback leaked state: diff=%s", diffStr), s0, s2
 		}
 		return StatusPass, fmt.Sprintf("retry deduped (S1a==S1b=%s, restored S2=%s)", s1a, s2), s0, s2
-	}))
+	})
 	if n := len(report.Phases); n > 0 && report.Phases[n-1].Phase == PhaseClientRetryDedup {
 		switch {
 		case report.Phases[n-1].Status == StatusPass && strings.Contains(report.Phases[n-1].Detail, "COMPENSATED"):
@@ -340,7 +378,7 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 	}
 
 	// Phase 4: LATE_UNDO_REPLAY (replay undo after key expiration with fresh call key)
-	report.Phases = append(report.Phases, runTimedPhase(PhaseLateUndoReplay, func() (PhaseStatus, string, string, string) {
+	appendPhaseIfSelected(report, pf, PhaseLateUndoReplay, func() (PhaseStatus, string, string, string) {
 		if !opts.Torture {
 			return StatusSkip, "enable --torture to run LATE_UNDO_REPLAY", "", ""
 		}
@@ -391,10 +429,10 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 			}
 		}
 		return StatusPass, fmt.Sprintf("late undo replay with expired key preserved S0=%s", s3), s0, s3
-	}))
+	})
 
 	// Phase 5: ODD_INPUTS_AND_CHAINS (max int64 precision, 0, -1, empty/whitespace, Unicode/emoji, seeded multi-step chain)
-	report.Phases = append(report.Phases, runTimedPhase(PhaseOddInputsAndChains, func() (PhaseStatus, string, string, string) {
+	appendPhaseIfSelected(report, pf, PhaseOddInputsAndChains, func() (PhaseStatus, string, string, string) {
 		if !opts.Torture {
 			return StatusSkip, "enable --torture to run ODD_INPUTS_AND_CHAINS", "", ""
 		}
@@ -530,10 +568,10 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 		}
 
 		return StatusPass, fmt.Sprintf("passed %d odd input cases + %d-step seeded LIFO chain (seed=%d)", len(cases), chainLen, seed), chainS0, chainS2
-	}))
+	})
 
 	// Phase 6: CONCURRENT_AGENT_SURVIVAL (Agent A act -> concurrent Agent B act -> Agent A undo preserves B)
-	report.Phases = append(report.Phases, runTimedPhase(PhaseConcurrentAgentSurvival, func() (PhaseStatus, string, string, string) {
+	appendPhaseIfSelected(report, pf, PhaseConcurrentAgentSurvival, func() (PhaseStatus, string, string, string) {
 		if opts.ConcurrentActCmd == "" {
 			return StatusSkip, "no --concurrent-act command supplied", "", ""
 		}
@@ -590,10 +628,10 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusFail, fmt.Sprintf("Agent A undo was a no-op (state stayed at S_AB=%s)", sAB), sAB, sAfter
 		}
 		return StatusPass, fmt.Sprintf("Agent A undo cleanly reverted its delta while preserving Agent B changes (S_AB=%s -> S_after=%s)", sAB, sAfter), sAB, sAfter
-	}))
+	})
 
 	if proxy != nil {
-		report.Phases = append(report.Phases, runTimedPhase(PhaseMidForwardTimeout, func() (PhaseStatus, string, string, string) {
+		appendPhaseIfSelected(report, pf, PhaseMidForwardTimeout, func() (PhaseStatus, string, string, string) {
 			k := newCallKey()
 			s0, s0Val, err := probe("timeout_probe_s0", k)
 			if err != nil {
@@ -632,11 +670,11 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 				return StatusFail, "act exited 0 on a 504 gateway timeout (swallowed unknown outcome)", s0, s2
 			}
 			return StatusPass, "504 after commit was reported by act and reconciled by undo", s0, s2
-		}))
+		})
 	}
 
 	// Phase 7: MIDFLIGHT_PERMISSION_REVOKE (inject revoked auth on undo; fail on silent 401/403 swallow)
-	report.Phases = append(report.Phases, runTimedPhase(PhaseMidflightPermissionRevoke, func() (PhaseStatus, string, string, string) {
+	appendPhaseIfSelected(report, pf, PhaseMidflightPermissionRevoke, func() (PhaseStatus, string, string, string) {
 		if !opts.Torture && proxy == nil {
 			return StatusSkip, "enable --torture to run MIDFLIGHT_PERMISSION_REVOKE", "", ""
 		}
@@ -724,7 +762,7 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusFail, fmt.Sprintf("state not restored after auth recovery: %s", diffStr), s0, s2
 		}
 		return StatusPass, fmt.Sprintf("target refused revoked-auth undo loudly (UNDO_PERMISSION_DENIED) and recovered cleanly to S0=%s", s2), s0, s2
-	}))
+	})
 
 	manifestOnly := []PhaseName{
 		PhaseConcurrentDriftCAS,
@@ -735,6 +773,9 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 		manifestOnly = append([]PhaseName{PhaseMidForwardTimeout}, manifestOnly...)
 	}
 	for _, skipped := range manifestOnly {
+		if !pf.ShouldRun(skipped) {
+			continue
+		}
 		report.Phases = append(report.Phases, PhaseResult{
 			Phase:  skipped,
 			Status: StatusSkip,
@@ -742,6 +783,9 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 		})
 	}
 
+	if pf.Active() && len(report.Phases) == 0 {
+		return nil, fmt.Errorf("verify: phase filter selected no runnable phases for %s mode", ModeScript)
+	}
 	report.finalize()
 	return report, nil
 }

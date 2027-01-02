@@ -209,6 +209,18 @@ sagactl score \
   --report-out reports/sagad-score.json
 ```
 
+For either `verify` or `score`, add `--quiet` to show a one-line result and errors on
+text output. Add `--verbose` to emit one JSON diagnostic event per phase or trial,
+including timing and redacted phase details, on stderr. The flags are mutually
+exclusive. JSON, JUnit, and Markdown reports keep their normal stdout/file format;
+verbose diagnostics stay on stderr. The CLI passes those diagnostics through
+`packages/core/redact` before writing them.
+
+```bash
+sagactl verify --manifest manifest.yaml --verbose 2>verify-events.jsonl
+sagactl score --probe ./read_target.sh --task ./run_agent.sh --quiet
+```
+
 Compare two or more saved score reports, including reports created with `--runs`:
 
 ```sh
@@ -222,6 +234,7 @@ reported control probe drift. For single-run reports it counts control
 differences. Output includes scrubbed report filenames and numeric summaries.
 
 ### Step 5 — Add to GitHub Actions CI
+
 
 Matches [`action.yml`](action.yml) inputs directly (all inputs are passed via `env:`):
 

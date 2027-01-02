@@ -100,7 +100,8 @@ type inputPhase struct {
 }
 
 func newReportCmd() *cobra.Command {
-	var outDir, format, date string
+	var outDir, format, date, webhook string
+	var allowPrivate bool
 	cmd := &cobra.Command{
 		Use:   "report <report.json> [report.json...]",
 		Short: "Aggregate verify/score JSON reports into a dated redacted report",
@@ -118,6 +119,14 @@ func newReportCmd() *cobra.Command {
 				}
 				now = parsed
 			}
+			// Reject a bad URL before writing anything.
+			var hook *notifier
+			if webhook != "" {
+				var err error
+				if hook, err = newNotifier(webhook, allowPrivate); err != nil {
+					return err
+				}
+			}
 			summary, err := aggregateReports(args, now)
 			if err != nil {
 				return err
@@ -129,12 +138,19 @@ func newReportCmd() *cobra.Command {
 			for _, p := range paths {
 				if _, err := fmt.Fprintln(cmd.OutOrStdout(), p); err != nil { return err }
 			}
+			if hook != nil && (summary.Failed > 0 || summary.Unverified > 0 || len(summary.Failures) > 0) {
+				return hook.send(cmd.Context(), summary)
+			}
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&outDir, "out-dir", ".", "directory for the dated report files")
 	cmd.Flags().StringVar(&format, "format", "both", "output format: md, json, csv, or both")
 	cmd.Flags().StringVar(&date, "date", "", "report date YYYY-MM-DD (default: today, UTC)")
+	cmd.Flags().StringVar(&webhook, "notify-webhook", "",
+		"POST a redacted failure summary to this URL (signed if "+notifySecretEnv+" is set)")
+	cmd.Flags().BoolVar(&allowPrivate, "allow-private-network", false,
+		"Allow a loopback/private --notify-webhook (local dev/tests only)")
 	return cmd
 }
 
