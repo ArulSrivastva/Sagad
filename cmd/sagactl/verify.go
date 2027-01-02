@@ -64,13 +64,17 @@ func newVerifyCmd() *cobra.Command {
 		watchFiles       string
 		filterPhasesRaw  []string
 		skipPhasesRaw    []string
+		webhookURL       string
+		webhookSecretEnv string
 	)
 
 	cmd := &cobra.Command{
 		Use:   "verify",
 		Short: "Run the deterministic 6-phase fault-injection contract verifier",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			hasScript := probeCmd != "" || actCmd != "" || undoCmd != ""
+			hasWebhook := webhookURL != ""
+			// Webhook mode reads state with --probe too, but has no act or undo.
+			hasScript := (probeCmd != "" && !hasWebhook) || actCmd != "" || undoCmd != ""
 			hasManifest := manifestPath != ""
 			hasMCP := mcpURL != "" || mcpCmd != ""
 			if repeatUndo < 1 {
@@ -202,8 +206,11 @@ func newVerifyCmd() *cobra.Command {
 			if hasMCP {
 				modeCount++
 			}
+			if hasWebhook {
+				modeCount++
+			}
 			if modeCount > 1 {
-				return errors.New("script mode (--probe/--act/--undo), --manifest, and --mcp-url/--mcp-cmd are mutually exclusive")
+				return errors.New("script mode (--probe/--act/--undo), --manifest, --mcp-url/--mcp-cmd, and --webhook-url are mutually exclusive")
 			}
 			if envFile != "" && !hasScript {
 				return errors.New("--env-file is only supported in script mode (--probe/--act/--undo) for verify")
@@ -255,10 +262,14 @@ func newVerifyCmd() *cobra.Command {
 				FaultProxyUpstream: faultUpstream,
 				FilterPhases:       filterPhases,
 				SkipPhases:         skipPhases,
+				WebhookURL:         webhookURL,
+				WebhookSecretEnv:   webhookSecretEnv,
 			}
 			switch {
 			case chainPath != "":
 				opts.Mode = verify.ModeChain
+			case hasWebhook:
+				opts.Mode = verify.ModeWebhook
 			case hasScript:
 				opts.Mode = verify.ModeScript
 				opts.RepeatUndo = repeatUndo
@@ -267,7 +278,7 @@ func newVerifyCmd() *cobra.Command {
 			case hasManifest:
 				opts.Mode = verify.ModeManifest
 			default:
-				return errors.New("specify --probe/--act/--undo (script mode), --manifest <path.yaml>, --chain <path.yaml>, --mcp-url <url>, or --mcp-cmd <command>")
+				return errors.New("specify --probe/--act/--undo (script mode), --manifest <path.yaml>, --chain <path.yaml>, --mcp-url <url>, --mcp-cmd <command>, or --webhook-url <url>")
 			}
 
 			if runs > 1 {
@@ -556,6 +567,8 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().IntVar(&settleMs, "settle-ms", 0, "Wait milliseconds before probing S1/S2 for eventually consistent APIs (script mode)")
 	cmd.Flags().DurationVar(&cmdTimeout, "timeout", 30*time.Second, "Per-command execution timeout (script mode)")
 	cmd.Flags().StringVar(&faultUpstream, "fault-proxy-upstream", "", "Upstream base URL to front with a fault proxy exported as SAGAD_FAULT_PROXY_URL (script mode)")
+	cmd.Flags().StringVar(&webhookURL, "webhook-url", "", "Webhook receiver to send valid, tampered, expired, and duplicate signed deliveries to; needs --probe, and --input sets the payload (webhook mode)")
+	cmd.Flags().StringVar(&webhookSecretEnv, "webhook-secret-env", "SAGAD_WEBHOOK_SECRET", "Env var containing the webhook HMAC-SHA256 secret (webhook mode)")
 	cmd.Flags().StringVar(&envFile, "env-file", "", "Path to KEY=VALUE env file for script-mode subprocesses (blank lines and # comments ignored; variables already set in the environment take precedence; values are never printed)")
 	cmd.Flags().StringVar(&watchFiles, "watch-files", "", "Glob pattern to poll for changes; re-runs verification (debounced) when matching files change, until Ctrl+C")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON report")
@@ -579,6 +592,7 @@ func newVerifyCmd() *cobra.Command {
 		"probe", "act", "undo", "control-probe", "concurrent-act", "torture", "nastier", "seed",
 		"ignore-fields", "settle-ms", "timeout", "fault-proxy-upstream",
 		"filter-phase", "skip-phase",
+		"webhook-url", "webhook-secret-env",
 	} {
 		cmd.MarkFlagsMutuallyExclusive("chain", single)
 	}

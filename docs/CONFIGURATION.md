@@ -119,6 +119,25 @@ Additional `sagactl verify` options for deeper fault hardening and CI triage:
 - `--leftovers-out <path>`: writes a scrubbed JSON Leftovers Report (`ResidualDiffs`, `Undone`, declared `spec.leftovers` / `spec.irreversible_side_effects`, and recommendations) on failure or `UNDO_PERMISSION_DENIED`.
 - `sagactl pr-comment`: posts or updates a sticky `<!-- sagad-verify-pr-comment -->` summary on GitHub PRs and optionally flags changed mutating handlers (`--scan-unverified`). Pass `--report-json` with this run's verify JSON and `--previous-report` with a previous run's JSON to add a trend table (newly fixed, newly failing, changed, new, removed, unchanged). Wiring the trend into `action.yml` with a cached history artifact is a follow-up, not part of this change.
 
+### Verify Webhook Receivers (`sagactl verify --webhook-url`)
+
+Send signed deliveries to a webhook receiver and check what each one changes. Use a test receiver, because the valid delivery runs for real:
+
+```bash
+export SAGAD_WEBHOOK_SECRET=...   # the secret the receiver uses
+sagactl verify --webhook-url http://127.0.0.1:3000/hooks/email \
+  --probe "curl -s http://127.0.0.1:3000/state" --input payload.json
+```
+
+| Phase | Passes when |
+| :--- | :--- |
+| `WEBHOOK_VALID_DELIVERY` | a correctly signed delivery gets a `2xx` and changes the probed state |
+| `WEBHOOK_TAMPERED_REJECTED` | a changed body, wrong secret, changed timestamp, and missing signature get a `4xx` and change nothing |
+| `WEBHOOK_EXPIRED_REJECTED` | timestamps 6 minutes in the past and in the future get a `4xx` and change nothing |
+| `WEBHOOK_DUPLICATE_IGNORED` | an exact replay changes nothing, and a retry with a new signature gets a `2xx` and changes nothing |
+
+Deliveries use the same format as the approval gate webhooks: `X-Sagad-Timestamp` in Unix seconds, and `X-Sagad-Signature: v1=<hex(HMAC-SHA256(secret, timestamp + "." + body))>`, with a replay window of 300 seconds. `X-Sagad-Idempotency-Key` names the event and stays the same when it is retried. Other signature formats are not supported. `--ignore-fields`, `--settle-ms`, and `--timeout` work as in script mode; `--filter-phase` and `--skip-phase` are not supported. In Go, `verify.NewWebhookHandler` is a receiver that does these checks.
+
 ### Agent Cleanliness Scorer (`sagactl score`)
 
 Score any AI agent task from `0` to `100` on unintended sandbox mutations (exits `0` if `score >= --min-score`, `2` if dirty/below threshold, `1` on probe error):
