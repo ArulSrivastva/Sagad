@@ -104,7 +104,7 @@ func TestCassetteReplaysOfflineAndScrubs(t *testing.T) {
 	if !recorded.AllPassed {
 		t.Fatalf("not all phases passed while recording:\n%s", recorded.FormatTable())
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) //nolint:gosec // temp file inside t.TempDir()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +145,7 @@ func TestCassetteMismatchFails(t *testing.T) {
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			raw, err := os.ReadFile(path)
+			raw, err := os.ReadFile(path) //nolint:gosec // temp file inside t.TempDir()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -238,7 +238,7 @@ func TestCassetteRejectsUnsupportedUse(t *testing.T) {
 
 func TestCassetteScrubbing(t *testing.T) {
 	c := &cassette{}
-	for in, want := range map[string]string{
+	for in, want := range map[string]string{ //nolint:gosec // synthetic test data verifying redaction
 		`{"b":9007199254740993,"a":1}`:            `{"b":9007199254740993,"a":1}`,
 		`{"data":[{"access_token":"abc123xyz"}]}`: `{"data":[{"access_token":"[REDACTED]"}]}`,
 		`{"api_key":12345,"n":9007199254740993}`:  `{"api_key":"[REDACTED]","n":9007199254740993}`,

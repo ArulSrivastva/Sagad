@@ -1,0 +1,116 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: freshdesk.tickets.update
+  version: 0.1.0
+  description: >-
+    Updates the status and priority of a Freshdesk ticket and restores both on rollback.
+    Undo does not reverse notifications, automations or the ticket's resolved, closed and
+    SLA timestamps.
+  owner: community-connectors
+spec:
+  reversibility: reversible
+  driver: http
+  # Freshdesk uses HTTP Basic auth with the API key as the user name and X as the
+  # password. Store the encoded pair: printf '%s:X' "$API_KEY" | base64
+  credentialRef: secret://freshdesk/basic_auth
+  retryPolicy:
+    maxAttempts: 3
+    baseBackoffMs: 250
+    maxBackoffMs: 2000
+    retryableStatusCodes: [408, 429, 500, 502, 503, 504]
+  inputSchema:
+    type: object
+    required: [domain, ticket_id, status, priority]
+    additionalProperties: false
+    properties:
+      domain:
+        type: string
+        description: Freshdesk subdomain (without .freshdesk.com).
+        # One DNS label only, so the input cannot point the request at another host.
+        pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+      ticket_id:
+        type: string
+        pattern: "^[1-9][0-9]{0,17}$"
+      status:
+        type: integer
+        description: 2 open, 3 pending, 4 resolved, 5 closed. Custom statuses have higher numbers.
+        minimum: 2
+      priority:
+        type: integer
+        description: 1 low, 2 medium, 3 high, 4 urgent.
+        enum: [1, 2, 3, 4]
+  preflight:
+    timeoutMs: 5000
+    method: GET
+    url: "https://{{ .input.domain }}.freshdesk.com/api/v2/tickets/{{ .input.ticket_id }}"
+    headers:
+      Authorization: "Basic {{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      ticket_id: "$.id"
+      status: "$.status"
+      priority: "$.priority"
+      updated_at: "$.updated_at"
+  # A snapshot that could not be written back is refused before the update is sent.
+  undo_preflight:
+    timeoutMs: 5000
+    method: GET
+    url: "https://{{ .input.domain }}.freshdesk.com/api/v2/tickets/{{ .input.ticket_id }}"
+    headers:
+      Authorization: "Basic {{ .secret.value }}"
+      Accept: "application/json"
+    expected_status: [200]
+    assertions:
+      - path: "$.status"
+        gte: 2
+      - path: "$.priority"
+        allowed_values: [1, 2, 3, 4]
+      - path: "$.updated_at"
+        not_equals: ""
+  forward:
+    timeoutMs: 10000
+    method: PUT
+    url: "https://{{ .input.domain }}.freshdesk.com/api/v2/tickets/{{ .input.ticket_id }}"
+    headers:
+      Authorization: "Basic {{ .secret.value }}"
+      Accept: "application/json"
+      Content-Type: "application/json"
+    # An operator can approve a step that failed undo_preflight, so the snapshot is
+    # checked again here. A missing or null value fails the render and nothing is sent.
+    bodyTemplate: '{{ if .preflight.status }}{{ if .preflight.priority }}{{ if .preflight.updated_at }}{"status":{{ json .input.status }},"priority":{{ json .input.priority }}}{{ else }}{{ .preflight.unrestorable_updated_at }}{{ end }}{{ else }}{{ .preflight.unrestorable_priority }}{{ end }}{{ else }}{{ .preflight.unrestorable_status }}{{ end }}'
+    extract:
+      ticket_id: "$.id"
+      status: "$.status"
+      priority: "$.priority"
+      updated_at: "$.updated_at"
+  compensate:
+    timeoutMs: 10000
+    method: PUT
+    url: "https://{{ .input.domain }}.freshdesk.com/api/v2/tickets/{{ .input.ticket_id }}"
+    headers:
+      Authorization: "Basic {{ .secret.value }}"
+      Accept: "application/json"
+      Content-Type: "application/json"
+    bodyTemplate: '{"status":{{ json .preflight.status }},"priority":{{ json .preflight.priority }}}'
+    extract:
+      restored_status: "$.status"
+      restored_priority: "$.priority"
+  # updated_at moves on any change to the ticket, including one that was changed back.
+  driftCheck:
+    mode: strict_cas
+    expression: "current.updated_at == forward.updated_at"
+  # The status is compared as well, for a change within the same second as the update.
+  reversibilityGuard:
+    condition: "current.status == forward.status"
+    onViolation: route_dlq
+    reason: "ticket status changed after the update; refusing to overwrite it"
+  leftovers:
+    - kind: notifications_and_automations
+      description: The update can send notifications and run automations or webhooks. Restoring the ticket does not recall them and can trigger more.
+      suggested_remediation: Review the ticket activity and the automation rules that ran.
+    - kind: ticket_timestamps
+      description: Resolved and closed times and SLA due dates set by the update are not put back.
+      suggested_remediation: Check the ticket's SLA and resolution reports.
+  audit:
+    redactFields: ["$.headers.Authorization"]

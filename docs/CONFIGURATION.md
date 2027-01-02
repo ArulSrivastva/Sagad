@@ -383,6 +383,20 @@ steps:
 - **`driftHook`:** Runs with `sh -c` (`cmd /C` on Windows) in the current directory. It has to make a change that the undo must refuse. For a Stripe balance credit that is a reversal of the same transaction, not an unrelated one. The last step needs no hook, there is no gap after it.
 - **Flags:** `--json`, `--markdown`, `--junit`, `--junit-out`, `--leftovers-out`, `--report-out`, and the exit codes work as for a single tool. Flags that describe a single tool are rejected, and so is a `targetUrlEnv` that is not set, because the chain would write to the URL in the manifest.
 
+### Randomized trials (`--trials N --seed S`)
+
+`sagactl verify --chain chain.yaml --trials 20 --seed 100` replaces the fixed rows with 20 trials seeded 100 to 119. Each seed picks one step order and one of the three faults in one gap, and gives one row such as `CHAIN_SEED_104_DRIFT_1_2`. The detail lists the order, and a failing row ends with the command flags that repeat it: `--trials 1 --seed 104`.
+
+Steps stay in file order unless they say otherwise with `dependsOn`, which lists earlier steps by name. `dependsOn: []` lets a step run anywhere:
+
+```yaml
+  - name: notify
+    manifest: ./notify.yaml
+    dependsOn: [order]                  # after order, in any position relative to credit
+```
+
+A step that waits for an approval stays last. A seed gives the same order and fault as long as the chain file is unchanged; whether the row fails again also depends on the targets being in the same state.
+
 [`examples/verify-chain/chain.yaml`](../examples/verify-chain/chain.yaml) runs PostgreSQL, Stripe, and a webhook against the quickstart mocks.
 
 ---

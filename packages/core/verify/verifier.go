@@ -40,6 +40,9 @@ type Options struct {
 	CompensationRule string
 	// ChainPath is the chain YAML file of chain mode, which holds everything else.
 	ChainPath string
+	// ChainTrials, if above zero, replaces the fixed chain cases with that many
+	// randomized ones, seeded Seed, Seed+1 and so on.
+	ChainTrials int
 	// Standalone MCP tool-pair mode fields. Exactly one transport:
 	// MCPURL (Streamable HTTP) or MCPCmd (stdio, spawned locally).
 	MCPURL string
@@ -247,8 +250,9 @@ func runManifestMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Repor
 		secretMap[m.Spec.CredentialRef] = opts.PostgresDSN
 	}
 	r := runner.NewRunner(fallbackSecretProvider{overrides: secretMap})
+	drift := &extractDriftDriver{Driver: runner.NewHTTPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: true})}
 	r.OnRetry = opts.events.driverRetry
-	r.RegisterDriver(ocs.DriverHTTP, runner.NewHTTPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: true}))
+	r.RegisterDriver(ocs.DriverHTTP, drift)
 	mcpDriver := runner.NewMCPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: true})
 	defer func() { _ = mcpDriver.Close() }()
 	r.RegisterDriver(ocs.DriverMCP, mcpDriver)
@@ -771,6 +775,7 @@ func runManifestMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Repor
 	if pf.Active() && len(report.Phases) == 0 {
 		return nil, fmt.Errorf("verify: phase filter selected no runnable phases for %s mode", ModeManifest)
 	}
+	drift.report(report)
 	report.finalize()
 	return report, nil
 }

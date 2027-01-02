@@ -32,6 +32,22 @@ class UndoVerificationResult:
     restored: bool = True
 
 
+@dataclass(frozen=True)
+class RetryVerificationResult:
+    """Captured states from a timeout/retry duplicate-write verification run."""
+
+    s0: Any
+    s1: Any
+    s1_retry: Any
+    s2: Any = None
+    canary_before: Any = None
+    canary_after: Any = None
+    idempotency_key: str = ""
+    action_result: Any = None
+    retry_result: Any = None
+    passed: bool = True
+
+
 def _run_maybe_async(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     res = fn(*args, **kwargs)
     if inspect.isawaitable(res):
@@ -105,6 +121,79 @@ class UndoVerifier:
             )
 
         return UndoVerificationResult(s0=s0, s1=s1, s2=s2, action_result=action_result, restored=True)
+
+    def verify_retry(
+        self,
+        target: Callable[..., Any],
+        *args: Any,
+        probe: Callable[..., Any],
+        idempotency_key: str = "sagad-retry-check-1",
+        canary_probe: Callable[..., Any] | None = None,
+        revert: Callable[..., Any] | None = None,
+        require_mutation: bool = True,
+        **kwargs: Any,
+    ) -> RetryVerificationResult:
+        """Verify that retrying a write with the same idempotency_key does not mutate twice.
+
+        Executes:
+        1. Read baseline target state ``S0`` (and optional canary ``C0``).
+        2. Call ``target(..., idempotency_key=...)`` and read ``S1``.
+        3. Call ``target(..., idempotency_key=...)`` again (simulating retry after timeout)
+           and read ``S1_retry``. Assert ``S1_retry == S1`` and ``canary_probe() == C0``.
+        4. If ``revert`` is supplied, undo and assert ``S2 == S0``.
+        """
+        call_kwargs = dict(kwargs)
+        call_kwargs.setdefault("idempotency_key", idempotency_key)
+
+        s0 = copy.deepcopy(_run_maybe_async(probe))
+        c0 = copy.deepcopy(_run_maybe_async(canary_probe)) if canary_probe is not None else None
+
+        first_res = _run_maybe_async(target, *args, **call_kwargs)
+        s1 = copy.deepcopy(_run_maybe_async(probe))
+        if require_mutation and s1 == s0:
+            raise UndoVerificationError(
+                f"verify_retry failed: action did not mutate probed state (S0 == S1 == {scrub_text(repr(s0))})"
+            )
+
+        retry_res = _run_maybe_async(target, *args, **call_kwargs)
+        s1_retry = copy.deepcopy(_run_maybe_async(probe))
+        if s1_retry != s1:
+            raise UndoVerificationError(
+                "verify_retry failed: duplicate write detected on retry "
+                f"(S1={scrub_text(repr(s1))}, S1_retry={scrub_text(repr(s1_retry))})"
+            )
+
+        c1 = None
+        if canary_probe is not None:
+            c1 = copy.deepcopy(_run_maybe_async(canary_probe))
+            if c1 != c0:
+                raise UndoVerificationError(
+                    "verify_retry failed: untouched canary record mutated "
+                    f"(C0={scrub_text(repr(c0))}, C1={scrub_text(repr(c1))})"
+                )
+
+        s2 = None
+        if revert is not None:
+            _run_maybe_async(revert, first_res)
+            s2 = copy.deepcopy(_run_maybe_async(probe))
+            if s2 != s0:
+                raise UndoVerificationError(
+                    "verify_retry failed: state not restored after undo "
+                    f"(S0={scrub_text(repr(s0))}, S1={scrub_text(repr(s1))}, S2={scrub_text(repr(s2))})"
+                )
+
+        return RetryVerificationResult(
+            s0=s0,
+            s1=s1,
+            s1_retry=s1_retry,
+            s2=s2,
+            canary_before=c0,
+            canary_after=c1,
+            idempotency_key=call_kwargs["idempotency_key"],
+            action_result=first_res,
+            retry_result=retry_res,
+            passed=True,
+        )
 
 
 def pytest_configure(config: Any) -> None:
