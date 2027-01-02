@@ -17,9 +17,14 @@ func TestWritesCommandRefusesWithoutDisposableAndRegistersSubcommands(t *testing
 	if code := run([]string{"writes", "--help"}, &helpOut, &helpErr); code != 0 {
 		t.Fatalf("writes --help failed: code=%d stderr=%q", code, helpErr.String())
 	}
-	for _, sub := range []string{"install", "uninstall", "snapshot", "record", "check"} {
+	for _, sub := range []string{"install", "uninstall", "snapshot", "record", "check", "review"} {
 		if !strings.Contains(helpOut.String(), sub) {
 			t.Fatalf("missing subcommand %q in writes --help:\n%s", sub, helpOut.String())
 		}
+	}
+
+	var ciOut, ciErr bytes.Buffer
+	if code := run([]string{"writes", "review", "--dir", t.TempDir(), "--ci"}, &ciOut, &ciErr); code == 0 || !strings.Contains(ciErr.String(), "CI mode") {
+		t.Fatalf("expected writes review --ci to fail closed, code=%d stderr=%q", code, ciErr.String())
 	}
 }

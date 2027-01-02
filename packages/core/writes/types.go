@@ -9,11 +9,12 @@ import "time"
 type Verdict string
 
 const (
-	VerdictPass       Verdict = "PASS"
-	VerdictChanged    Verdict = "CHANGED"
-	VerdictFail       Verdict = "FAIL"
-	VerdictUnverified Verdict = "UNVERIFIED"
-	VerdictNoRetry    Verdict = "NO_RETRY"
+	VerdictPass          Verdict = "PASS"
+	VerdictChanged       Verdict = "CHANGED"
+	VerdictFail          Verdict = "FAIL"
+	VerdictUnverified    Verdict = "UNVERIFIED"
+	VerdictNoRetry       Verdict = "NO_RETRY"
+	VerdictClaimMismatch Verdict = "CLAIM_MISMATCH"
 )
 
 // JournalRow is a single committed row change (or TRUNCATE) recorded by triggers.

@@ -26,6 +26,7 @@ func newWritesCmd() *cobra.Command {
 	cmd.AddCommand(newWritesSnapshotCmd())
 	cmd.AddCommand(newWritesRecordCmd())
 	cmd.AddCommand(newWritesCheckCmd())
+	cmd.AddCommand(newWritesReviewCmd())
 	return cmd
 }
 
@@ -207,6 +208,7 @@ func newWritesRecordCmd() *cobra.Command {
 
 func newWritesCheckCmd() *cobra.Command {
 	var dsn, baselinePath, schemasRaw, ignoreColsRaw, maskColsRaw, fault, format string
+	var ciMode bool
 	cmd := &cobra.Command{
 		Use:   "check <name> -- <command...>",
 		Short: "Compare PostgreSQL writes against an approved baseline (optionally with --fault lost-response)",
@@ -267,7 +269,7 @@ func newWritesCheckCmd() *cobra.Command {
 			default:
 				return fmt.Errorf("unsupported --fault %q (supported: lost-response, duplicate-delivery)", fault)
 			}
-			rows, catChanged, _, err := writes.ReadJournal(cmd.Context(), pool, schemas)
+			rows, catChanged, catHash, err := writes.ReadJournal(cmd.Context(), pool, schemas)
 			if err != nil {
 				return err
 			}
@@ -277,6 +279,12 @@ func newWritesCheckCmd() *cobra.Command {
 			}
 			seen := writes.Normalize(rows, nopts)
 			res := writes.Compare(base, seen, catChanged, fault)
+			if res.Verdict == writes.VerdictChanged && !writes.IsCI(ciMode) {
+				cand := writes.BuildBaseline(name, catHash, seen, nopts)
+				if pendingPath, pErr := writes.SavePendingBaseline(baselinePath, cand); pErr == nil {
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Pending baseline written to %s (run `sagactl writes review` to accept)\n", pendingPath)
+				}
+			}
 			switch strings.ToLower(strings.TrimSpace(format)) {
 			case "json":
 				jb, _ := res.FormatJSON()
@@ -299,6 +307,7 @@ func newWritesCheckCmd() *cobra.Command {
 	cmd.Flags().StringVar(&maskColsRaw, "mask-cols", "", "Extra comma-separated columns to mask")
 	cmd.Flags().StringVar(&fault, "fault", "", "Optional fault to inject: lost-response or duplicate-delivery")
 	cmd.Flags().StringVar(&format, "format", "text", "Output format: text, json, or markdown")
+	cmd.Flags().BoolVar(&ciMode, "ci", false, "Strict read-only CI mode (never write *.new.json pending baselines)")
 	return cmd
 }
 
