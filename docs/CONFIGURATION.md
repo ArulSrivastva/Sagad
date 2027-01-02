@@ -288,6 +288,29 @@ make verify-live
 
 ---
 
+## Record & Replay (`--record` / `--replay`)
+
+Record what the sandbox answers once, then verify offline against that file. The cassette sits between the fault proxy and the target, so faults are injected the same way in both runs.
+
+```bash
+# Manifest mode (http driver): --target-url is needed to record, not to replay.
+sagactl verify --manifest refund.yaml --input input.json --target-url http://127.0.0.1:9998 --record cassette.json
+sagactl verify --manifest refund.yaml --input input.json --replay cassette.json
+
+# Script mode: every command, probes included, has to call $SAGAD_FAULT_PROXY_URL.
+sagactl verify --probe ./probe.sh --act ./act.sh --undo ./undo.sh --fault-proxy-upstream http://127.0.0.1:9998 --record cassette.json
+sagactl verify --probe ./probe.sh --act ./act.sh --undo ./undo.sh --replay cassette.json
+```
+
+- Requests must arrive in the recorded order with the same method, path, query, and body. Headers and host are not compared. Anything else, including a recorded request that is never made, fails the run and nothing goes to the network.
+- Run IDs and `SAGAD_CALL_KEY` values are derived from the cassette, so they match between runs. Commands that put their own timestamps or random values in a request cannot be replayed.
+- Only traffic through the proxy is recorded. A probe that reads a database directly still needs that database.
+- A manifest with a `credentialRef` still resolves it during replay; any placeholder value will do.
+- Before writing, credential headers and cookies, sensitive query, form, and JSON fields, and known token shapes are redacted. A secret in a URL path or under an unusual field name is not recognized, so read a cassette before committing it.
+- MCP mode, `--chain`, `--suite`, `--runs`, and `--stamp` with `--replay` are not supported.
+
+---
+
 ## Multi-Step Chains (`--chain`)
 
 `sagactl verify --chain` breaks a run of several systems in every gap between two steps and rolls it back. The steps run in order and take the same fields as a suite target, plus `driftHook` and `ignoreFields`:

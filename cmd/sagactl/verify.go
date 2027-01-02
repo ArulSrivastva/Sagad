@@ -54,6 +54,8 @@ func newVerifyCmd() *cobra.Command {
 		runs             int
 		resetCmd         string
 		faultUpstream    string
+		recordPath       string
+		replayPath       string
 		resetAfter       bool
 		maxFailRate      float64
 		envFile          string
@@ -76,6 +78,16 @@ func newVerifyCmd() *cobra.Command {
 			}
 			if suitePath != "" && envFile != "" {
 				return errors.New("--env-file is not supported with --suite")
+			}
+			if recordPath != "" || replayPath != "" {
+				switch {
+				case recordPath != "" && replayPath != "":
+					return errors.New("--record and --replay are mutually exclusive")
+				case suitePath != "" || chainPath != "" || runs > 1:
+					return errors.New("--record/--replay cannot be combined with --suite, --chain or --runs")
+				case replayPath != "" && stamp:
+					return errors.New("--stamp needs a live target, not --replay")
+				}
 			}
 
 			if suitePath != "" {
@@ -189,6 +201,8 @@ func newVerifyCmd() *cobra.Command {
 				Seed:             seed,
 
 				FaultProxyUpstream: faultUpstream,
+				RecordCassette:     recordPath,
+				ReplayCassette:     replayPath,
 			}
 			switch {
 			case chainPath != "":
@@ -478,6 +492,8 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().IntVar(&settleMs, "settle-ms", 0, "Wait milliseconds before probing S1/S2 for eventually consistent APIs (script mode)")
 	cmd.Flags().DurationVar(&cmdTimeout, "timeout", 30*time.Second, "Per-command execution timeout (script mode)")
 	cmd.Flags().StringVar(&faultUpstream, "fault-proxy-upstream", "", "Upstream base URL to front with a fault proxy exported as SAGAD_FAULT_PROXY_URL (script mode)")
+	cmd.Flags().StringVar(&recordPath, "record", "", "Write the target's HTTP answers, with secrets scrubbed, to this cassette file (manifest or script mode)")
+	cmd.Flags().StringVar(&replayPath, "replay", "", "Verify offline against a cassette written by --record; any unmatched request fails the run")
 	cmd.Flags().StringVar(&envFile, "env-file", "", "Path to KEY=VALUE env file for script-mode subprocesses (blank lines and # comments ignored; variables already set in the environment take precedence; values are never printed)")
 	cmd.Flags().StringVar(&watchFiles, "watch-files", "", "Glob pattern to poll for changes; re-runs verification (debounced) when matching files change, until Ctrl+C")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON report")
