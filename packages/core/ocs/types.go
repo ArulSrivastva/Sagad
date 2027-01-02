@@ -170,6 +170,9 @@ type Operation struct {
 	ArgumentsTemplate         string            `json:"argumentsTemplate,omitempty" yaml:"argumentsTemplate,omitempty"`
 	DefiniteRejectionStatuses []int             `json:"definiteRejectionStatuses,omitempty" yaml:"definiteRejectionStatuses,omitempty"`
 	Extract                   map[string]string `json:"extract,omitempty" yaml:"extract,omitempty"`
+	// ExtractTypes optionally names the JSON type each extract key must have.
+	// `sagactl verify` reports a mismatch as schema drift.
+	ExtractTypes map[string]string `json:"extractTypes,omitempty" yaml:"extractTypes,omitempty"`
 }
 
 // DriftCheck configures post-forward drift detection during rollback.
@@ -227,4 +230,5 @@ const (
 	CodeReversibilityGuard      = "REVERSIBILITY_GUARD_INVALID"
 	CodeUndoPreflightInvalid    = "UNDO_PREFLIGHT_INVALID"
 	CodeUndoableUntilInvalid    = "UNDOABLE_UNTIL_INVALID"
+	CodeExtractTypesInvalid     = "EXTRACT_TYPES_INVALID"
 )
