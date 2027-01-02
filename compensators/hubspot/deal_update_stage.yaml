@@ -1,0 +1,60 @@
+
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: hubspot.deals.update_stage
+  version: 0.1.0
+  description: Updates a HubSpot deal stage and restores its prior stage on rollback.
+spec:
+  driver: http
+  reversibility: reversible
+  credentialRef: secret://hubspot/access_token
+  inputSchema:
+    type: object
+    required: [deal_id, dealstage]
+    additionalProperties: false
+    properties:
+      deal_id:
+        type: string
+        pattern: "^[0-9]+$"
+      dealstage:
+        type: string
+        minLength: 1
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://api.hubapi.com/crm/v3/objects/deals/{{ .input.deal_id }}?properties=dealstage"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      deal_id: "$.id"
+      prior_dealstage: "$.properties.dealstage"
+  forward:
+    timeoutMs: 10000
+    method: PATCH
+    url: "https://api.hubapi.com/crm/v3/objects/deals/{{ .input.deal_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+    # Refuse to update without a restorable stage snapshot.
+    bodyTemplate: '{{ if urlquery .preflight.prior_dealstage }}{"properties":{"dealstage":{{ json .input.dealstage }}}}{{ else }}{{ urlquery .preflight.unrestorable_dealstage }}{{ end }}'
+    extract:
+      deal_id: "$.id"
+      dealstage: "$.properties.dealstage"
+  compensate:
+    timeoutMs: 10000
+    method: PATCH
+    url: "https://api.hubapi.com/crm/v3/objects/deals/{{ .input.deal_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+    bodyTemplate: '{"properties":{"dealstage":{{ json .preflight.prior_dealstage }}}}'
+    extract:
+      restored_dealstage: "$.properties.dealstage"
+  driftCheck:
+    mode: strict_cas
+    expression: "current.prior_dealstage == forward.dealstage"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"
