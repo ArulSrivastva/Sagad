@@ -29,6 +29,8 @@ var allowedTemplateFuncs = map[string]any{
 	"urlquery": func(string) string { return "" },
 	"json":     func(any) string { return "" },
 	"printf":   func(string, ...any) string { return "" },
+	// ne is a pure text/template builtin, so no runtime func map registers it.
+	"ne": func(any, any) bool { return false },
 }
 
 // forbiddenTemplateBuiltins explicitly blocks Go template builtins that could
@@ -697,7 +699,7 @@ func walkTemplateNode(node parse.Node) error {
 					return fmt.Errorf("template function %q is forbidden by sandbox policy", ident.Ident)
 				}
 				if _, ok := allowedTemplateFuncs[ident.Ident]; !ok {
-					return fmt.Errorf("template function %q is not in allowlist [urlquery, json, printf]", ident.Ident)
+					return fmt.Errorf("template function %q is not in allowlist [urlquery, json, printf, ne]", ident.Ident)
 				}
 			}
 			if err := walkTemplateNode(arg); err != nil {

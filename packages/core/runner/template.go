@@ -34,7 +34,8 @@ type TemplateContext struct {
 	Secret    SecretData
 }
 
-// safeFuncMap matches the exact 3-function allowlist enforced by PR #3 ocs.validator.
+// safeFuncMap registers the custom functions allowed by ocs.validator. The
+// allowlisted ne comparison is a text/template builtin and needs no entry.
 func safeFuncMap() template.FuncMap {
 	return template.FuncMap{
 		"urlquery": url.QueryEscape,
