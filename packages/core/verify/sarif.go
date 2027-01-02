@@ -10,7 +10,7 @@ import (
 // FormatSARIF renders failed and unverified phases as SARIF 2.1.0 results.
 // Reports from suites or repeated trials share one run. No source locations
 // are invented for runtime findings.
-func FormatSARIF(reports []*Report) ([]byte, error) {
+func FormatSARIF(reports []*Report, secrets ...string) ([]byte, error) {
 	results := make([]map[string]any, 0)
 	rules := make([]map[string]any, 0)
 	seen := make(map[string]bool)
@@ -22,7 +22,7 @@ func FormatSARIF(reports []*Report) ([]byte, error) {
 			if phase.Status != StatusFail && phase.Status != StatusUnverified {
 				continue
 			}
-			id := redact.Scrub(string(phase.Phase))
+			id := redact.Scrub(string(phase.Phase), secrets...)
 			if id == "" {
 				id = "SAGAD_VERIFICATION"
 			}
@@ -34,10 +34,10 @@ func FormatSARIF(reports []*Report) ([]byte, error) {
 			if phase.Status == StatusUnverified {
 				level = "warning"
 			}
-			message := redact.Scrub(fmt.Sprintf("%s: %s (%s). %s", report.ToolName, id, phase.Status, phase.Detail))
+			message := redact.Scrub(fmt.Sprintf("%s: %s (%s). %s", report.ToolName, id, phase.Status, phase.Detail), secrets...)
 			results = append(results, map[string]any{
 				"ruleId": id, "level": level, "message": map[string]string{"text": message},
-				"properties": map[string]any{"reportIndex": index, "toolName": redact.Scrub(report.ToolName), "phaseStatus": string(phase.Status), "durationMs": phase.DurationMs},
+				"properties": map[string]any{"reportIndex": index, "toolName": redact.Scrub(report.ToolName, secrets...), "phaseStatus": string(phase.Status), "durationMs": phase.DurationMs},
 			})
 		}
 	}

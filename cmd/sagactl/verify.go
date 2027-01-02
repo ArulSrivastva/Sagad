@@ -75,8 +75,9 @@ func newVerifyCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "verify",
 		Short: "Run the deterministic 6-phase fault-injection contract verifier",
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) (returnErr error) {
 			var sarifReports []*verify.Report
+			sarifReady := false
 			hasScript := probeCmd != "" || actCmd != "" || undoCmd != ""
 			hasManifest := manifestPath != ""
 			hasMCP := mcpURL != "" || mcpCmd != ""
@@ -148,6 +149,13 @@ func newVerifyCmd() *cobra.Command {
 					return err
 				}
 			}
+			defer func() {
+				if sarifReady {
+					if err := writeVerifySARIF(sarifOut, sarifReports, fileEnv...); err != nil {
+						returnErr = err
+					}
+				}
+			}()
 			if suitePath != "" && envFile != "" {
 				return errors.New("--env-file is not supported with --suite")
 			}
@@ -194,9 +202,7 @@ func newVerifyCmd() *cobra.Command {
 							sarifReports = append(sarifReports, sarifExecutionError(entry.Name, entry.Error))
 						}
 					}
-					if err := writeVerifySARIF(sarifOut, sarifReports); err != nil {
-						return err
-					}
+					sarifReady = true
 				}
 				md := sr.FormatMarkdown()
 				if reportOut != "" {
@@ -374,10 +380,9 @@ func newVerifyCmd() *cobra.Command {
 						Diff:         firstDiff,
 					}, nil
 				})
-				if sarifErr := writeVerifySARIF(sarifOut, sarifReports); sarifErr != nil {
-					return sarifErr
-				}
+				sarifReady = true
 				if err != nil {
+					sarifReports = append(sarifReports, sarifExecutionError("verify", err.Error()))
 					return err
 				}
 				if verbose {
@@ -475,10 +480,9 @@ func newVerifyCmd() *cobra.Command {
 						Diff:         firstDiff,
 					}, nil
 				})
-				if sarifErr := writeVerifySARIF(sarifOut, sarifReports); sarifErr != nil {
-					return sarifErr
-				}
+				sarifReady = true
 				if err != nil {
+					sarifReports = append(sarifReports, sarifExecutionError("verify", err.Error()))
 					return err
 				}
 				if reportOut != "" {
@@ -533,9 +537,7 @@ func newVerifyCmd() *cobra.Command {
 				} else if err != nil {
 					sarifReports = append(sarifReports, sarifExecutionError("verify", err.Error()))
 				}
-				if sarifErr := writeVerifySARIF(sarifOut, sarifReports); sarifErr != nil {
-					return sarifErr
-				}
+				sarifReady = true
 			}
 			if err != nil {
 				return err

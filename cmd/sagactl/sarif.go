@@ -4,15 +4,22 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/ArulSrivastva/Sagad/packages/core/verify"
 )
 
-func writeVerifySARIF(path string, reports []*verify.Report) error {
+func writeVerifySARIF(path string, reports []*verify.Report, fileEnv ...string) error {
 	if path == "" {
 		return nil
 	}
-	data, err := verify.FormatSARIF(reports)
+	secrets := make([]string, 0, len(fileEnv))
+	for _, entry := range fileEnv {
+		if _, value, ok := strings.Cut(entry, "="); ok && value != "" {
+			secrets = append(secrets, value)
+		}
+	}
+	data, err := verify.FormatSARIF(reports, secrets...)
 	if err != nil {
 		return fmt.Errorf("format sarif-out: %w", err)
 	}
