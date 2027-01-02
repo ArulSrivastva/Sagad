@@ -107,6 +107,9 @@ type Runner struct {
 	drivers map[ocs.Driver]Driver
 	secrets SecretProvider
 	sleepFn SleepFunc
+	// OnRetry, if set, is called before each retry of an operation with the
+	// zero-based number of the attempt about to be made.
+	OnRetry func(operation string, attempt int)
 }
 
 // NewRunner constructs a Runner with the provided SecretProvider.
@@ -207,6 +210,9 @@ func (r *Runner) execute(ctx context.Context, m *ocs.Manifest, op *ocs.Operation
 					return nil, scrubErr(lastErr, secretVal)
 				}
 				return nil, scrubErr(err, secretVal)
+			}
+			if r.OnRetry != nil {
+				r.OnRetry(string(phase), attempt)
 			}
 		}
 

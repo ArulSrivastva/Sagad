@@ -29,6 +29,7 @@ import (
 // Options configures a `sagactl verify` run.
 type Options struct {
 	Mode             Mode
+	events           *eventLog // retries and injected faults, for traces
 	ManifestPath     string
 	Input            map[string]any
 	TargetURL        string
@@ -66,14 +67,38 @@ type Options struct {
 	// and exports its URL to the act and undo commands.
 	FaultProxyUpstream string
 	ExtraEnv           []string
+	// RecordCassette writes the target's answers to this file; ReplayCassette
+	// answers from such a file without reaching the target. Manifest (HTTP
+	// driver) and script mode only.
+	RecordCassette string
+	ReplayCassette string
+
 	// FilterPhases restricts execution to only the listed canonical fault phases.
 	FilterPhases []PhaseName
 	// SkipPhases excludes the listed canonical fault phases from execution.
 	SkipPhases []PhaseName
+
+	tape *cassette
+}
+
+// nextID numbers run IDs and call keys. With a cassette the sequence is the
+// recorded one.
+func (o Options) nextID() int64 {
+	if o.tape != nil {
+		return o.tape.nextID()
+	}
+	return time.Now().UnixNano()
 }
 
 // Run executes the deterministic fault matrix and returns a Report.
-func Run(ctx context.Context, opts Options) (*Report, error) {
+func Run(ctx context.Context, opts Options) (report *Report, err error) {
+	events, start := &eventLog{}, time.Now()
+	opts.events = events
+	defer func() {
+		if report != nil {
+			report.startedAt, report.endedAt, report.events = start, time.Now(), events.events
+		}
+	}()
 	pf, err := NewPhaseFilter(opts.FilterPhases, opts.SkipPhases)
 	if err != nil {
 		return nil, err
@@ -93,6 +118,48 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			opts.Mode = ModeManifest
 		}
 	}
+	if opts.RecordCassette != "" || opts.ReplayCassette != "" {
+		return runWithCassette(ctx, opts, pf)
+	}
+	return runMode(ctx, opts, pf)
+}
+
+func runWithCassette(ctx context.Context, opts Options, pf *PhaseFilter) (*Report, error) {
+	if opts.Mode != ModeManifest && opts.Mode != ModeScript {
+		return nil, fmt.Errorf("verify: record/replay supports manifest and script mode, not %s mode", opts.Mode)
+	}
+	c, err := newCassette(opts.RecordCassette, opts.ReplayCassette)
+	if err != nil {
+		return nil, err
+	}
+	opts.tape = c
+	if c.replay {
+		if opts.Mode == ModeScript && opts.FaultProxyUpstream == "" {
+			opts.FaultProxyUpstream = replayUpstream
+		}
+		if opts.Mode == ModeManifest && opts.TargetURL == "" {
+			opts.TargetURL = replayUpstream
+		}
+	} else if opts.Mode == ModeScript && opts.FaultProxyUpstream == "" {
+		return nil, errors.New("verify: --record in script mode requires --fault-proxy-upstream")
+	} else if opts.Mode == ModeManifest && opts.TargetURL == "" {
+		return nil, errors.New("verify: --record in manifest mode requires --target-url")
+	}
+	report, err := runMode(ctx, opts, pf)
+	if err != nil {
+		// A replay mismatch is usually why the run failed, so it goes first.
+		if c.replay && c.err != nil {
+			return nil, c.err
+		}
+		return nil, err
+	}
+	if err := c.finish(); err != nil {
+		return nil, err
+	}
+	return report, nil
+}
+
+func runMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report, error) {
 	switch opts.Mode {
 	case ModeScript:
 		return runScriptMode(ctx, opts, pf)
@@ -160,7 +227,14 @@ func runManifestMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Repor
 			return nil, fmt.Errorf("verify: start fault proxy: %w", err)
 		}
 		defer proxy.close()
+		proxy.events = opts.events
 		testManifest = cloneManifestWithTarget(m, proxy.url())
+		if opts.tape != nil {
+			opts.tape.attach(proxy)
+		}
+	}
+	if proxy == nil && opts.tape != nil {
+		return nil, errors.New("verify: record/replay needs a manifest with the http driver")
 	}
 
 	secretMap := map[string]string{}
@@ -174,6 +248,7 @@ func runManifestMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Repor
 	}
 	r := runner.NewRunner(fallbackSecretProvider{overrides: secretMap})
 	drift := &extractDriftDriver{Driver: runner.NewHTTPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: true})}
+	r.OnRetry = opts.events.driverRetry
 	r.RegisterDriver(ocs.DriverHTTP, drift)
 	mcpDriver := runner.NewMCPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: true})
 	defer func() { _ = mcpDriver.Close() }()
@@ -232,7 +307,7 @@ func runManifestMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Repor
 		if testManifest.Spec.Preflight == nil {
 			return StatusUnverified, "no preflight state probe configured; cannot verify target state restoration", "", ""
 		}
-		runID := fmt.Sprintf("verify_happy_%d", time.Now().UnixNano())
+		runID := fmt.Sprintf("verify_happy_%d", opts.nextID())
 		s0, err := probeState(runID, 0, nil, true)
 		if err != nil {
 			return StatusFail, fmt.Sprintf("baseline probe S0 failed: %v", err), "", ""
@@ -311,7 +386,7 @@ func runManifestMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Repor
 		if testManifest.Spec.Preflight == nil {
 			return StatusUnverified, "no preflight state probe configured; cannot verify idempotent retry", "", ""
 		}
-		runID := fmt.Sprintf("verify_dedup_%d", time.Now().UnixNano())
+		runID := fmt.Sprintf("verify_dedup_%d", opts.nextID())
 		callKey := fmt.Sprintf("dedup_key_%s", runID)
 		s0, err := probeState(runID, 0, nil, true)
 		if err != nil {
@@ -337,6 +412,7 @@ func runManifestMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Repor
 			return StatusFail, fmt.Sprintf("post-forward probe S1 failed: %v", err), s0, ""
 		}
 		// Replay exact same call with identical ClientCallKey through gateway.
+		opts.events.add("retry", "kind", "client_replay")
 		r2, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
 			RunID:         runID,
 			AgentID:       "verifier",
@@ -405,7 +481,7 @@ func runManifestMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Repor
 		if proxy == nil || testManifest.Spec.Reversibility == ocs.ReversibilityIrreversible {
 			return StatusSkip, "requires HTTP target URL fault proxy and reversible tool", "", ""
 		}
-		runID := fmt.Sprintf("verify_timeout_%d", time.Now().UnixNano())
+		runID := fmt.Sprintf("verify_timeout_%d", opts.nextID())
 		s0, _ := probeState(runID, 0, nil, true)
 		proxy.dropNextForward.Store(true)
 		_, fwdErr := exec.ExecuteToolCall(ctx, gateway.CallRequest{
@@ -469,7 +545,7 @@ func runManifestMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Repor
 		if opts.DriftHook == "" {
 			return StatusSkip, "no --drift-hook supplied for external state mutation", "", ""
 		}
-		runID := fmt.Sprintf("verify_drift_%d", time.Now().UnixNano())
+		runID := fmt.Sprintf("verify_drift_%d", opts.nextID())
 		if _, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
 			RunID:    runID,
 			AgentID:  "verifier",
@@ -478,6 +554,7 @@ func runManifestMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Repor
 		}); err != nil {
 			return StatusFail, fmt.Sprintf("forward failed: %v", err), "", ""
 		}
+		opts.events.add("fault_injection", "fault", "concurrent_drift")
 		if err := runDriftHook(ctx, opts.DriftHook); err != nil {
 			return StatusFail, fmt.Sprintf("drift hook failed: %v", err), "", ""
 		}
@@ -499,7 +576,7 @@ func runManifestMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Repor
 		if testManifest.Spec.Preflight == nil {
 			return StatusUnverified, "no preflight state probe configured; cannot verify compensation crash recovery", "", ""
 		}
-		runID := fmt.Sprintf("verify_comp_crash_%d", time.Now().UnixNano())
+		runID := fmt.Sprintf("verify_comp_crash_%d", opts.nextID())
 		s0, err := probeState(runID, 0, nil, true)
 		if err != nil {
 			return StatusFail, fmt.Sprintf("baseline probe S0 failed: %v", err), "", ""
@@ -578,7 +655,7 @@ func runManifestMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Repor
 	appendPhaseIfSelected(report, pf, PhaseGuardOrGateBoundary, func() (PhaseStatus, string, string, string) {
 		switch {
 		case testManifest.Spec.Reversibility == ocs.ReversibilityIrreversible:
-			runID := fmt.Sprintf("verify_gate_%d", time.Now().UnixNano())
+			runID := fmt.Sprintf("verify_gate_%d", opts.nextID())
 			var s0 string
 			if testManifest.Spec.Preflight != nil {
 				var pErr error
@@ -621,7 +698,7 @@ func runManifestMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Repor
 			if testManifest.Spec.Preflight == nil {
 				return StatusUnverified, "no preflight state probe configured; cannot verify live guard boundary", "", ""
 			}
-			runID := fmt.Sprintf("verify_guard_%d", time.Now().UnixNano())
+			runID := fmt.Sprintf("verify_guard_%d", opts.nextID())
 			s0, err := probeState(runID, 0, nil, true)
 			if err != nil {
 				return StatusFail, fmt.Sprintf("baseline probe S0 failed: %v", err), "", ""
@@ -666,7 +743,7 @@ func runManifestMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Repor
 
 	if opts.Torture && proxy != nil && testManifest.Spec.Reversibility != ocs.ReversibilityIrreversible {
 		appendPhaseIfSelected(report, pf, PhaseMidflightPermissionRevoke, func() (PhaseStatus, string, string, string) {
-			runID := fmt.Sprintf("verify_revoke_%d", time.Now().UnixNano())
+			runID := fmt.Sprintf("verify_revoke_%d", opts.nextID())
 			if _, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
 				RunID:    runID,
 				AgentID:  "verifier",
@@ -946,6 +1023,8 @@ func runTimedPhase(name PhaseName, fn func() (PhaseStatus, string, string, strin
 	start := time.Now()
 	status, detail, before, after := fn()
 	return PhaseResult{
+		startedAt:  start,
+		endedAt:    time.Now(),
 		Phase:      name,
 		Status:     status,
 		DurationMs: time.Since(start).Milliseconds(),

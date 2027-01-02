@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/ArulSrivastva/Sagad/packages/core/leftovers"
 	"github.com/ArulSrivastva/Sagad/packages/core/redact"
@@ -72,10 +73,15 @@ type PhaseResult struct {
 	Detail      string      `json:"detail,omitempty"`
 	Before      string      `json:"before,omitempty"`
 	After       string      `json:"after,omitempty"`
+
+	startedAt, endedAt time.Time // for --trace-out
 }
 
 // Report is the complete output emitted by sagactl verify.
 type Report struct {
+	startedAt, endedAt time.Time
+	events             []TraceEvent
+
 	ToolName   string            `json:"tool_name"`
 	Mode       Mode              `json:"mode"`
 	Phases     []PhaseResult     `json:"phases"`
