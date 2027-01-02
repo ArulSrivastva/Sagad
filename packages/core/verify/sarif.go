@@ -3,6 +3,8 @@ package verify
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
+	"strings"
 
 	"github.com/ArulSrivastva/Sagad/packages/core/redact"
 )
@@ -11,6 +13,18 @@ import (
 // Reports from suites or repeated trials share one run. No source locations
 // are invented for runtime findings.
 func FormatSARIF(reports []*Report, secrets ...string) ([]byte, error) {
+	// Explicit file-only values must be removed even below Scrub's usual
+	// six-byte threshold. Replace once, longest first, before pattern scrubbing.
+	literals := append([]string(nil), secrets...)
+	sort.SliceStable(literals, func(i, j int) bool { return len(literals[i]) > len(literals[j]) })
+	pairs := make([]string, 0, len(literals)*2)
+	for _, secret := range literals {
+		if secret != "" {
+			pairs = append(pairs, secret, redact.Marker)
+		}
+	}
+	replacer := strings.NewReplacer(pairs...)
+	scrub := func(value string) string { return redact.Scrub(replacer.Replace(value)) }
 	results := make([]map[string]any, 0)
 	rules := make([]map[string]any, 0)
 	seen := make(map[string]bool)
@@ -22,7 +36,7 @@ func FormatSARIF(reports []*Report, secrets ...string) ([]byte, error) {
 			if phase.Status != StatusFail && phase.Status != StatusUnverified {
 				continue
 			}
-			id := redact.Scrub(string(phase.Phase), secrets...)
+			id := scrub(string(phase.Phase))
 			if id == "" {
 				id = "SAGAD_VERIFICATION"
 			}
@@ -34,10 +48,10 @@ func FormatSARIF(reports []*Report, secrets ...string) ([]byte, error) {
 			if phase.Status == StatusUnverified {
 				level = "warning"
 			}
-			message := redact.Scrub(fmt.Sprintf("%s: %s (%s). %s", report.ToolName, id, phase.Status, phase.Detail), secrets...)
+			message := scrub(fmt.Sprintf("%s: %s (%s). %s", report.ToolName, phase.Phase, phase.Status, phase.Detail))
 			results = append(results, map[string]any{
 				"ruleId": id, "level": level, "message": map[string]string{"text": message},
-				"properties": map[string]any{"reportIndex": index, "toolName": redact.Scrub(report.ToolName, secrets...), "phaseStatus": string(phase.Status), "durationMs": phase.DurationMs},
+				"properties": map[string]any{"reportIndex": index, "toolName": scrub(report.ToolName), "phaseStatus": string(phase.Status), "durationMs": phase.DurationMs},
 			})
 		}
 	}

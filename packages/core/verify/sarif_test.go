@@ -57,3 +57,33 @@ func TestFormatSARIF(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatSARIFExplicitShortSecrets(t *testing.T) {
+	for _, secret := range []string{"x", "aB123"} {
+		t.Run(secret, func(t *testing.T) {
+			raw, err := FormatSARIF([]*Report{{ToolName: secret, Phases: []PhaseResult{{Phase: PhaseHappyPathRoundtrip, Status: StatusFail, Detail: secret}}}}, secret, "", secret+"long")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var doc struct {
+				Runs []struct {
+					Results []struct {
+						Message struct {
+							Text string `json:"text"`
+						} `json:"message"`
+						Properties struct {
+							ToolName string `json:"toolName"`
+						} `json:"properties"`
+					} `json:"results"`
+				} `json:"runs"`
+			}
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				t.Fatal(err)
+			}
+			result := doc.Runs[0].Results[0]
+			if strings.Contains(result.Message.Text, secret) || result.Properties.ToolName != "[REDACTED]" {
+				t.Fatalf("explicit secret leaked: %s", raw)
+			}
+		})
+	}
+}

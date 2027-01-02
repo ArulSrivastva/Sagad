@@ -174,7 +174,7 @@ func TestSARIFEnvFileCommandSecret(t *testing.T) {
 			dir := t.TempDir()
 			env := filepath.Join(dir, "vars.env")
 			path := filepath.Join(dir, "out.sarif")
-			secret := "synthetic-" + t.Name()
+			secret := strings.Repeat("q", 5)
 			if err := os.WriteFile(env, []byte("SERVICE_TOKEN="+secret+"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
