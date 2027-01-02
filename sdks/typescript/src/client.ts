@@ -13,9 +13,16 @@ import {
   OutcomeUnknownError,
   SagadError,
 } from "./errors.js";
-import { type HttpAnswer, post } from "./transport.js";
+import { looksLikeSseBody, SseDecoder } from "./sse.js";
+import { type HttpAnswer, post, type SseEventHandler } from "./transport.js";
 
 const PROTOCOL_VERSION = "2026-07-28";
+
+interface SseCollector {
+  readonly handle: SseEventHandler;
+  readonly matched: Record<string, unknown> | undefined;
+  readonly invalidPayload: string | undefined;
+}
 
 /** Step states in which the first try of a call is still running. */
 const UNFINISHED = new Set(["PENDING", "PRE_SNAPSHOT", "EXECUTING"]);
@@ -238,9 +245,10 @@ export class SagadClient {
     extraHeaders?: Record<string, string>,
   ): Promise<Record<string, unknown>> {
     this.#requestId += 1;
-    const body = JSON.stringify({ jsonrpc: "2.0", id: this.#requestId, method, params });
+    const requestId = this.#requestId;
+    const body = JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params });
     const headers: Record<string, string> = {
-      Accept: "application/json",
+      Accept: "application/json, text/event-stream",
       "Accept-Encoding": "identity",
       "Content-Type": "application/json",
       // Only the 2026-07-28 era. An `initialize` handshake would set its version and Mcp-Session-Id here.
@@ -255,7 +263,9 @@ export class SagadClient {
     let firstError: SagadError | undefined;
     for (let retry = 0; ; retry += 1) {
       try {
-        return this.#read(await this.#send(headers, body, signal));
+        const sse = this.#createSseCollector(requestId);
+        const answer = await this.#send(headers, body, signal, sse.handle);
+        return this.#read(answer, requestId, sse);
       } catch (error) {
         if (!(error instanceof SagadError)) {
           throw error;
@@ -278,6 +288,7 @@ export class SagadClient {
     headers: Record<string, string>,
     body: string,
     signal: AbortSignal | undefined,
+    onSseEvent?: SseEventHandler,
   ): Promise<HttpAnswer> {
     signal?.throwIfAborted();
     const abort = new AbortController();
@@ -287,7 +298,7 @@ export class SagadClient {
       abort.abort(new DOMException(`timed out after ${this.#timeoutSec} s`, "TimeoutError"));
     }, this.#timeoutSec * 1000);
     try {
-      return await post(this.#endpoint, headers, body, abort.signal, this.#ca);
+      return await post(this.#endpoint, headers, body, abort.signal, this.#ca, onSseEvent);
     } catch (error) {
       signal?.throwIfAborted();
       const cause = abort.signal.aborted ? abort.signal.reason : error;
@@ -299,13 +310,82 @@ export class SagadClient {
     }
   }
 
-  #read({ status, body }: HttpAnswer): Record<string, unknown> {
+  #createSseCollector(expectedId: number): SseCollector {
+    let matched: Record<string, unknown> | undefined;
+    let invalidPayload: string | undefined;
+
+    const handle: SseEventHandler = (payload: string) => {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(payload);
+      } catch {
+        invalidPayload = redact(payload, this.#agentToken).slice(0, 500);
+        return true;
+      }
+      if (!isObject(parsed)) {
+        invalidPayload = redact(payload, this.#agentToken).slice(0, 500);
+        return true;
+      }
+      // Skip server-to-client JSON-RPC notifications (no id and has method).
+      if ((parsed.id === undefined || parsed.id === null) && typeof parsed.method === "string" && parsed.method !== "") {
+        return false;
+      }
+      if (parsed.id !== undefined && parsed.id !== null && String(parsed.id) === String(expectedId)) {
+        matched = parsed;
+        return true;
+      }
+      return false;
+    };
+
+    return {
+      handle,
+      get matched() {
+        return matched;
+      },
+      get invalidPayload() {
+        return invalidPayload;
+      },
+    };
+  }
+
+  #read(
+    { status, body, contentType, sseHandled }: HttpAnswer,
+    expectedId: number,
+    sse: SseCollector,
+  ): Record<string, unknown> {
     let envelope: unknown;
-    try {
-      envelope = JSON.parse(body);
-    } catch {
-      // Handled below, the HTTP status says more.
+    let usedSse = sseHandled === true;
+
+    if (usedSse) {
+      envelope = sse.matched;
+    } else if (looksLikeSseBody(contentType, body)) {
+      usedSse = true;
+      const fallbackSse = this.#createSseCollector(expectedId);
+      const decoder = new SseDecoder();
+      let stopped = false;
+      for (const payload of decoder.push(body)) {
+        if (fallbackSse.handle(payload)) {
+          stopped = true;
+          break;
+        }
+      }
+      if (!stopped) {
+        for (const payload of decoder.flush()) {
+          if (fallbackSse.handle(payload)) {
+            break;
+          }
+        }
+      }
+      sse = fallbackSse;
+      envelope = fallbackSse.matched;
+    } else {
+      try {
+        envelope = JSON.parse(body);
+      } catch {
+        // Handled below, the HTTP status says more.
+      }
     }
+
     if (isObject(envelope) && isObject(envelope.error)) {
       throw fromRpcError(redact(envelope.error, this.#agentToken));
     }
@@ -318,6 +398,12 @@ export class SagadClient {
     }
     if (status >= 400) {
       throw new SagadError(`HTTP ${status}: ${text}`, { code: status });
+    }
+    if (usedSse && sse.invalidPayload !== undefined) {
+      throw new SagadError(`invalid MCP SSE JSON event: ${sse.invalidPayload}`);
+    }
+    if (usedSse && envelope === undefined) {
+      throw new SagadError("MCP SSE stream ended without matching JSON-RPC response");
     }
     if (!isObject(envelope) || !isObject(envelope.result)) {
       throw new SagadError(`invalid JSON-RPC response from gateway: ${text}`);
