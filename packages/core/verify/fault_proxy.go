@@ -24,6 +24,9 @@ type faultProxy struct {
 	compsObserved      atomic.Int64
 	client             *http.Client
 
+	// probing is set by script mode while a probe uses the proxy: its requests
+	// are neither counted nor faulted.
+	probing atomic.Bool
 	// undoing is set by a chain, which knows when it rolls back. The single tool
 	// phases leave it nil and the proxy goes by the body.
 	undoing *atomic.Bool
@@ -98,7 +101,7 @@ func (fp *faultProxy) handle(w http.ResponseWriter, r *http.Request) {
 	outReq.Header.Del("Accept-Encoding") // the client below only unpacks gzip that it has asked for itself
 	outReq.Host = fp.target.Host
 
-	isMutating := r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete
+	isMutating := !fp.probing.Load() && (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete)
 	isComp := isMutating && fp.isUndo(body)
 	if isComp && fp.revokeUndoAuth.Load() {
 		fp.revocationsServed.Add(1)

@@ -3,6 +3,7 @@ package verify
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -81,6 +82,9 @@ func runScriptMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report,
 		}
 		defer p.close()
 		proxy = p
+		if opts.tape != nil {
+			opts.tape.attach(proxy)
+		}
 	}
 
 	execCmd := func(phase, rawCmd, callKey, actStdout string, extraEnv ...string) (string, error) {
@@ -91,8 +95,11 @@ func runScriptMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report,
 			"SAGAD_ACT_STDOUT="+actStdout,
 		)
 		env = append(env, extraEnv...)
-		// Probes keep talking to the upstream directly, so faults never hide state.
-		if proxy != nil && !strings.Contains(phase, "probe") {
+		// Probes keep talking to the upstream directly, so faults never hide
+		// state. With a cassette they go through the proxy too, unfaulted, or a
+		// replay would need the network.
+		if isProbe := strings.Contains(phase, "probe"); proxy != nil && (!isProbe || opts.tape != nil) {
+			proxy.probing.Store(isProbe)
 			proxy.undoing.Store(strings.Contains(phase, "undo"))
 			env = append(env, faultProxyEnv+"="+proxy.url())
 		}
@@ -143,7 +150,7 @@ func runScriptMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report,
 
 	// Phase 1: HAPPY_PATH_ROUNDTRIP (S0 -> act -> S1 != S0 -> undo -> S2 == S0 or compensated)
 	happyPathRan := appendPhaseIfSelected(report, pf, PhaseHappyPathRoundtrip, func() (PhaseStatus, string, string, string) {
-		key := newCallKey()
+		key := opts.newCallKey()
 		lastKey = key
 		s0, s0Val, err := probe("probe_s0", key)
 		if err != nil {
@@ -250,7 +257,7 @@ func runScriptMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report,
 			if opts.RepeatUndo == 1 {
 				return StatusSkip, "one undo requested, no retries", "", ""
 			}
-			key := newCallKey()
+			key := opts.newCallKey()
 			s0, s0Val, err := probe("idempotent_setup_s0", key)
 			if err != nil {
 				return StatusFail, fmt.Sprintf("baseline probe S0 failed: %v", err), "", ""
@@ -314,7 +321,7 @@ func runScriptMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report,
 
 	// Phase 3: CLIENT_RETRY_DEDUP (run act twice with identical SAGAD_CALL_KEY)
 	appendPhaseIfSelected(report, pf, PhaseClientRetryDedup, func() (PhaseStatus, string, string, string) {
-		key := newCallKey()
+		key := opts.newCallKey()
 		s0, s0Val, err := probe("dedup_probe_s0", key)
 		if err != nil {
 			return StatusFail, fmt.Sprintf("dedup baseline probe S0 failed: %v", err), "", ""
@@ -377,7 +384,7 @@ func runScriptMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report,
 		if !opts.Torture {
 			return StatusSkip, "enable --torture to run LATE_UNDO_REPLAY", "", ""
 		}
-		k1 := newCallKey()
+		k1 := opts.newCallKey()
 		s0, s0Val, err := probe("late_replay_s0", k1)
 		if err != nil {
 			return StatusFail, fmt.Sprintf("baseline probe failed: %v", err), "", ""
@@ -400,7 +407,7 @@ func runScriptMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report,
 			ensureLeftovers("LATE_UNDO_BASELINE_LEAK", diffs, nil, "Initial undo failed before testing late replay.")
 			return StatusFail, fmt.Sprintf("initial undo did not restore S0: diff=%s", diffStr), s0, s2
 		}
-		k2 := newCallKey()
+		k2 := opts.newCallKey()
 		replayEnv := []string{
 			"SAGAD_REPLAY_EXPIRED_KEY=1",
 			"SAGAD_ORIGINAL_CALL_KEY=" + k1,
@@ -446,7 +453,7 @@ func runScriptMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report,
 		var firstS1, lastS1 string
 
 		for _, tc := range cases {
-			k := newCallKey()
+			k := opts.newCallKey()
 			payloadBytes, _ := json.Marshal(map[string]any{
 				"amount": json.RawMessage(tc.amount),
 				"note":   tc.note,
@@ -526,7 +533,7 @@ func runScriptMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report,
 		}
 		executed := make([]chainRec, 0, chainLen)
 		for stepIdx, idx := range chainIndices {
-			k := newCallKey()
+			k := opts.newCallKey()
 			amtStr := strconv.Itoa(chainAmounts[idx])
 			payloadBytes, _ := json.Marshal(map[string]any{
 				"amount": json.RawMessage(amtStr),
@@ -570,8 +577,8 @@ func runScriptMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report,
 		if opts.ConcurrentActCmd == "" {
 			return StatusSkip, "no --concurrent-act command supplied", "", ""
 		}
-		keyA := newCallKey()
-		keyB := newCallKey()
+		keyA := opts.newCallKey()
+		keyB := opts.newCallKey()
 		s0, s0Val, err := probe("concurrent_s0", keyA)
 		if err != nil {
 			return StatusFail, fmt.Sprintf("baseline probe S0 failed: %v", err), "", ""
@@ -627,7 +634,7 @@ func runScriptMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report,
 
 	if proxy != nil {
 		appendPhaseIfSelected(report, pf, PhaseMidForwardTimeout, func() (PhaseStatus, string, string, string) {
-			k := newCallKey()
+			k := opts.newCallKey()
 			s0, s0Val, err := probe("timeout_probe_s0", k)
 			if err != nil {
 				return StatusFail, fmt.Sprintf("baseline probe failed: %v", err), "", ""
@@ -673,7 +680,7 @@ func runScriptMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report,
 		if !opts.Torture && proxy == nil {
 			return StatusSkip, "enable --torture to run MIDFLIGHT_PERMISSION_REVOKE", "", ""
 		}
-		k := newCallKey()
+		k := opts.newCallKey()
 		s0, s0Val, err := probe("revoke_s0", k)
 		if err != nil {
 			return StatusFail, fmt.Sprintf("baseline probe failed: %v", err), "", ""
@@ -944,8 +951,12 @@ func formatExactRat(r *big.Rat, samples ...any) string {
 	return formatted
 }
 
-func newCallKey() string {
+func (o Options) newCallKey() string {
 	var b [8]byte
-	_, _ = rand.Read(b[:])
+	if o.tape != nil {
+		binary.BigEndian.PutUint64(b[:], uint64(o.nextID()))
+	} else {
+		_, _ = rand.Read(b[:])
+	}
 	return "sagad_call_" + hex.EncodeToString(b[:])
 }
