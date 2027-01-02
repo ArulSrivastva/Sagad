@@ -78,8 +78,23 @@ func LoadSuite(path string) (*SuiteConfig, error) {
 	return &cfg, nil
 }
 
+// SuiteRunOptions configures optional runtime overrides when running a suite.
+type SuiteRunOptions struct {
+	FilterPhases []PhaseName
+	SkipPhases   []PhaseName
+}
+
 // RunSuite executes every entry in a SuiteConfig YAML file and returns the aggregated report.
 func RunSuite(ctx context.Context, suitePath string, baseDir string) (*SuiteReport, error) {
+	return RunSuiteWithOptions(ctx, suitePath, baseDir, SuiteRunOptions{})
+}
+
+// RunSuiteWithOptions executes every entry in a SuiteConfig YAML file with optional
+// phase filtering and returns the aggregated report.
+func RunSuiteWithOptions(ctx context.Context, suitePath string, baseDir string, runOpts SuiteRunOptions) (*SuiteReport, error) {
+	if _, err := NewPhaseFilter(runOpts.FilterPhases, runOpts.SkipPhases); err != nil {
+		return nil, err
+	}
 	cfg, err := LoadSuite(suitePath)
 	if err != nil {
 		return nil, err
@@ -132,6 +147,8 @@ func RunSuite(ctx context.Context, suitePath string, baseDir string) (*SuiteRepo
 			ActionTool:       entry.ActionTool,
 			UndoTool:         entry.UndoTool,
 			ProbeTool:        entry.ProbeTool,
+			FilterPhases:     runOpts.FilterPhases,
+			SkipPhases:       runOpts.SkipPhases,
 		}
 		driver := entry.Driver
 		repro := ""
