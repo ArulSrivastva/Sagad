@@ -60,6 +60,7 @@ func newVerifyCmd() *cobra.Command {
 		resetAfter       bool
 		maxFailRate      float64
 		envFile          string
+		concurrency      int
 		watchFiles       string
 		filterPhasesRaw  []string
 		skipPhasesRaw    []string
@@ -101,6 +102,12 @@ func newVerifyCmd() *cobra.Command {
 			if err := verify.ValidateMultiRunOptions(runs, maxFailRate); err != nil {
 				return err
 			}
+			if concurrency < 1 {
+				return fmt.Errorf("--concurrency must be >= 1, got %d", concurrency)
+			}
+			if concurrency > 1 && suitePath == "" {
+				return errors.New("--concurrency requires --suite")
+			}
 			filterPhases, err := verify.ParsePhaseFlags(filterPhasesRaw)
 			if err != nil {
 				return err
@@ -124,6 +131,7 @@ func newVerifyCmd() *cobra.Command {
 				sr, err := verify.RunSuiteWithOptions(cmd.Context(), suitePath, "", verify.SuiteRunOptions{
 					FilterPhases: filterPhases,
 					SkipPhases:   skipPhases,
+					Concurrency:  concurrency,
 				})
 				if err != nil {
 					return err
@@ -516,6 +524,7 @@ func newVerifyCmd() *cobra.Command {
 
 	cmd.Flags().StringVar(&manifestPath, "manifest", "", "Path to OCS v0.1 YAML manifest (manifest mode)")
 	cmd.Flags().StringVar(&suitePath, "suite", "", "Path to multi-API verification suite YAML file")
+	cmd.Flags().IntVar(&concurrency, "concurrency", 1, "Number of --suite targets to verify in parallel; targets sharing sandbox records can interfere")
 	cmd.Flags().StringVar(&chainPath, "chain", "", "Path to a multi-step chain YAML file: crash, lost answer, and drift between every two steps, then rollback")
 	cmd.Flags().StringVar(&reportOut, "report-out", "", "Optional path to write Markdown suite report")
 	cmd.Flags().BoolVar(&stamp, "stamp", false, "Stamp manifest annotations with verification-status=verified and SHA-256 on full pass")
