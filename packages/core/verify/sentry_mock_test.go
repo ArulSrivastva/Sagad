@@ -326,7 +326,7 @@ func TestSentryIssueStatusActAndRollback(t *testing.T) {
 			if status != tc.priorStatus {
 				t.Fatalf("issue status restored to %q, want %q", status, tc.priorStatus)
 			}
-			if details != nil && len(details) != 0 {
+			if len(details) != 0 {
 				t.Fatalf("unexpected statusDetails after rollback: %#v", details)
 			}
 			if !slices.Equal(calls, []string{"GET", "GET", "PUT", "GET", "PUT"}) {
