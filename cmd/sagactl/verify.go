@@ -51,6 +51,7 @@ func newVerifyCmd() *cobra.Command {
 		asJSON           bool
 		asMarkdown       bool
 		asJUnit          bool
+		dryRun           bool
 		quiet            bool
 		verbose          bool
 		runs             int
@@ -71,7 +72,7 @@ func newVerifyCmd() *cobra.Command {
 			if quiet && verbose {
 				return errors.New("--quiet and --verbose cannot be used together")
 			}
-			if watchFiles != "" {
+			if watchFiles != "" && !dryRun {
 				return runVerifyWatch(cmd, watchFiles)
 			}
 			if err := verify.ValidateMultiRunOptions(runs, maxFailRate); err != nil {
@@ -88,15 +89,21 @@ func newVerifyCmd() *cobra.Command {
 			if _, err := verify.NewPhaseFilter(filterPhases, skipPhases); err != nil {
 				return err
 			}
-			fileEnv, err := loadEnvFile(envFile)
-			if err != nil {
-				return err
+			var fileEnv []string
+			if !dryRun {
+				fileEnv, err = loadEnvFile(envFile)
+				if err != nil {
+					return err
+				}
 			}
 			if suitePath != "" && envFile != "" {
 				return errors.New("--env-file is not supported with --suite")
 			}
 
 			if suitePath != "" {
+				if dryRun {
+					return runVerifyDryRun(cmd, verify.PlanOptions{SuitePath: suitePath, Options: verify.Options{FilterPhases: filterPhases, SkipPhases: skipPhases}}, asJSON, quiet)
+				}
 				sr, err := verify.RunSuiteWithOptions(cmd.Context(), suitePath, "", verify.SuiteRunOptions{
 					FilterPhases: filterPhases,
 					SkipPhases:   skipPhases,
@@ -144,7 +151,7 @@ func newVerifyCmd() *cobra.Command {
 			}
 
 			inputMap := map[string]any{}
-			if inputPath != "" {
+			if inputPath != "" && !dryRun {
 				clean := filepath.Clean(inputPath)
 				root, err := os.OpenRoot(filepath.Dir(clean))
 				if err != nil {
@@ -240,6 +247,9 @@ func newVerifyCmd() *cobra.Command {
 				return errors.New("specify --probe/--act/--undo (script mode), --manifest <path.yaml>, --chain <path.yaml>, --mcp-url <url>, or --mcp-cmd <command>")
 			}
 
+			if dryRun {
+				return runVerifyDryRun(cmd, verify.PlanOptions{Options: opts, Runs: runs, ResetCmd: resetCmd, ResetAfter: resetAfter}, asJSON, quiet)
+			}
 			if runs > 1 {
 				mr, err := verify.RunMultiTrials(cmd.Context(), verify.MultiRunOptions{
 					Runs:        runs,
@@ -530,6 +540,7 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON report")
 	cmd.Flags().BoolVar(&asMarkdown, "markdown", false, "Emit GitHub PR comment / step summary markdown report")
 	cmd.Flags().BoolVar(&asJUnit, "junit", false, "Emit JUnit XML report for CI test tabs")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Print the redacted execution plan without running hooks, probes, subprocesses, network, DB, or writes")
 	cmd.Flags().BoolVar(&quiet, "quiet", false, "Print only a summary and errors for text output")
 	cmd.Flags().BoolVar(&verbose, "verbose", false, "Emit redacted JSON diagnostic events to stderr")
 	cmd.Flags().IntVar(&runs, "runs", 1, "Number of repeated verification trials to execute (>= 1)")
