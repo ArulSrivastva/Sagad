@@ -39,6 +39,9 @@ type Options struct {
 	CompensationRule string
 	// ChainPath is the chain YAML file of chain mode, which holds everything else.
 	ChainPath string
+	// ChainTrials, if above zero, replaces the fixed chain cases with that many
+	// randomized ones, seeded Seed, Seed+1 and so on.
+	ChainTrials int
 	// Standalone MCP tool-pair mode fields. Exactly one transport:
 	// MCPURL (Streamable HTTP) or MCPCmd (stdio, spawned locally).
 	MCPURL string

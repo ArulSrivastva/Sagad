@@ -64,6 +64,11 @@ func TestVerifyChainCommand(t *testing.T) {
 		{"with a suite", []string{"--chain", honest, "--suite", "x.yaml"}, 1, nil, "[chain suite] were all set"},
 		{"with a script", []string{"--chain", honest, "--probe", "x"}, 1, nil, "[chain probe] were all set"},
 		{"with an MCP server", []string{"--chain", honest, "--mcp-cmd", "x"}, 1, nil, "[chain mcp-cmd] were all set"},
+		{"trials", []string{"--chain", honest, "--trials", "3", "--seed", "7"}, 0, []string{"CHAIN_SEED_7_", "CHAIN_SEED_9_", "order "}, ""},
+		{"failing trial", []string{"--chain", broken, "--trials", "1", "--seed", "3", "--markdown"}, 2, []string{"reproduce with --trials 1 --seed 3"}, "1 phase(s) failed"},
+		{"seed without trials", []string{"--chain", honest, "--seed", "7"}, 1, nil, "--seed with --chain requires --trials"},
+		{"trials without chain", []string{"--manifest", "x.yaml", "--trials", "2"}, 1, nil, "--trials requires --chain"},
+		{"no trials", []string{"--chain", honest, "--trials", "0"}, 1, nil, "--trials must be >= 1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
