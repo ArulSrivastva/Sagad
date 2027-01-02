@@ -71,6 +71,11 @@ type Options struct {
 	RecordCassette string
 	ReplayCassette string
 
+	// FilterPhases restricts execution to only the listed canonical fault phases.
+	FilterPhases []PhaseName
+	// SkipPhases excludes the listed canonical fault phases from execution.
+	SkipPhases []PhaseName
+
 	tape *cassette
 }
 
@@ -85,6 +90,10 @@ func (o Options) nextID() int64 {
 
 // Run executes the deterministic fault matrix and returns a Report.
 func Run(ctx context.Context, opts Options) (*Report, error) {
+	pf, err := NewPhaseFilter(opts.FilterPhases, opts.SkipPhases)
+	if err != nil {
+		return nil, err
+	}
 	if opts.Input == nil {
 		opts.Input = map[string]any{}
 	}
@@ -101,12 +110,12 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		}
 	}
 	if opts.RecordCassette != "" || opts.ReplayCassette != "" {
-		return runWithCassette(ctx, opts)
+		return runWithCassette(ctx, opts, pf)
 	}
-	return runMode(ctx, opts)
+	return runMode(ctx, opts, pf)
 }
 
-func runWithCassette(ctx context.Context, opts Options) (*Report, error) {
+func runWithCassette(ctx context.Context, opts Options, pf *PhaseFilter) (*Report, error) {
 	if opts.Mode != ModeManifest && opts.Mode != ModeScript {
 		return nil, fmt.Errorf("verify: record/replay supports manifest and script mode, not %s mode", opts.Mode)
 	}
@@ -127,7 +136,7 @@ func runWithCassette(ctx context.Context, opts Options) (*Report, error) {
 	} else if opts.Mode == ModeManifest && opts.TargetURL == "" {
 		return nil, errors.New("verify: --record in manifest mode requires --target-url")
 	}
-	report, err := runMode(ctx, opts)
+	report, err := runMode(ctx, opts, pf)
 	if err != nil {
 		// A replay mismatch is usually why the run failed, so it goes first.
 		if c.replay && c.err != nil {
@@ -141,24 +150,41 @@ func runWithCassette(ctx context.Context, opts Options) (*Report, error) {
 	return report, nil
 }
 
-func runMode(ctx context.Context, opts Options) (*Report, error) {
+func runMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report, error) {
 	switch opts.Mode {
 	case ModeScript:
-		return runScriptMode(ctx, opts)
+		return runScriptMode(ctx, opts, pf)
 	case ModeMCP:
-		return runMCPMode(ctx, opts)
+		return runMCPMode(ctx, opts, pf)
 	case ModeManifest:
-		return runManifestMode(ctx, opts)
+		return runManifestMode(ctx, opts, pf)
 	case ModeChain:
+		if pf.Active() {
+			return nil, errors.New("verify: --filter-phase and --skip-phase are not supported in chain mode")
+		}
 		return runChainMode(ctx, opts)
 	default:
 		return nil, fmt.Errorf("verify: unsupported mode %q", opts.Mode)
 	}
 }
 
-func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
+func runManifestMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report, error) {
 	if opts.ManifestPath == "" {
 		return nil, errors.New("verify: --manifest is required in manifest mode")
+	}
+	manifestCandidates := []PhaseName{
+		PhaseHappyPathRoundtrip,
+		PhaseClientRetryDedup,
+		PhaseMidForwardTimeout,
+		PhaseConcurrentDriftCAS,
+		PhaseMidCompensateRecovery,
+		PhaseGuardOrGateBoundary,
+	}
+	if opts.Torture {
+		manifestCandidates = append(manifestCandidates, PhaseMidflightPermissionRevoke)
+	}
+	if !pf.hasAny(manifestCandidates) {
+		return nil, fmt.Errorf("verify: phase filter selected no runnable phases for %s mode", ModeManifest)
 	}
 	m, errs := ocs.ValidateFile(opts.ManifestPath)
 	if len(errs) > 0 {
@@ -262,7 +288,7 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 	if compRule == "" {
 		compRule = strings.TrimSpace(testManifest.Spec.CompensationAssert)
 	}
-	report.Phases = append(report.Phases, runTimedPhase(PhaseHappyPathRoundtrip, func() (PhaseStatus, string, string, string) {
+	appendPhaseIfSelected(report, pf, PhaseHappyPathRoundtrip, func() (PhaseStatus, string, string, string) {
 		if testManifest.Spec.Reversibility == ocs.ReversibilityIrreversible {
 			return StatusSkip, "irreversible tool requires human gate (covered by GUARD_OR_GATE_BOUNDARY)", "", ""
 		}
@@ -325,7 +351,7 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusFail, fmt.Sprintf("target state NOT restored after undo (silent leak): S0=%s S1=%s S2=%s", s0, s1, s2), s0, s2
 		}
 		return StatusPass, fmt.Sprintf("verified S0=%s -> S1=%s -> S2=%s (COMPENSATED)", s0, s1, s2), s0, s2
-	}))
+	})
 	if n := len(report.Phases); n > 0 && report.Phases[n-1].Phase == PhaseHappyPathRoundtrip {
 		p := &report.Phases[n-1]
 		switch {
@@ -341,7 +367,7 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 	}
 
 	// Phase 2: CLIENT_RETRY_DEDUP (send duplicate call with identical key + verify target applied once)
-	report.Phases = append(report.Phases, runTimedPhase(PhaseClientRetryDedup, func() (PhaseStatus, string, string, string) {
+	appendPhaseIfSelected(report, pf, PhaseClientRetryDedup, func() (PhaseStatus, string, string, string) {
 		if testManifest.Spec.Reversibility == ocs.ReversibilityIrreversible {
 			return StatusSkip, "irreversible tool gated", "", ""
 		}
@@ -435,10 +461,10 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			}
 		}
 		return StatusPass, fmt.Sprintf("retry deduped (step_seq=%d, S1==S1_retry=%s, restored S2=%s)", r1.StepSeq, s1, s2), s0, s2
-	}))
+	})
 
 	// Phase 3: MID_FORWARD_TIMEOUT_UNKNOWN
-	report.Phases = append(report.Phases, runTimedPhase(PhaseMidForwardTimeout, func() (PhaseStatus, string, string, string) {
+	appendPhaseIfSelected(report, pf, PhaseMidForwardTimeout, func() (PhaseStatus, string, string, string) {
 		if proxy == nil || testManifest.Spec.Reversibility == ocs.ReversibilityIrreversible {
 			return StatusSkip, "requires HTTP target URL fault proxy and reversible tool", "", ""
 		}
@@ -496,10 +522,10 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusPass, fmt.Sprintf("dropped response entered UNKNOWN and failed safe (%s, dlq=%d, S2=%s)", rb.Status, rb.DlqCount, s2), s0, s2
 		}
 		return StatusFail, fmt.Sprintf("timeout-after-write left unsafe state: S0=%s S2=%s (status=%s, dlq=%d)", s0, s2, rb.Status, rb.DlqCount), s0, s2
-	}))
+	})
 
 	// Phase 4: CONCURRENT_DRIFT_CAS
-	report.Phases = append(report.Phases, runTimedPhase(PhaseConcurrentDriftCAS, func() (PhaseStatus, string, string, string) {
+	appendPhaseIfSelected(report, pf, PhaseConcurrentDriftCAS, func() (PhaseStatus, string, string, string) {
 		if testManifest.Spec.Reversibility == ocs.ReversibilityIrreversible {
 			return StatusSkip, "irreversible tool gated", "", ""
 		}
@@ -526,10 +552,10 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusFail, fmt.Sprintf("expected PARTIALLY_COMPENSATED with dlq>=1, got %s (dlq=%d)", rb.Status, rb.DlqCount), "", ""
 		}
 		return StatusPass, fmt.Sprintf("drift detected and routed to DLQ (dlq_count=%d)", rb.DlqCount), "", ""
-	}))
+	})
 
 	// Phase 5: MID_COMPENSATE_CRASH_RECOVERY
-	report.Phases = append(report.Phases, runTimedPhase(PhaseMidCompensateRecovery, func() (PhaseStatus, string, string, string) {
+	appendPhaseIfSelected(report, pf, PhaseMidCompensateRecovery, func() (PhaseStatus, string, string, string) {
 		if proxy == nil || testManifest.Spec.Reversibility == ocs.ReversibilityIrreversible {
 			return StatusSkip, "requires HTTP target URL fault proxy and reversible tool", "", ""
 		}
@@ -609,10 +635,10 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusFail, fmt.Sprintf("target state NOT restored after compensation crash recovery: S0=%s S1=%s S2=%s", s0, s1, s2), s0, s2
 		}
 		return StatusPass, fmt.Sprintf("compensation crash recovered safely S0=%s -> S1=%s -> S2=%s (status=%s, dlq=%d)", s0, s1, s2, rb.Status, rb.DlqCount), s0, s2
-	}))
+	})
 
 	// Phase 6: GUARD_OR_GATE_BOUNDARY
-	report.Phases = append(report.Phases, runTimedPhase(PhaseGuardOrGateBoundary, func() (PhaseStatus, string, string, string) {
+	appendPhaseIfSelected(report, pf, PhaseGuardOrGateBoundary, func() (PhaseStatus, string, string, string) {
 		switch {
 		case testManifest.Spec.Reversibility == ocs.ReversibilityIrreversible:
 			runID := fmt.Sprintf("verify_gate_%d", opts.nextID())
@@ -699,10 +725,10 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		default:
 			return StatusSkip, "no guard or gate configured on manifest", "", ""
 		}
-	}))
+	})
 
 	if opts.Torture && proxy != nil && testManifest.Spec.Reversibility != ocs.ReversibilityIrreversible {
-		report.Phases = append(report.Phases, runTimedPhase(PhaseMidflightPermissionRevoke, func() (PhaseStatus, string, string, string) {
+		appendPhaseIfSelected(report, pf, PhaseMidflightPermissionRevoke, func() (PhaseStatus, string, string, string) {
 			runID := fmt.Sprintf("verify_revoke_%d", opts.nextID())
 			if _, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
 				RunID:    runID,
@@ -726,9 +752,12 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			}
 			report.Leftovers = rb.Leftovers
 			return StatusPass, fmt.Sprintf("revoked undo auth failed closed to DLQ (reason=%s, dlq=%d)", rb.Leftovers.ReasonCode, rb.DlqCount), "", ""
-		}))
+		})
 	}
 
+	if pf.Active() && len(report.Phases) == 0 {
+		return nil, fmt.Errorf("verify: phase filter selected no runnable phases for %s mode", ModeManifest)
+	}
 	report.finalize()
 	return report, nil
 }
@@ -777,13 +806,24 @@ func probeTarget(ctx context.Context, r *runner.Runner, m *ocs.Manifest, input m
 	return string(raw), nil
 }
 
-func runMCPMode(ctx context.Context, opts Options) (*Report, error) {
+func runMCPMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Report, error) {
 	if (opts.MCPURL == "") == (opts.MCPCmd == "") || opts.ActionTool == "" || opts.UndoTool == "" {
 		return nil, errors.New("verify: exactly one of --mcp-url or --mcp-cmd, plus --action-tool and --undo-tool, are required in mcp mode")
 	}
+	mcpCandidates := []PhaseName{
+		PhaseHappyPathRoundtrip,
+		PhaseClientRetryDedup,
+		PhaseMidForwardTimeout,
+		PhaseConcurrentDriftCAS,
+		PhaseMidCompensateRecovery,
+		PhaseGuardOrGateBoundary,
+	}
+	if !pf.hasAny(mcpCandidates) {
+		return nil, fmt.Errorf("verify: phase filter selected no runnable phases for %s mode", ModeMCP)
+	}
 	report := &Report{ToolName: opts.ActionTool, Mode: ModeMCP}
 	if opts.MCPCmd != "" {
-		return runMCPStdioMode(ctx, opts, report)
+		return runMCPStdioMode(ctx, opts, pf, report)
 	}
 	client := &http.Client{Timeout: 10 * time.Second}
 	sessionID, protocolVer, _ := runner.DoMCPStreamableHandshake(ctx, client, opts.MCPURL, nil, "sagactl-verify")
@@ -858,15 +898,15 @@ func runMCPMode(ctx context.Context, opts Options) (*Report, error) {
 		return map[string]any{}, nil
 	}
 
-	appendMCPToolPairPhases(report, opts, callTool)
+	appendMCPToolPairPhases(report, opts, pf, callTool)
 	report.finalize()
 	return report, nil
 }
 
 // appendMCPToolPairPhases runs the standalone MCP tool-pair phases over
 // either transport (Streamable HTTP or stdio) via callTool.
-func appendMCPToolPairPhases(report *Report, opts Options, callTool func(name string, args map[string]any) (map[string]any, error)) {
-	report.Phases = append(report.Phases, runTimedPhase(PhaseHappyPathRoundtrip, func() (PhaseStatus, string, string, string) {
+func appendMCPToolPairPhases(report *Report, opts Options, pf *PhaseFilter, callTool func(name string, args map[string]any) (map[string]any, error)) {
+	appendPhaseIfSelected(report, pf, PhaseHappyPathRoundtrip, func() (PhaseStatus, string, string, string) {
 		if opts.ProbeTool == "" {
 			return StatusUnverified, "no --probe-tool configured; cannot verify target state restoration", "", ""
 		}
@@ -903,7 +943,7 @@ func appendMCPToolPairPhases(report *Report, opts Options, callTool func(name st
 			return StatusFail, fmt.Sprintf("state mismatch after undo: S0=%s S1=%s S2=%s", beforeJSON, s1JSON, afterJSON), beforeJSON, afterJSON
 		}
 		return StatusPass, fmt.Sprintf("MCP verified S0=%s -> S1=%s -> S2=%s", beforeJSON, s1JSON, afterJSON), beforeJSON, afterJSON
-	}))
+	})
 
 	for _, skipped := range []PhaseName{
 		PhaseClientRetryDedup,
@@ -912,6 +952,9 @@ func appendMCPToolPairPhases(report *Report, opts Options, callTool func(name st
 		PhaseMidCompensateRecovery,
 		PhaseGuardOrGateBoundary,
 	} {
+		if !pf.ShouldRun(skipped) {
+			continue
+		}
 		report.Phases = append(report.Phases, PhaseResult{
 			Phase:  skipped,
 			Status: StatusSkip,
@@ -924,7 +967,7 @@ func appendMCPToolPairPhases(report *Report, opts Options, callTool func(name st
 // the same tool-pair phases as Streamable HTTP mode. The process tree
 // is killed on timeout/cancellation and when verification finishes;
 // host secrets are not passed unless explicitly allowed.
-func runMCPStdioMode(ctx context.Context, opts Options, report *Report) (*Report, error) {
+func runMCPStdioMode(ctx context.Context, opts Options, pf *PhaseFilter, report *Report) (*Report, error) {
 	argv, err := runner.SplitCommandLine(opts.MCPCmd)
 	if err != nil {
 		return nil, fmt.Errorf("verify: --mcp-cmd: %w", err)
@@ -956,7 +999,7 @@ func runMCPStdioMode(ctx context.Context, opts Options, report *Report) (*Report
 		}
 		return result, nil
 	}
-	appendMCPToolPairPhases(report, opts, callTool)
+	appendMCPToolPairPhases(report, opts, pf, callTool)
 	report.finalize()
 	return report, nil
 }
