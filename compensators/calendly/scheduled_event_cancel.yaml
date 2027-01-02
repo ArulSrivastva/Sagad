@@ -1,0 +1,64 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: calendly.scheduled_events.cancel
+  version: 0.1.0
+  description: Cancels a Calendly scheduled event after human approval. Cancellation cannot be undone.
+  owner: scheduling-platform
+spec:
+  reversibility: irreversible
+  driver: http
+  credentialRef: secret://calendly/personal_access_token
+  gatePolicy:
+    requireApproval: true
+    timeout: 15m
+    onTimeout: reject
+  retryPolicy:
+    maxAttempts: 1
+  inputSchema:
+    type: object
+    required: [uuid]
+    additionalProperties: false
+    properties:
+      uuid:
+        type: string
+        pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+      reason:
+        type: string
+        maxLength: 10000
+  preflight:
+    timeoutMs: 5000
+    method: GET
+    url: "https://api.calendly.com/scheduled_events/{{ .input.uuid }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      event_uri: "$.resource.uri"
+      status: "$.resource.status"
+      updated_at: "$.resource.updated_at"
+  forward:
+    timeoutMs: 10000
+    method: POST
+    url: "https://api.calendly.com/scheduled_events/{{ .input.uuid }}/cancellation"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+      Content-Type: "application/json"
+    definiteRejectionStatuses: [400, 401, 404, 405]
+    bodyTemplate: '{{ if .input.reason }}{"reason":{{ json .input.reason }}}{{ else }}{}{{ end }}'
+    extract:
+      reason: "$.resource.reason"
+      created_at: "$.resource.created_at"
+  irreversible_side_effects:
+    - kind: scheduled_event_cancellation
+      description: The Calendly scheduled event is canceled and cannot be reopened by Sagad.
+      suggested_remediation: Review the cancellation in Calendly and create a replacement event manually if needed.
+  audit:
+    redactFields: ["$.headers.Authorization"]
+    retentionClass: standard
+  shadow:
+    resourceKey: "calendly_scheduled_event:{{ .input.uuid }}"
+    field: "canceled"
+    initialValue: false
+    forwardValue: true
