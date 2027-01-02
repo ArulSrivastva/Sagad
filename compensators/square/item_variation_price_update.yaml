@@ -1,0 +1,93 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: square.item_variations.update_price
+  version: 0.1.0
+  description: Updates the price of a Square catalog item variation and restores the prior object on rollback.
+  owner: community-connectors
+spec:
+  reversibility: reversible
+  driver: http
+  credentialRef: secret://square/access_token
+  retryPolicy:
+    maxAttempts: 3
+    baseBackoffMs: 250
+    maxBackoffMs: 2000
+    retryableStatusCodes: [408, 429, 500, 502, 503, 504]
+  inputSchema:
+    type: object
+    required: [variation_id, amount]
+    additionalProperties: false
+    properties:
+      variation_id:
+        type: string
+        pattern: "^[A-Za-z0-9_-]{1,192}$"
+      amount:
+        type: integer
+        minimum: 0
+        description: New price in the smallest unit of the variation's existing currency (cents for USD).
+  # Square has no sparse updates: any field omitted from an upsert is cleared.
+  # Snapshot the whole object so forward and compensate can both send it back.
+  preflight:
+    timeoutMs: 5000
+    method: GET
+    url: "https://connect.squareup.com/v2/catalog/object/{{ .input.variation_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+      Square-Version: "2026-12-16"
+    extract:
+      object: "$.object"
+      version: "$.object.version"
+      prior_amount: "$.object.item_variation_data.price_money.amount"
+      prior_currency: "$.object.item_variation_data.price_money.currency"
+  forward:
+    timeoutMs: 10000
+    method: POST
+    url: "https://connect.squareup.com/v2/catalog/object"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+      Accept: "application/json"
+      Square-Version: "2026-12-16"
+    # Copy every snapshotted field and replace only price_money.amount. The
+    # snapshotted version goes along, so Square rejects a concurrent edit.
+    # Without a restorable price and version, the deliberately absent
+    # unrestorable_price field fails rendering before any request is sent.
+    bodyTemplate: >-
+      {{ if ne (json .preflight.prior_amount) "null" }}{{ else }}{{ .preflight.unrestorable_price }}{{ end }}
+      {{ if urlquery .preflight.prior_currency }}{{ else }}{{ .preflight.unrestorable_price }}{{ end }}
+      {{ if .preflight.version }}{{ else }}{{ .preflight.unrestorable_price }}{{ end }}
+      {"idempotency_key":{{ json .tx.forward_idempotency_key }},"object":{
+      {{ range $k, $v := .preflight.object }}{{ if ne $k "item_variation_data" }}{{ json $k }}:{{ json $v }},{{ end }}{{ end }}
+      "item_variation_data":{
+      {{ range $k, $v := .preflight.object.item_variation_data }}{{ if ne $k "price_money" }}{{ json $k }}:{{ json $v }},{{ end }}{{ end }}
+      "price_money":{"amount":{{ json .input.amount }},"currency":{{ json .preflight.prior_currency }}}}}}
+    extract:
+      version: "$.catalog_object.version"
+      amount: "$.catalog_object.item_variation_data.price_money.amount"
+  compensate:
+    timeoutMs: 10000
+    method: POST
+    url: "https://connect.squareup.com/v2/catalog/object"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+      Accept: "application/json"
+      Square-Version: "2026-12-16"
+    # Restore the full snapshot under the version forward created. Square
+    # rejects it if anything changed after the drift check.
+    bodyTemplate: >-
+      {"idempotency_key":{{ json .tx.compensate_idempotency_key }},"object":{
+      {{ range $k, $v := .preflight.object }}{{ if ne $k "version" }}{{ json $k }}:{{ json $v }},{{ end }}{{ end }}
+      "version":{{ json .forward.version }}}}
+    extract:
+      restored_version: "$.catalog_object.version"
+      restored_amount: "$.catalog_object.item_variation_data.price_money.amount"
+  # Square increments version on every write, so this catches edits to any field.
+  driftCheck:
+    mode: strict_cas
+    expression: "current.version == forward.version"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"
