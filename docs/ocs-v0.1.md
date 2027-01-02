@@ -54,7 +54,7 @@ In addition to Draft 2020-12 schema validation and `KnownFields(true)` strict YA
 5. `SECRET_REDACTION_REQUIRED`: Requires `$.headers.<HeaderName>` in `spec.audit.redactFields` whenever a header references `.secret.`.
 6. `READ_ONLY_MUTATION_FIELDS`: Rejects `compensate` or `recallWindow` on `read_only` manifests.
 7. `RETRY_BACKOFF_INVERSION`: Requires `maxBackoffMs >= baseBackoffMs`.
-8. `DRIFT_CHECK_INCOMPLETE`: Requires `driftCheck.expression` for `http` or a `WHERE` clause in `compensate.sql` for `postgres` when `driftCheck.mode == "strict_cas"`.
+8. `DRIFT_CHECK_INCOMPLETE`: Requires `driftCheck.expression` for `http` or a `WHERE` clause in `compensate.sql` for `postgres` when `driftCheck.mode == "strict_cas"`. The expression compares `current.`, `preflight.`, `forward.`, and `input.` fields; use `input.` when the write returns no body.
 
 ## MCP driver transports (`driver: mcp`)
 

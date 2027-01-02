@@ -15,7 +15,15 @@ from .errors import (
     SagadError,
 )
 from .redact import MARKER, scrub_any, scrub_text
-from .undoable import AsyncUndoContext, LeftoversReport, SagaRollbackError, UndoContext, undoable
+from .undoable import (
+    AsyncUndoContext,
+    LeftoversReport,
+    RevertRetryPolicy,
+    SagaRollbackError,
+    UndoContext,
+    run_async_revert_with_retry,
+    undoable,
+)
 
 __version__ = "0.3.2"
 
@@ -39,6 +47,8 @@ __all__ = [
     "undoable",
     "UndoContext",
     "AsyncUndoContext",
+    "RevertRetryPolicy",
+    "run_async_revert_with_retry",
     "SagaRollbackError",
     "LeftoversReport",
     "MARKER",

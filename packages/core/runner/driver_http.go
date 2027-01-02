@@ -148,7 +148,7 @@ func (d *HTTPDriver) ExecuteCompensate(ctx context.Context, req ExecRequest) (*E
 		}
 	}
 	if g := req.Manifest.Spec.ReversibilityGuard; g != nil {
-		ok, err := EvalConditionExpression(g.Condition, curr.Extracted, req.Context.Preflight, req.Context.Forward)
+		ok, err := EvalConditionExpression(g.Condition, curr.Extracted, req.Context.Preflight, req.Context.Forward, req.Context.Input)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrGuardViolation, err)
 		}
@@ -167,7 +167,7 @@ func (d *HTTPDriver) ExecuteCompensate(ctx context.Context, req ExecRequest) (*E
 		return d.do(ctx, req.Manifest, req.Operation, req.Context)
 	}
 	if req.Manifest.Spec.DriftCheck != nil && req.Manifest.Spec.DriftCheck.Mode == "strict_cas" {
-		ok, err := EvalConditionExpression(req.Manifest.Spec.DriftCheck.Expression, curr.Extracted, req.Context.Preflight, req.Context.Forward)
+		ok, err := EvalConditionExpression(req.Manifest.Spec.DriftCheck.Expression, curr.Extracted, req.Context.Preflight, req.Context.Forward, req.Context.Input)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrDriftDetected, err)
 		}
@@ -464,8 +464,8 @@ func isRetryableHTTPStatus(m *ocs.Manifest, code int) bool {
 }
 
 // EvalConditionExpression checks equality, inequality or a single ID addition
-// without arbitrary eval. Field lookups resolve against current preflight, forward, or literal booleans/strings.
-func EvalConditionExpression(expr string, current, preflight, forward map[string]any) (bool, error) {
+// without arbitrary eval. Field lookups resolve against current preflight, forward, input, or literal booleans/strings.
+func EvalConditionExpression(expr string, current, preflight, forward, input map[string]any) (bool, error) {
 	trimmed := strings.TrimSpace(expr)
 	if trimmed == "" {
 		return true, nil
@@ -490,7 +490,7 @@ func EvalConditionExpression(expr string, current, preflight, forward map[string
 	default:
 		return false, fmt.Errorf("unsupported condition expression %q (expected == or !=)", expr)
 	}
-	lhs, err := resolveDriftOperand(strings.TrimSpace(parts[0]), current, preflight, forward)
+	lhs, err := resolveDriftOperand(strings.TrimSpace(parts[0]), current, preflight, forward, input)
 	if err != nil {
 		if op == "!=" && strings.TrimSpace(parts[1]) == "true" {
 			// Absent boolean flag on a "!= true" guard means the condition is not violated.
@@ -498,7 +498,7 @@ func EvalConditionExpression(expr string, current, preflight, forward map[string
 		}
 		return false, err
 	}
-	rhs, err := resolveDriftOperand(strings.TrimSpace(parts[1]), current, preflight, forward)
+	rhs, err := resolveDriftOperand(strings.TrimSpace(parts[1]), current, preflight, forward, input)
 	if err != nil {
 		return false, err
 	}
@@ -511,7 +511,7 @@ func EvalConditionExpression(expr string, current, preflight, forward map[string
 	return !equal, nil
 }
 
-func resolveDriftOperand(token string, current, preflight, forward map[string]any) (any, error) {
+func resolveDriftOperand(token string, current, preflight, forward, input map[string]any) (any, error) {
 	switch token {
 	case "true":
 		return true, nil
@@ -530,6 +530,8 @@ func resolveDriftOperand(token string, current, preflight, forward map[string]an
 		return ExtractDotPath(forward, token[len("forward."):])
 	case strings.HasPrefix(token, "preflight."):
 		return ExtractDotPath(preflight, token[len("preflight."):])
+	case strings.HasPrefix(token, "input."):
+		return ExtractDotPath(input, token[len("input."):])
 	default:
 		if v, err := ExtractDotPath(current, token); err == nil {
 			return v, nil

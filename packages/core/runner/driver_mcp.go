@@ -123,7 +123,7 @@ func (d *MCPDriver) ExecuteCompensate(ctx context.Context, req ExecRequest) (*Ex
 		}
 	}
 	if g := req.Manifest.Spec.ReversibilityGuard; g != nil {
-		ok, err := EvalConditionExpression(g.Condition, curr.Extracted, req.Context.Preflight, req.Context.Forward)
+		ok, err := EvalConditionExpression(g.Condition, curr.Extracted, req.Context.Preflight, req.Context.Forward, req.Context.Input)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrGuardViolation, err)
 		}
@@ -136,7 +136,7 @@ func (d *MCPDriver) ExecuteCompensate(ctx context.Context, req ExecRequest) (*Ex
 		}
 	}
 	if req.Manifest.Spec.DriftCheck != nil && req.Manifest.Spec.DriftCheck.Mode == "strict_cas" {
-		ok, err := EvalConditionExpression(req.Manifest.Spec.DriftCheck.Expression, curr.Extracted, req.Context.Preflight, req.Context.Forward)
+		ok, err := EvalConditionExpression(req.Manifest.Spec.DriftCheck.Expression, curr.Extracted, req.Context.Preflight, req.Context.Forward, req.Context.Input)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrDriftDetected, err)
 		}

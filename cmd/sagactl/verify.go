@@ -58,12 +58,16 @@ func newVerifyCmd() *cobra.Command {
 		maxFailRate      float64
 		envFile          string
 		concurrency      int
+		watchFiles       string
 	)
 
 	cmd := &cobra.Command{
 		Use:   "verify",
 		Short: "Run the deterministic 6-phase fault-injection contract verifier",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if watchFiles != "" {
+				return runVerifyWatch(cmd, watchFiles)
+			}
 			if err := verify.ValidateMultiRunOptions(runs, maxFailRate); err != nil {
 				return err
 			}
@@ -483,6 +487,7 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().DurationVar(&cmdTimeout, "timeout", 30*time.Second, "Per-command execution timeout (script mode)")
 	cmd.Flags().StringVar(&faultUpstream, "fault-proxy-upstream", "", "Upstream base URL to front with a fault proxy exported as SAGAD_FAULT_PROXY_URL (script mode)")
 	cmd.Flags().StringVar(&envFile, "env-file", "", "Path to KEY=VALUE env file for script-mode subprocesses (blank lines and # comments ignored; variables already set in the environment take precedence; values are never printed)")
+	cmd.Flags().StringVar(&watchFiles, "watch-files", "", "Glob pattern to poll for changes; re-runs verification (debounced) when matching files change, until Ctrl+C")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON report")
 	cmd.Flags().BoolVar(&asMarkdown, "markdown", false, "Emit GitHub PR comment / step summary markdown report")
 	cmd.Flags().BoolVar(&asJUnit, "junit", false, "Emit JUnit XML report for CI test tabs")

@@ -103,9 +103,90 @@ class _RecordedStep:
     error_text: str = ""
 
 
+@dataclass(frozen=True)
+class RevertRetryPolicy:
+    """Bounded exponential backoff and per-attempt timeout policy for async revert callbacks."""
+
+    max_attempts: int = 1
+    base_delay_s: float = 0.05
+    max_delay_s: float = 2.0
+    backoff_factor: float = 2.0
+    attempt_timeout_s: float | None = None
+    retry_on: tuple[type[BaseException], ...] = (
+        TimeoutError,
+        ConnectionError,
+        OSError,
+        asyncio.TimeoutError,
+    )
+    should_retry: Callable[[BaseException], bool] | None = None
+
+    def __post_init__(self) -> None:
+        if self.max_attempts < 1:
+            raise ValueError("max_attempts must be >= 1")
+        if self.base_delay_s < 0:
+            raise ValueError("base_delay_s must be >= 0")
+        if self.max_delay_s < 0:
+            raise ValueError("max_delay_s must be >= 0")
+        if self.backoff_factor < 1.0:
+            raise ValueError("backoff_factor must be >= 1.0")
+        if self.attempt_timeout_s is not None and self.attempt_timeout_s <= 0:
+            raise ValueError("attempt_timeout_s must be > 0 when set")
+
+    def delay_for_attempt(self, attempt: int) -> float:
+        """Compute bounded backoff delay (in seconds) after a failed 1-indexed attempt."""
+        if attempt < 1 or self.base_delay_s == 0 or self.max_delay_s == 0:
+            return 0.0
+        raw = self.base_delay_s * (self.backoff_factor ** (attempt - 1))
+        return min(self.max_delay_s, raw)
+
+    def is_retryable(self, exc: BaseException) -> bool:
+        """Return True iff exc is a transient Exception eligible for retry (never CancelledError)."""
+        if isinstance(exc, asyncio.CancelledError) or not isinstance(exc, Exception):
+            return False
+        if self.should_retry is not None:
+            return bool(self.should_retry(exc))
+        return isinstance(exc, self.retry_on)
+
+
+async def run_async_revert_with_retry(
+    fn: Callable[[], Any],
+    policy: RevertRetryPolicy | None = None,
+    *,
+    sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+) -> tuple[Any, int]:
+    """Execute a sync or async revert callable with bounded retry/backoff and optional timeout.
+
+    Returns ``(result, attempts_used)``. ``asyncio.CancelledError`` is never caught or retried.
+    """
+    eff = policy or RevertRetryPolicy()
+    for attempt in range(1, eff.max_attempts + 1):
+        try:
+            res = fn()
+            if inspect.isawaitable(res):
+                if eff.attempt_timeout_s is not None:
+                    res = await asyncio.wait_for(res, timeout=eff.attempt_timeout_s)
+                else:
+                    res = await res
+            return res, attempt
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:  # noqa: BLE001
+            if attempt >= eff.max_attempts or not eff.is_retryable(exc):
+                raise
+            delay = eff.delay_for_attempt(attempt)
+            if delay > 0:
+                await sleep_fn(delay)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 class _UndoStack:
-    def __init__(self, name: str = "UndoContext") -> None:
+    def __init__(
+        self,
+        name: str = "UndoContext",
+        retry_policy: RevertRetryPolicy | None = None,
+    ) -> None:
         self.name = name
+        self.retry_policy = retry_policy
         self.steps: list[_RecordedStep] = []
         self.dedup_cache: dict[tuple[str, str], Any] = {}
         self.rolled_back = False
@@ -382,7 +463,13 @@ async def _rollback_async_stack(stack: _UndoStack, cause: BaseException | None =
                 pre_state=step.pre_state,
                 include_result=True,
             )
-            await _maybe_await(step.revert_fn(*r_args, **r_kwargs))
+            if stack.retry_policy is not None:
+                await run_async_revert_with_retry(
+                    lambda: step.revert_fn(*r_args, **r_kwargs),
+                    stack.retry_policy,
+                )
+            else:
+                await _maybe_await(step.revert_fn(*r_args, **r_kwargs))
             if step.probe_fn is not None:
                 p_args, p_kwargs = _prepare_callback_call(
                     step.probe_fn, step.fn_sig, step.args, step.kwargs, include_result=False
@@ -402,6 +489,8 @@ async def _rollback_async_stack(stack: _UndoStack, cause: BaseException | None =
             if uncertain:
                 step.status = "REVERTED_AFTER_ERROR"
             undone.append(step.step_name)
+        except asyncio.CancelledError:
+            raise
         except BaseException as revert_exc:  # noqa: BLE001 - continue unwinding earlier steps
             failed_undos.append(f"{step.step_name}: {revert_exc}")
             if step.on_leftover:
@@ -453,8 +542,12 @@ class UndoContext:
 class AsyncUndoContext:
     """Async context manager isolating undo callbacks per asyncio Task via contextvars."""
 
-    def __init__(self, name: str = "AsyncUndoContext") -> None:
-        self._stack = _UndoStack(name=name)
+    def __init__(
+        self,
+        name: str = "AsyncUndoContext",
+        retry_policy: RevertRetryPolicy | None = None,
+    ) -> None:
+        self._stack = _UndoStack(name=name, retry_policy=retry_policy)
         self._token: contextvars.Token[_UndoStack | None] | None = None
 
     async def __aenter__(self) -> AsyncUndoContext:
