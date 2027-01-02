@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/ArulSrivastva/Sagad/packages/core/verify"
@@ -19,6 +20,8 @@ func TestVerifySARIFOutputAndExitCodes(t *testing.T) {
 				manifest, input, url := writeDemoVerifyFixture(t, broken)
 				path := filepath.Join(t.TempDir(), "reports", "verify.sarif")
 				args := []string{"verify", "--manifest", manifest, "--input", input, "--target-url", url, "--stripe-test-key-env", "SAGAD_PHASE_FILTER_TEST_KEY", "--filter-phase", "HAPPY_PATH_ROUNDTRIP", "--runs", strconv.Itoa(runs), "--sarif-out", path, "--json"}
+				tracePath := filepath.Join(t.TempDir(), "trace.jsonl")
+				args = append(args, "--trace-out", tracePath)
 				var out, stderr bytes.Buffer
 				code := run(args, &out, &stderr)
 				want := 0
@@ -27,6 +30,10 @@ func TestVerifySARIFOutputAndExitCodes(t *testing.T) {
 				}
 				if code != want {
 					t.Fatalf("exit=%d want=%d: %s", code, want, stderr.String())
+				}
+				trace, err := os.ReadFile(filepath.Clean(tracePath))
+				if err != nil || strings.Count(string(trace), `"resourceSpans"`) != runs {
+					t.Fatalf("trace output lost: %s, err=%v", trace, err)
 				}
 				if !json.Valid(out.Bytes()) {
 					t.Fatalf("stdout changed: %s", out.String())

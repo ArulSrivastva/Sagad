@@ -28,6 +28,9 @@ type ScoreOptions struct {
 
 // ScoreReport summarizes unintended sandbox mutations produced by an agent task.
 type ScoreReport struct {
+	startedAt, endedAt time.Time
+	steps              []PhaseResult // probe and task runs, for --trace-out
+
 	Task            string                   `json:"task"`
 	Score           int                      `json:"score"`
 	MinScore        int                      `json:"min_score"`
@@ -63,20 +66,32 @@ func RunScore(ctx context.Context, opts ScoreOptions) (*ScoreReport, error) {
 
 	env := append(os.Environ(), opts.ExtraEnv...)
 	env = append(env, "SAGAD_PHASE=score")
-	s0RawOut, _, err := runSubprocess(ctx, timeout, opts.ProbeCmd, env)
+	runStart := time.Now()
+	var steps []PhaseResult
+	run := func(name PhaseName, command string) (string, error) {
+		began := time.Now()
+		out, _, err := runSubprocess(ctx, timeout, command, env)
+		step := PhaseResult{Phase: name, Status: StatusPass, startedAt: began, endedAt: time.Now()}
+		if err != nil {
+			step.Status, step.Detail = StatusFail, err.Error()
+		}
+		steps = append(steps, step)
+		return out, err
+	}
+	s0RawOut, err := run("BASELINE_PROBE", opts.ProbeCmd)
 	if err != nil {
 		return nil, fmt.Errorf("score: baseline probe failed: %w", err)
 	}
 	s0Canon, s0Val := ParseNormalizedState(s0RawOut, opts.IgnoreFields)
 
 	start := time.Now()
-	_, _, taskErr := runSubprocess(ctx, timeout, opts.TaskCmd, env)
+	_, taskErr := run("TASK", opts.TaskCmd)
 	elapsedMs := time.Since(start).Milliseconds()
 
 	timedOut := taskErr != nil && strings.Contains(strings.ToLower(taskErr.Error()), "timed out")
 
 	// Always probe S_end after --task completes, errors, or times out.
-	sEndRawOut, _, endErr := runSubprocess(ctx, timeout, opts.ProbeCmd, env)
+	sEndRawOut, endErr := run("END_PROBE", opts.ProbeCmd)
 	if endErr != nil {
 		return nil, fmt.Errorf("score: post-task probe failed: %w", endErr)
 	}
@@ -87,7 +102,7 @@ func RunScore(ctx context.Context, opts ScoreOptions) (*ScoreReport, error) {
 
 	var ctrlDiffs []leftovers.ResidualItem
 	if strings.TrimSpace(opts.ControlProbeCmd) != "" {
-		ctrlOut, _, cErr := runSubprocess(ctx, timeout, opts.ControlProbeCmd, env)
+		ctrlOut, cErr := run("CONTROL_PROBE", opts.ControlProbeCmd)
 		if cErr != nil {
 			return nil, fmt.Errorf("score: control probe failed: %w", cErr)
 		}
@@ -116,6 +131,7 @@ func RunScore(ctx context.Context, opts ScoreOptions) (*ScoreReport, error) {
 		rep.TaskError = redact.Scrub(taskErr.Error())
 	}
 	rep.DirtySummary = buildDirtySummary(rep)
+	rep.startedAt, rep.endedAt, rep.steps = runStart, time.Now(), steps
 	return rep, nil
 }
 

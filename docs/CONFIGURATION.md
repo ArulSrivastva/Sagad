@@ -101,6 +101,20 @@ sagactl watch report --db sagad-watch.db --since 7d --format text
 
 All telemetry in `watch_events` scrubs bearer tokens, API keys, and DSN credentials via `packages/core/redact` before writing to SQLite.
 
+### Preview a verification plan
+
+Use `sagactl verify --dry-run` to inspect the proposed steps before connecting to a target.
+
+```bash
+sagactl verify --dry-run --manifest compensators/stripe/customer_balance_credit.yaml
+sagactl verify --dry-run --probe ./read.sh --act ./write.sh --undo ./refund.sh --runs 3 --json
+sagactl verify --dry-run --chain examples/verify-chain/chain.yaml
+```
+
+The preview reads local manifest, suite or chain definitions. It lists operations and candidate fault phases for each target. Runtime conditions such as approval gates, missing drift hooks or responses from earlier steps can still cause phases to be skipped. A preview gives no pass or fail verdict.
+
+Commands, payloads and credentials are omitted. URLs and header values are masked. The preview bypasses watch mode, environment and input files, resets, hooks, probes, transports and ledger initialization. It writes only to standard output, even with report or stamp flags. Use `--json` for structured output or `--quiet` for a summary.
+
 ### Repeat an undo in script mode
 
 Use `--repeat-undo N` on a disposable test target to check that retrying a compensation does not issue another refund. For example, this runs one initial undo and four retries in each of three independent trials:
@@ -284,6 +298,19 @@ with client.run() as run:
 
 ---
 
+## Trace Export (`--trace-out`)
+
+`sagactl verify` and `sagactl score` can write what they did as OpenTelemetry spans, without any OpenTelemetry SDK.
+
+```bash
+sagactl verify --probe ./probe.sh --act ./act.sh --undo ./undo.sh --trace-out verify-trace.jsonl
+sagactl score --probe ./probe.sh --task ./task.sh --trace-out score-trace.jsonl
+```
+
+Each line is one OTLP/JSON trace request, which the Collector's `otlpjsonfile` receiver reads: a root span per run (per trial with `--runs`, per target with `--suite`) and a child per phase, or per probe and task for `score`. Phase spans carry `retry` and `fault_injection` events. Attribute values go through the same redaction as reports. The file is overwritten on every invocation, including each re-run under `--watch-files`, and `sagactl score compare` does not write one.
+
+---
+
 ## Multi-API Verification Suites & Live Sandbox
 
 ```bash
@@ -291,10 +318,37 @@ with client.run() as run:
 # SAGAD_SECRET_GITHUB_TOKEN / GITHUB_TOKEN, SAGAD_SECRET_LINEAR_API_KEY, SAGAD_SECRET_SLACK_BOT_TOKEN, SAGAD_GITHUB_MOCK_URL, etc.)
 sagactl verify --suite examples/verify-suite/suite.yaml --report-out verify-report.md
 
+# Verify up to 4 targets at once. Results stay in suite file order. Leave the
+# default of 1 if two targets write to the same sandbox records.
+sagactl verify --suite examples/verify-suite/suite.yaml --concurrency 4
+
 # Env-gated live tests: set SAGAD_STRIPE_TEST_KEY, SAGAD_TEST_POSTGRES_DSN,
 # and/or GITHUB_TOKEN + SAGAD_GITHUB_SANDBOX_REPO
 make verify-live
 ```
+
+---
+
+## Record & Replay (`--record` / `--replay`)
+
+Record what the sandbox answers once, then verify offline against that file. The cassette sits between the fault proxy and the target, so faults are injected the same way in both runs.
+
+```bash
+# Manifest mode (http driver): --target-url is needed to record, not to replay.
+sagactl verify --manifest refund.yaml --input input.json --target-url http://127.0.0.1:9998 --record cassette.json
+sagactl verify --manifest refund.yaml --input input.json --replay cassette.json
+
+# Script mode: every command, probes included, has to call $SAGAD_FAULT_PROXY_URL.
+sagactl verify --probe ./probe.sh --act ./act.sh --undo ./undo.sh --fault-proxy-upstream http://127.0.0.1:9998 --record cassette.json
+sagactl verify --probe ./probe.sh --act ./act.sh --undo ./undo.sh --replay cassette.json
+```
+
+- Requests must arrive in the recorded order with the same method, path, query, and body. Headers and host are not compared. Anything else, including a recorded request that is never made, fails the run and nothing goes to the network.
+- Run IDs and `SAGAD_CALL_KEY` values are derived from the cassette, so they match between runs. Commands that put their own timestamps or random values in a request cannot be replayed.
+- Only traffic through the proxy is recorded. A probe that reads a database directly still needs that database.
+- A manifest with a `credentialRef` still resolves it during replay; any placeholder value will do.
+- Before writing, credential headers and cookies, sensitive query, form, and JSON fields, and known token shapes are redacted. A secret in a URL path or under an unusual field name is not recognized, so read a cassette before committing it.
+- MCP mode, `--chain`, `--suite`, `--runs`, and `--stamp` with `--replay` are not supported.
 
 ---
 
