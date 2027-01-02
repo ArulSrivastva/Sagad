@@ -1,0 +1,71 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: auth0.users.update_app_metadata
+  version: 0.1.0
+  description: Updates an Auth0 user's app_metadata and restores the prior app_metadata on rollback.
+  owner: community-connectors
+spec:
+  driver: http
+  reversibility: reversible
+  credentialRef: secret://auth0/management_token
+  retryPolicy:
+    maxAttempts: 3
+    baseBackoffMs: 250
+    maxBackoffMs: 2000
+    retryableStatusCodes: [408, 429, 500, 502, 503, 504]
+  inputSchema:
+    type: object
+    required: [domain, user_id, app_metadata]
+    additionalProperties: false
+    properties:
+      domain:
+        type: string
+        pattern: "^[a-zA-Z0-9.-]+$"
+      user_id:
+        type: string
+        pattern: "^[a-zA-Z0-9|_-]+$"
+      app_metadata:
+        type: object
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://{{ .input.domain }}/api/v2/users/{{ .input.user_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      prior_app_metadata: "$.app_metadata"
+      prior_updated_at: "$.updated_at"
+  forward:
+    timeoutMs: 10000
+    method: PATCH
+    url: "https://{{ .input.domain }}/api/v2/users/{{ .input.user_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+      Content-Type: "application/json"
+    bodyTemplate: '{{ if .preflight.prior_app_metadata }}{"app_metadata":{{ json .input.app_metadata }}}{{ else }}{{ .preflight.unrestorable_app_metadata }}{{ end }}'
+    extract:
+      user_id: "$.user_id"
+      app_metadata: "$.app_metadata"
+      updated_at: "$.updated_at"
+  compensate:
+    timeoutMs: 10000
+    method: PATCH
+    url: "https://{{ .input.domain }}/api/v2/users/{{ .input.user_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+      Content-Type: "application/json"
+    bodyTemplate: '{"app_metadata":{{ json .preflight.prior_app_metadata }}}'
+    extract:
+      user_id: "$.user_id"
+      app_metadata: "$.app_metadata"
+      updated_at: "$.updated_at"
+  driftCheck:
+    mode: strict_cas
+    expression: "current.prior_updated_at == forward.updated_at"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"
