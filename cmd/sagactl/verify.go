@@ -51,6 +51,8 @@ func newVerifyCmd() *cobra.Command {
 		asJSON           bool
 		asMarkdown       bool
 		asJUnit          bool
+		quiet            bool
+		verbose          bool
 		runs             int
 		resetCmd         string
 		faultUpstream    string
@@ -66,6 +68,9 @@ func newVerifyCmd() *cobra.Command {
 		Use:   "verify",
 		Short: "Run the deterministic 6-phase fault-injection contract verifier",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if quiet && verbose {
+				return errors.New("--quiet and --verbose cannot be used together")
+			}
 			if watchFiles != "" {
 				return runVerifyWatch(cmd, watchFiles)
 			}
@@ -99,6 +104,18 @@ func newVerifyCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
+				if verbose {
+					for _, entry := range sr.Entries {
+						writeVerboseLog(cmd.ErrOrStderr(), map[string]any{
+							"event": "suite_target", "name": entry.Name,
+							"driver": entry.Driver, "verdict": entry.Verdict,
+							"error": entry.Error,
+						})
+						if entry.Report != nil {
+							writeVerboseVerify(cmd.ErrOrStderr(), entry.Report)
+						}
+					}
+				}
 				md := sr.FormatMarkdown()
 				if reportOut != "" {
 					if err := os.WriteFile(filepath.Clean(reportOut), []byte(md), 0o600); err != nil {
@@ -112,6 +129,8 @@ func newVerifyCmd() *cobra.Command {
 						return err
 					}
 					_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(b))
+				case quiet:
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "verify suite: %d targets, passed=%t\n", len(sr.Entries), sr.AllPassed)
 				default:
 					_, _ = fmt.Fprint(cmd.OutOrStdout(), md)
 				}
@@ -262,6 +281,9 @@ func newVerifyCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
+				if verbose {
+					writeVerboseMultiRun(cmd.ErrOrStderr(), mr)
+				}
 				if reportOut != "" {
 					if err := os.WriteFile(filepath.Clean(reportOut), []byte(mr.FormatMarkdown()), 0o600); err != nil {
 						return fmt.Errorf("write report-out %s: %w", reportOut, err)
@@ -295,6 +317,8 @@ func newVerifyCmd() *cobra.Command {
 					_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(b))
 				case asMarkdown:
 					_, _ = fmt.Fprint(cmd.OutOrStdout(), mr.FormatMarkdown())
+				case quiet:
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s: %d/%d verify runs passed\n", mr.Verdict, mr.PassedRuns, mr.TotalRuns)
 				default:
 					_, _ = fmt.Fprint(cmd.OutOrStdout(), mr.FormatText())
 				}
@@ -397,6 +421,9 @@ func newVerifyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if verbose {
+				writeVerboseVerify(cmd.ErrOrStderr(), report)
+			}
 
 			if reportOut != "" {
 				if err := os.WriteFile(filepath.Clean(reportOut), []byte(report.FormatMarkdown()), 0o600); err != nil {
@@ -440,6 +467,8 @@ func newVerifyCmd() *cobra.Command {
 				_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(b))
 			case asMarkdown:
 				_, _ = fmt.Fprint(cmd.OutOrStdout(), report.FormatMarkdown())
+			case quiet:
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "verify: %d passed, %d failed, %d skipped, %d unverified\n", report.Passed, report.Failed, report.Skipped, report.Unverified)
 			default:
 				_, _ = fmt.Fprint(cmd.OutOrStdout(), report.FormatTable())
 			}
@@ -501,6 +530,8 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON report")
 	cmd.Flags().BoolVar(&asMarkdown, "markdown", false, "Emit GitHub PR comment / step summary markdown report")
 	cmd.Flags().BoolVar(&asJUnit, "junit", false, "Emit JUnit XML report for CI test tabs")
+	cmd.Flags().BoolVar(&quiet, "quiet", false, "Print only a summary and errors for text output")
+	cmd.Flags().BoolVar(&verbose, "verbose", false, "Emit redacted JSON diagnostic events to stderr")
 	cmd.Flags().IntVar(&runs, "runs", 1, "Number of repeated verification trials to execute (>= 1)")
 	cmd.Flags().StringVar(&resetCmd, "reset", "", "Optional fixture reset command executed before each trial")
 	cmd.Flags().BoolVar(&resetAfter, "reset-after", false, "Run --reset once after the final trial completes")
