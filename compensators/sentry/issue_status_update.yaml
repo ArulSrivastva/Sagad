@@ -1,0 +1,67 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: sentry.issues.update_status
+  version: 0.1.0
+  description: Updates a Sentry issue status and restores the prior status on rollback.
+spec:
+  driver: http
+  reversibility: reversible
+  credentialRef: secret://sentry/auth_token
+  inputSchema:
+    type: object
+    required: [organization_id_or_slug, issue_id, status]
+    additionalProperties: false
+    properties:
+      organization_id_or_slug:
+        type: string
+        minLength: 1
+        pattern: "^[A-Za-z0-9_-]+$"
+      issue_id:
+        type: string
+        minLength: 1
+        pattern: "^[0-9]+$"
+      status:
+        type: string
+        enum: [resolved, unresolved, ignored, resolvedInNextRelease, muted]
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://sentry.io/api/0/organizations/{{ .input.organization_id_or_slug }}/issues/{{ .input.issue_id }}/"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      id: "$.id"
+      status: "$.status"
+  forward:
+    timeoutMs: 10000
+    method: PUT
+    url: "https://sentry.io/api/0/organizations/{{ .input.organization_id_or_slug }}/issues/{{ .input.issue_id }}/"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+    # Refuse to change a status we could not read back. urlquery rejects
+    # non-string values, and the deliberately absent field makes an empty
+    # preflight snapshot fail template rendering before the request is sent.
+    bodyTemplate: '{{ if urlquery .preflight.status }}{"status":{{ json .input.status }}}{{ else }}{{ urlquery .preflight.unrestorable_status }}{{ end }}'
+    extract:
+      id: "$.id"
+      status: "$.status"
+  compensate:
+    timeoutMs: 10000
+    method: PUT
+    url: "https://sentry.io/api/0/organizations/{{ .input.organization_id_or_slug }}/issues/{{ .input.issue_id }}/"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+    bodyTemplate: '{{ if urlquery .preflight.status }}{"status":{{ json .preflight.status }}}{{ else }}{{ urlquery .preflight.unrestorable_status }}{{ end }}'
+    extract:
+      id: "$.id"
+      status: "$.status"
+  driftCheck:
+    mode: strict_cas
+    expression: "current.status == forward.status"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"

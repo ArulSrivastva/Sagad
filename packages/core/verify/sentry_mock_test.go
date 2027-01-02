@@ -1,0 +1,436 @@
+package verify
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/ArulSrivastva/Sagad/packages/core/audit"
+	"github.com/ArulSrivastva/Sagad/packages/core/gate"
+	"github.com/ArulSrivastva/Sagad/packages/core/gateway"
+	"github.com/ArulSrivastva/Sagad/packages/core/ledger"
+	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
+	"github.com/ArulSrivastva/Sagad/packages/core/policy"
+	"github.com/ArulSrivastva/Sagad/packages/core/runner"
+	"github.com/ArulSrivastva/Sagad/packages/core/saga"
+)
+
+const (
+	sentryTestToken = "mock-sentry-token" //nolint:gosec // Test fixture.
+	sentryOrg       = "acme-sentry"
+	sentryIssueID   = "42"
+	sentryPath      = "/api/0/organizations/" + sentryOrg + "/issues/" + sentryIssueID + "/"
+)
+
+type sentryMockState struct {
+	mu     sync.Mutex
+	status string
+	calls  []string
+	bodies []string
+}
+
+func (s *sentryMockState) snapshot() (string, []string, []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.status, append([]string(nil), s.calls...), append([]string(nil), s.bodies...)
+}
+
+// newStrictSentryMock serves the two Sentry issue endpoints and rejects
+// anything that does not match the documented wire shape.
+func newStrictSentryMock(t *testing.T) (*httptest.Server, *sentryMockState) {
+	t.Helper()
+	state := &sentryMockState{status: "unresolved"}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+
+		state.calls = append(state.calls, r.Method)
+
+		if r.Header.Get("Authorization") != "Bearer "+sentryTestToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path != sentryPath || r.URL.RawQuery != "" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+
+		switch r.Method {
+		case http.MethodGet:
+			body, err := io.ReadAll(r.Body)
+			if err != nil || len(body) != 0 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		case http.MethodPut:
+			if r.Header.Get("Content-Type") != "application/json" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			var payload struct {
+				Status string `json:"status"`
+			}
+			decoder := json.NewDecoder(strings.NewReader(string(raw)))
+			decoder.DisallowUnknownFields()
+			if err := decoder.Decode(&payload); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if err := decoder.Decode(new(any)); err != io.EOF {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if payload.Status != "resolved" && payload.Status != "unresolved" &&
+				payload.Status != "ignored" && payload.Status != "resolvedInNextRelease" &&
+				payload.Status != "muted" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			state.bodies = append(state.bodies, string(raw))
+			state.status = payload.Status
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":     sentryIssueID,
+			"status": state.status,
+		})
+	}))
+
+	t.Cleanup(server.Close)
+	return server, state
+}
+
+func newSentryTestRuntime(t *testing.T, targetURL string) (
+	*ocs.Manifest, *ledger.SQLiteStore, *gateway.Executor,
+) {
+	t.Helper()
+
+	ctx := context.Background()
+	path := filepath.Join("..", "..", "..", "compensators",
+		"sentry", "issue_status_update.yaml")
+
+	m, errs := ocs.ValidateFile(path)
+	if len(errs) > 0 {
+		t.Fatalf("manifest validation failed: %v", errs)
+	}
+
+	m = cloneManifestWithTarget(m, targetURL)
+
+	store, err := ledger.NewSQLiteStore(
+		ctx, filepath.Join(t.TempDir(), "sentry.db"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if err := store.MigrateUp(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	r := runner.NewRunner(runner.MapSecretProvider{
+		Values: map[string]string{
+			m.Spec.CredentialRef: sentryTestToken,
+		},
+	})
+	r.RegisterDriver(ocs.DriverHTTP, runner.NewHTTPDriver(
+		runner.HTTPDriverConfig{AllowPrivateNetwork: true},
+	))
+
+	rec, err := audit.NewChainRecorder(
+		[]byte(strings.Repeat("s", 32)),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	coord := saga.NewCoordinator(store, rec)
+	manifests := map[string]*ocs.Manifest{
+		m.Metadata.Name: m,
+	}
+
+	pe, err := policy.NewEngine(&policy.Config{
+		APIVersion:    "policy.sagad.io/v1alpha1",
+		Version:       "verify",
+		DefaultAction: "deny",
+		Rules: []policy.Rule{{
+			ID:     "sentry-issue-status",
+			Tool:   m.Metadata.Name,
+			Action: policy.ActionAllow,
+		}},
+	}, manifests)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gateSvc := gate.NewService(gate.Config{}, store, coord)
+	exec := gateway.NewExecutor(
+		store, coord, pe, r, gateSvc, manifests,
+	)
+
+	return m, store, exec
+}
+
+func TestSentryIssueStatusWireContract(t *testing.T) {
+	server, _ := newStrictSentryMock(t)
+	auth := "Bearer " + sentryTestToken
+
+	cases := []struct {
+		name, method, path, auth, contentType, body string
+		want                                        int
+	}{
+		{"missing_auth", "GET", sentryPath, "", "", "", 401},
+		{"wrong_auth", "GET", sentryPath, "Bearer wrong", "", "", 401},
+		{"wrong_org", "GET", "/api/0/organizations/other/issues/" + sentryIssueID + "/", auth, "", "", 404},
+		{"missing_trailing_slash", "GET", "/api/0/organizations/" + sentryOrg + "/issues/" + sentryIssueID, auth, "", "", 404},
+		{"unexpected_query", "GET", sentryPath + "?expand=owners", auth, "", "", 404},
+		{"unexpected_method", "POST", sentryPath, auth, "", "", 405},
+		{"invalid_json", "PUT", sentryPath, auth, "application/json", "{", 400},
+		{"unknown_field", "PUT", sentryPath, auth, "application/json", `{"status":"resolved","extra":true}`, 400},
+		{"undocumented_status", "PUT", sentryPath, auth, "application/json", `{"status":"closed"}`, 400},
+		{"get_issue", "GET", sentryPath, auth, "", "", 200},
+		{"resolve_issue", "PUT", sentryPath, auth, "application/json", `{"status":"resolved"}`, 200},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(
+				context.Background(), tc.method,
+				server.URL+tc.path, strings.NewReader(tc.body),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if tc.auth != "" {
+				req.Header.Set("Authorization", tc.auth)
+			}
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
+			}
+
+			resp, err := server.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+
+			if resp.StatusCode != tc.want {
+				t.Fatalf("got HTTP %d, want %d", resp.StatusCode, tc.want)
+			}
+		})
+	}
+}
+
+func TestSentryIssueStatusActAndRollback(t *testing.T) {
+	server, state := newStrictSentryMock(t)
+	m, store, exec := newSentryTestRuntime(t, server.URL)
+
+	ctx := context.Background()
+	runID := "sentry-rollback"
+
+	res, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
+		RunID:    runID,
+		AgentID:  "verifier",
+		ToolName: m.Metadata.Name,
+		Input: map[string]any{
+			"organization_id_or_slug": sentryOrg,
+			"issue_id":                sentryIssueID,
+			"status":                  "resolved",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.State != saga.StateCommitted {
+		t.Fatalf("expected COMMITTED, got %s", res.State)
+	}
+
+	status, calls, bodies := state.snapshot()
+	if status != "resolved" {
+		t.Fatalf("issue was not resolved: %q", status)
+	}
+	if !slices.Equal(calls, []string{"GET", "PUT"}) {
+		t.Fatalf("unexpected forward calls: %v", calls)
+	}
+	if !slices.Equal(bodies, []string{`{"status":"resolved"}`}) {
+		t.Fatalf("unexpected forward body: %v", bodies)
+	}
+
+	rb, err := exec.RollbackRun(ctx, runID, "verifier", "test rollback")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rb.Status != string(saga.RunCompensated) || rb.DlqCount != 0 {
+		t.Fatalf("rollback failed: %+v", rb)
+	}
+
+	status, calls, bodies = state.snapshot()
+	if status != "unresolved" {
+		t.Fatalf("issue status was not restored to its prior value: %q", status)
+	}
+	if !slices.Equal(calls, []string{"GET", "PUT", "GET", "PUT"}) {
+		t.Fatalf("unexpected rollback calls: %v", calls)
+	}
+	if !slices.Equal(bodies, []string{`{"status":"resolved"}`, `{"status":"unresolved"}`}) {
+		t.Fatalf("compensate did not send the preflight status: %v", bodies)
+	}
+
+	var events []*ledger.AuditEvent
+	if err := store.WithTx(ctx, func(tx ledger.Tx) error {
+		var txErr error
+		events, txErr = tx.ListAuditEvents(ctx, runID)
+		return txErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) == 0 {
+		t.Fatal("expected audit events")
+	}
+	for _, ev := range events {
+		if strings.Contains(string(ev.PayloadJSON), sentryTestToken) {
+			t.Fatal("credential leaked into audit records")
+		}
+	}
+}
+
+func TestSentryIssueStatusRejectsUnsafeInput(t *testing.T) {
+	cases := []struct {
+		name  string
+		input map[string]any
+	}{
+		{
+			name: "undocumented_status",
+			input: map[string]any{
+				"organization_id_or_slug": sentryOrg,
+				"issue_id":                sentryIssueID,
+				"status":                  "closed",
+			},
+		},
+		{
+			name: "missing_org",
+			input: map[string]any{
+				"issue_id": sentryIssueID,
+				"status":   "resolved",
+			},
+		},
+		{
+			name: "non_numeric_issue",
+			input: map[string]any{
+				"organization_id_or_slug": sentryOrg,
+				"issue_id":                "../../admin",
+				"status":                  "resolved",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server, state := newStrictSentryMock(t)
+			m, _, exec := newSentryTestRuntime(t, server.URL)
+
+			res, err := exec.ExecuteToolCall(
+				context.Background(), gateway.CallRequest{
+					RunID:    "sentry-unsafe-" + tc.name,
+					AgentID:  "verifier",
+					ToolName: m.Metadata.Name,
+					Input:    tc.input,
+				},
+			)
+
+			_, calls, _ := state.snapshot()
+			if len(calls) != 0 {
+				t.Fatalf("unsafe input reached the network: %v", calls)
+			}
+			if err == nil && res != nil && res.State == saga.StateCommitted {
+				t.Fatal("invalid input resulted in a committed step")
+			}
+		})
+	}
+}
+
+func TestSentryIssueStatusMalformedPreflight(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"missing_status", `{"id":"` + sentryIssueID + `"}`},
+		{"null_status", `{"id":"` + sentryIssueID + `","status":null}`},
+		{"empty_status", `{"id":"` + sentryIssueID + `","status":""}`},
+		{"numeric_status", `{"id":"` + sentryIssueID + `","status":42}`},
+		{"object_status", `{"id":"` + sentryIssueID + `","status":{}}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			putCalls := 0
+
+			server := httptest.NewServer(http.HandlerFunc(
+				func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+
+					switch r.Method {
+					case http.MethodGet:
+						_, _ = io.WriteString(w, tc.body)
+					case http.MethodPut:
+						mu.Lock()
+						putCalls++
+						mu.Unlock()
+
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"id":     sentryIssueID,
+							"status": "resolved",
+						})
+					default:
+						w.WriteHeader(http.StatusMethodNotAllowed)
+					}
+				},
+			))
+			t.Cleanup(server.Close)
+
+			m, _, exec := newSentryTestRuntime(t, server.URL)
+
+			res, err := exec.ExecuteToolCall(
+				context.Background(), gateway.CallRequest{
+					RunID:    "sentry-malformed-" + tc.name,
+					AgentID:  "verifier",
+					ToolName: m.Metadata.Name,
+					Input: map[string]any{
+						"organization_id_or_slug": sentryOrg,
+						"issue_id":                sentryIssueID,
+						"status":                  "resolved",
+					},
+				},
+			)
+
+			mu.Lock()
+			count := putCalls
+			mu.Unlock()
+
+			if count != 0 {
+				t.Fatalf("unsafe forward operation: %d PUT calls", count)
+			}
+			if err == nil && res != nil && res.State == saga.StateCommitted {
+				t.Fatal("invalid preflight resulted in a committed step")
+			}
+		})
+	}
+}
