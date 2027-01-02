@@ -87,7 +87,7 @@ func TestVerifyDryRunNoWatchOrEnvLoad(t *testing.T) {
 
 func TestVerifyDryRunDefinitions(t *testing.T) {
 	manifest := filepath.Join("..", "..", "compensators", "stripe", "customer_balance_credit.yaml")
-	before, err := os.ReadFile(manifest)
+	before, err := os.ReadFile(filepath.Clean(manifest))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestVerifyDryRunDefinitions(t *testing.T) {
 			}
 		})
 	}
-	after, err := os.ReadFile(manifest)
+	after, err := os.ReadFile(filepath.Clean(manifest))
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatal("dry run modified the manifest")
 	}
