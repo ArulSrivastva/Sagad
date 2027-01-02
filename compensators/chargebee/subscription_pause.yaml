@@ -1,0 +1,93 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: chargebee.subscriptions.pause
+  version: 0.1.0
+  description: Pauses an active Chargebee subscription immediately and resumes it on rollback.
+  owner: community-connectors
+spec:
+  reversibility: reversible
+  driver: http
+  # Chargebee uses HTTP Basic auth with the API key as the user name and an
+  # empty password. Store the encoded pair: printf '%s:' "$API_KEY" | base64
+  credentialRef: secret://chargebee/basic_auth
+  retryPolicy:
+    maxAttempts: 3
+    baseBackoffMs: 250
+    maxBackoffMs: 2000
+    retryableStatusCodes: [408, 429, 500, 502, 503, 504]
+  inputSchema:
+    type: object
+    required: [site, subscription_id]
+    additionalProperties: false
+    properties:
+      site:
+        type: string
+        description: Chargebee site name (without .chargebee.com).
+        pattern: "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+      subscription_id:
+        type: string
+        pattern: "^[A-Za-z0-9_-]{1,50}$"
+  preflight:
+    timeoutMs: 5000
+    method: GET
+    url: "https://{{ .input.site }}.chargebee.com/api/v2/subscriptions/{{ .input.subscription_id }}"
+    headers:
+      Authorization: "Basic {{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      subscription_id: "$.subscription.id"
+      status: "$.subscription.status"
+      pause_date: "$.subscription.pause_date"
+  # Resuming leads to active. A subscription in any other state could not be
+  # put back, so it is refused before the pause is sent.
+  undo_preflight:
+    timeoutMs: 5000
+    method: GET
+    url: "https://{{ .input.site }}.chargebee.com/api/v2/subscriptions/{{ .input.subscription_id }}"
+    headers:
+      Authorization: "Basic {{ .secret.value }}"
+      Accept: "application/json"
+    expected_status: [200]
+    assertions:
+      - path: "$.subscription.status"
+        equals: active
+  forward:
+    timeoutMs: 10000
+    method: POST
+    url: "https://{{ .input.site }}.chargebee.com/api/v2/subscriptions/{{ .input.subscription_id }}/pause"
+    headers:
+      Authorization: "Basic {{ .secret.value }}"
+      Accept: "application/json"
+      Content-Type: "application/x-www-form-urlencoded"
+      chargebee-idempotency-key: "{{ .tx.forward_idempotency_key }}"
+    bodyTemplate: "pause_option=immediately&unbilled_charges_handling=no_action"
+    extract:
+      subscription_id: "$.subscription.id"
+      status: "$.subscription.status"
+      pause_date: "$.subscription.pause_date"
+  compensate:
+    timeoutMs: 10000
+    method: POST
+    url: "https://{{ .input.site }}.chargebee.com/api/v2/subscriptions/{{ .input.subscription_id }}/resume"
+    headers:
+      Authorization: "Basic {{ .secret.value }}"
+      Accept: "application/json"
+      Content-Type: "application/x-www-form-urlencoded"
+      chargebee-idempotency-key: "{{ .tx.compensate_idempotency_key }}"
+    # Neither invoices nor collects payments as part of an undo.
+    bodyTemplate: "resume_option=immediately&charges_handling=add_to_unbilled_charges&unpaid_invoices_handling=no_action"
+    extract:
+      restored_status: "$.subscription.status"
+  # pause_date is the time of the pause. Comparing it also catches a resume and a
+  # second pause by somebody else, which the status alone would hide.
+  driftCheck:
+    mode: strict_cas
+    expression: "current.pause_date == forward.pause_date"
+  leftovers:
+    - kind: billing_adjustments
+      description: Pausing replaces a scheduled pause, deletes scheduled ramps and may credit advance invoices. Resuming does not bring them back.
+      suggested_remediation: Review the ramps, credit notes and unbilled charges of the subscription in Chargebee.
+  audit:
+    redactFields: ["$.headers.Authorization"]
+    retentionClass: financial
