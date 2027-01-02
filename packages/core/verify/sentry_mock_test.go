@@ -386,6 +386,13 @@ func TestSentryIssueStatusRefusesUnrestorablePriorState(t *testing.T) {
 			name:        "resolved_in_next_release",
 			priorStatus: "resolvedInNextRelease",
 		},
+		{
+			// Only the statusDetails assertion can refuse this one: the status
+			// is on the allowlist and the state is a real Sentry state.
+			name:        "resolved_with_release_details",
+			priorStatus: "resolved",
+			priorDetail: map[string]any{"inNextRelease": true},
+		},
 	}
 
 	for _, tc := range cases {
@@ -412,6 +419,9 @@ func TestSentryIssueStatusRefusesUnrestorablePriorState(t *testing.T) {
 				if call == http.MethodPut {
 					t.Fatalf("refused prior state was written to: calls=%v", calls)
 				}
+			}
+			if len(calls) < 2 {
+				t.Fatalf("pre-act probe did not run: calls=%v", calls)
 			}
 			if status != tc.priorStatus {
 				t.Fatalf("issue was modified: status=%q want %q", status, tc.priorStatus)
@@ -463,6 +473,63 @@ func TestSentryIssueStatusRefusesRollbackAfterDrift(t *testing.T) {
 	}
 	if len(calls) < 3 || calls[len(calls)-1] == http.MethodPut {
 		t.Fatalf("unexpected calls after drift: %v", calls)
+	}
+}
+
+func TestSentryWriteTemplatesRefuseRestrictedSnapshots(t *testing.T) {
+	// The refusal lives in the forward and compensate templates, so it applies
+	// on every dispatch path, including an approved step where the pre-act
+	// probe is not re-run. These are the exact templates the driver renders.
+	path := filepath.Join("..", "..", "..", "compensators",
+		"sentry", "issue_status_update.yaml")
+	m, errs := ocs.ValidateFile(path)
+	if len(errs) > 0 {
+		t.Fatalf("manifest validation failed: %v", errs)
+	}
+
+	cases := []struct {
+		name      string
+		preflight map[string]any
+		wantErr   bool
+	}{
+		{
+			name:      "restorable_snapshot_renders",
+			preflight: map[string]any{"status": "unresolved", "statusDetails": map[string]any{}},
+		},
+		{
+			name: "snapshot_with_release_details_is_refused",
+			preflight: map[string]any{
+				"status":        "resolved",
+				"statusDetails": map[string]any{"inNextRelease": true},
+			},
+			wantErr: true,
+		},
+		{
+			name:      "snapshot_without_status_is_refused",
+			preflight: map[string]any{"statusDetails": map[string]any{}},
+			wantErr:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for name, tmpl := range map[string]string{
+				"forward":    m.Spec.Forward.BodyTemplate,
+				"compensate": m.Spec.Compensate.BodyTemplate,
+			} {
+				_, err := runner.RenderTemplate(tmpl, runner.TemplateContext{
+					Input:     map[string]any{"status": "resolved"},
+					Preflight: tc.preflight,
+					Secret:    runner.SecretData{Value: "token"},
+				})
+				if tc.wantErr && err == nil {
+					t.Fatalf("%s template accepted a restricted snapshot", name)
+				}
+				if !tc.wantErr && err != nil {
+					t.Fatalf("%s template refused a restorable snapshot: %v", name, err)
+				}
+			}
+		})
 	}
 }
 
