@@ -1,0 +1,57 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: typeform.form.update_title
+  version: 0.1.0
+  description: Updates a Typeform form title and restores the previous title on rollback.
+  owner: community-connectors
+spec:
+  driver: http
+  reversibility: reversible
+  credentialRef: secret://typeform/api_token
+  inputSchema:
+    type: object
+    required: [form_id, title]
+    additionalProperties: false
+    properties:
+      form_id:
+        type: string
+        minLength: 1
+        pattern: "^[A-Za-z0-9_-]+$"
+      title:
+        type: string
+        minLength: 1
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://api.typeform.com/forms/{{ .input.form_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      title: "$.title"
+  forward:
+    timeoutMs: 10000
+    method: PATCH
+    url: "https://api.typeform.com/forms/{{ .input.form_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+      Content-Type: "application/json"
+    # Refuse to mutate a form without a restorable title snapshot.
+    bodyTemplate: '{{ if urlquery .preflight.title }}[{"op":"replace","path":"/title","value":{{ json .input.title }}}]{{ else }}{{ .preflight.unrestorable_title }}{{ end }}'
+  compensate:
+    timeoutMs: 10000
+    method: PATCH
+    url: "https://api.typeform.com/forms/{{ .input.form_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+      Content-Type: "application/json"
+    bodyTemplate: '[{"op":"replace","path":"/title","value":{{ json .preflight.title }}}]'
+  driftCheck:
+    mode: strict_cas
+    expression: "current.title == input.title"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"
