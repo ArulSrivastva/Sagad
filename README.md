@@ -191,6 +191,12 @@ sagactl verify \
   --input sample_input.json
 ```
 
+### SARIF verification reports
+
+Add `--sarif-out reports/verify.sarif` to `sagactl verify` to write SARIF 2.1.0 alongside the selected stdout format. The file includes failed phases as errors and unverified phases as warnings. Passed and skipped phases produce no findings. Suite targets and repeated trials share one SARIF run, with a report index on each result. Output text is scrubbed through `packages/core/redact` before JSON encoding.
+
+The report flag preserves verification exit codes. Failure to write the report is a command error. Runtime findings have no fabricated source locations, so they do not provide inline source annotations. The output can be consumed by SARIF tooling or uploaded using GitHub's `upload-sarif` action.
+
 ### Step 4 — Guard Against Unintended Edits on Prompt/Model PRs (`sagactl score`)
 
 Use `--control-probe` to fail CI if an agent mutates an unrelated canary record during a task, and `--runs` + `--reset` to measure non-deterministic failure rates:
