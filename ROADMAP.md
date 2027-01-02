@@ -1,75 +1,34 @@
 # Sagad Roadmap
 
-Sagad is an open-source CI testing toolkit for AI agents and backend tools that write real data. Development is focused on two core commands—**`sagactl verify`** (fault, retry, and rollback/compensation testing) and **`sagactl score`** (state-diff and canary-record assertions across prompt and model changes).
-
-This roadmap separates shipped work, near-term milestones, and exploratory research. Items under **Long-Term Research** are intentionally uncommitted and will only be built if real teams using Sagad in CI validate the need.
+Sagad checks that **AI agents and backend write tools can't charge, refund, or write twice when a call times out** — by verifying real state in **PostgreSQL** and **Stripe test mode** rather than fake mock backends.
 
 ---
 
-## Current Baseline (Honest Scope)
+## Focus Now (`v0.3.x` — Retry Safety, Real State & Trustworthy Verdicts)
 
-Today, Sagad verifies only what your `--probe` and `--control-probe` scripts read. Compensating entries (such as append-only refund rows) require an explicit rule declaring what counts as a valid reversal. Automatic database/HTTP side-effect capture does **not** exist yet.
-
----
-
-## `v0.3.2` — Shipped (Stabilization & Protocol Correctness)
-
-Focused on closing correctness gaps across verification, MCP protocol compliance, and CI execution:
-
-- **Strict `UNKNOWN` write handling:** Gateway/runner treats post-dispatch transport failures, HTTP `524`, and oversized (`>4 MiB`) responses as `UNKNOWN` rather than `FAILED`, preventing false clean-rollback reports.
-- **Python `@undoable` pre-call intent:** Sync and async contexts record `IN_FLIGHT` intent and pre-state before execution so post-write `TimeoutError` exceptions trigger rollback or fail closed with a redacted leftovers report.
-- **Official MCP Streamable HTTP interop:** Full `Accept: application/json, text/event-stream`, `Mcp-Session-Id` handshake, and SSE parsing verified in CI against the official Python `mcp` SDK.
-- **Compensating-entry verification:** User-declared compensation rules let honest append-only reversals pass as `COMPENSATED` distinct from `RESTORED`, while missing/partial reversals fail as `LEFT_OVER`.
-- **Zero hollow verifier checks:** Unverified/untriggered phases return `UNVERIFIED` or `SKIPPED` instead of false `PASS`.
-- **GitHub Action hardening:** Inputs passed via `env:` (fixing command injection and double-quoted commands like `psql -c "..."`) with single-pass execution for JUnit and reports.
+1. **Lead with retries & real state:** `pytest` `verify_retry` + built-in zero-dependency `postgres_row` and `stripe_balance` readers (`sk_live_` refused by default) so teams get a first real finding in under 10 minutes without writing probe scripts.
+2. **Paired positive & negative controls in CI:** Every broken target pattern has a paired correct implementation that **must pass**, including a distinct-value canary record so verdicts stay trustworthy.
+3. **Real-world bug discovery:** Run Sagad against 10 popular open-source agent tools using real Postgres and Stripe test accounts, report real timeout/duplicate-write bugs to maintainers, and publish reproducible write-ups.
+4. **Multi-run CI reliability:** `--runs`, `--reset`, `--reset-after`, and `--max-fail-rate` across `sagactl verify` and `sagactl score`.
 
 ---
 
-## `v0.3.3` — Next (Multi-Run Agent CI & Postgres Demos)
+## Frozen / Out of Scope (Stop Adding Breadth)
 
-Making Sagad practical for non-deterministic AI agents in real CI pipelines and staging environments:
+To protect focus and keep verdicts trustworthy, the following areas are **frozen** (bug and security fixes only):
 
-- **Multi-run reliability harness (`--runs N`, `--reset`, `--max-fail-rate`):** Run `sagactl score` and `sagactl verify` across `N` trials with a clean fixture reset between runs, reporting exact failure rates (e.g., `2/5 runs failed`) and per-trial JUnit test cases.
-- **Runnable Postgres support-agent demos:** Two end-to-end examples built on existing Sagad primitives and hand-written probes:
-  1. **Post-timeout duplicate write:** Upstream commits a refund, the manifest fault proxy drops the response (`504`), and Sagad catches the agent's semantic double-write on retry.
-  2. **Wrong-customer canary write:** An injected support ticket nudges the agent to mutate another customer's row, caught immediately by `sagactl score --control-probe`.
-- **Staging pairing kit (`examples/staging-pairing-kit/`):** Copy-paste Postgres/HTTP probe, canary, and reset templates to wire Sagad onto an existing staging agent in ~15 minutes.
-- **Repo front-door cleanup:** Lean `README.md`, terminal demo tape (`assets/demo.tape`), `CHANGELOG.md`, `CODEOWNERS`, and moving experimental runtime gateway documentation out of the README into `docs/gateway.md`.
+- **New mock-tested SaaS connectors:** Mock tests add maintenance without adding trust. Focus stays on real **PostgreSQL** and **Stripe test mode** sandboxes.
+- **`sagad` runtime proxy / gateway expansion:** Maintained for bugs and security fixes only (`docs/gateway.md`).
+- **Simulator & manifest drafter expansion:** Frozen until live CI adoption pulls for changes.
+- **Commercial / `packages/ee/` scaffolding:** Strictly gated on real CI adoption.
 
 ---
 
-## `v0.4.0` — Planned (Q1 2027: Test-Runner Integration & Ecosystem)
+## Later (Pull-Gated Only)
 
-Meeting engineers inside the test runners and agent stacks they already use:
+Built only after real teams running Sagad weekly in CI validate the need:
+- Automatic Postgres/HTTP effect capture (dedicated `sagad_effects` schema with table-level triggers on an isolated test DB — never session-scoped `TEMP` tables).
+- Lightweight model-swap retry & cost matrix built directly on `--runs` + `sagactl score`.
+- Mutation-plan PR diffs showing newly touched tables or endpoints vs. `main`.
 
-- **Native `pytest` plugin:** In-process `undo_verifier` fixture and `@pytest.mark.undo_verify` marker so Python teams run stateful write/undo tests inside their existing test suite.
-- **Coding-agent fix loop (`--format agent-json`):** Compact, deterministic, redacted JSON failure diffs designed for automated write -> break -> fix loops with coding agents.
-- **TypeScript / Node test-runner wrapper:** Bring stateful agent verification to Node/TS MCP servers and agent codebases.
-- **Expanded Broken Undo Zoo & community connectors:** Additional real-world rollback failure fixtures (cascade delete loss, out-of-order LIFO bugs, unprobed side effects) and community starter connectors (including Razorpay, Linear, and Slack).
-- **Open MCP Undo Contract (RFC):** A vendor-agnostic draft proposal for optional MCP tool metadata declaring reversibility class, paired undo tool, and read-only probe tool.
-
----
-
-## Long-Term Research (Exploratory — Not Committed)
-
-These areas are under evaluation and gated on feedback from teams running `sagactl` in CI:
-
-- **Automatic effect tracking ("code coverage for undo"):** Capturing real Postgres table mutations and outbound HTTP writes automatically without hand-written probes, classifying every observed effect as `RESTORED`, `COMPENSATED`, `LEFT_OVER`, or `IRREVERSIBLE`. (Starting with Postgres first if probe authoring proves to be the primary adoption bottleneck.)
-- **Zero-YAML fault proxy for script mode:** Routing script-mode `--act` and `--undo` calls through a local fault proxy to inject real `504` post-commit timeouts and `403` revocations without a manifest.
-- **Continuous drift & audit reporting:** Scheduled verification against staging APIs to catch upstream schema/behavior drift and export dated verification reports for security reviews.
-
----
-
-## Explicitly Frozen / Out of Scope
-
-To keep the project focused and maintainable, the following areas are intentionally paused:
-
-- **`sagad` runtime proxy / gateway expansion:** Kept compiling and maintained for bug and security fixes only; no new runtime proxy features are planned.
-- **Inline runtime policy guardrails:** Out of scope—Sagad focuses on pre-deployment verification rather than sitting in the production request path.
-- **Hosted SaaS / enterprise modules:** No commercial or `packages/ee` scaffolding until real CI adoption demonstrates clear demand.
-
----
-
-## Feedback & Contributions
-
-Priorities after `v0.3.3` are shaped directly by bugs and friction hit on real staging agents. See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines, or open an issue describing the write-capable tool or failure mode you want to test.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a PR.

@@ -41,6 +41,10 @@ elif mode == "messy":
     d["balance"] = 550
     d["secret_msg"] = "Authorization: Bearer tok_scorer_secret_999"
     json.dump(d, open(path, "w"))
+    if len(sys.argv) > 3:
+        cd = json.load(open(sys.argv[3]))
+        cd["balance"] = 999
+        json.dump(cd, open(sys.argv[3], "w"))
 elif mode == "expected":
     d["updated_at"] = "t2"
     d["summary"] = "ok"
@@ -87,7 +91,7 @@ elif mode == "hang_dirty":
 	// 3. Messy task scores < 100, flags leaked paths, and redacts secrets across text/JSON/JUnit.
 	repMessy, err := verify.RunScore(context.Background(), verify.ScoreOptions{
 		ProbeCmd:        probeCmd,
-		TaskCmd:         fmt.Sprintf("python %s messy %s", taskScript, stateFile),
+		TaskCmd:         fmt.Sprintf("python %s messy %s %s", taskScript, stateFile, ctrlFile),
 		ControlProbeCmd: ctrlCmd,
 		IgnoreFields:    []string{"updated_at"},
 		MinScore:        100,

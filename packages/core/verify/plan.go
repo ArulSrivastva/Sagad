@@ -77,12 +77,18 @@ func BuildPlan(opts PlanOptions) (*ExecutionPlan, error) {
 			if err != nil {
 				return nil, fmt.Errorf("step %d: %w", i+1, err)
 			}
-			if i+1 < len(cfg.Steps) {
+			// A trial picks its order and fault from its seed, so the fixed
+			// rows of the file order do not run.
+			if opts.ChainTrials == 0 && i+1 < len(cfg.Steps) {
 				for _, fault := range []string{faultCrash, faultTimeout, faultDrift} {
 					target.Phases = append(target.Phases, PhaseName(fmt.Sprintf("CHAIN_%s_%d_%d", fault, i+1, i+2)))
 				}
 			}
 			p.Targets = append(p.Targets, target)
+		}
+		for i := range opts.ChainTrials {
+			last := &p.Targets[len(p.Targets)-1]
+			last.Phases = append(last.Phases, PhaseName(fmt.Sprintf("CHAIN_SEED_%d", opts.Seed+int64(i))))
 		}
 		return p, nil
 	}

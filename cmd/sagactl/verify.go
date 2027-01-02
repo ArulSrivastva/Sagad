@@ -21,6 +21,7 @@ func newVerifyCmd() *cobra.Command {
 		traceOut         string
 		suitePath        string
 		chainPath        string
+		trials           int
 		reportOut        string
 		inputPath        string
 		targetURL        string
@@ -101,6 +102,16 @@ func newVerifyCmd() *cobra.Command {
 			}
 			if quiet && verbose {
 				return errors.New("--quiet and --verbose cannot be used together")
+			}
+			if cmd.Flags().Changed("trials") {
+				if chainPath == "" {
+					return errors.New("--trials requires --chain")
+				}
+				if trials < 1 {
+					return fmt.Errorf("--trials must be >= 1, got %d", trials)
+				}
+			} else if chainPath != "" && cmd.Flags().Changed("seed") {
+				return errors.New("--seed with --chain requires --trials")
 			}
 			if watchFiles != "" && !dryRun {
 				return runVerifyWatch(cmd, watchFiles)
@@ -268,6 +279,7 @@ func newVerifyCmd() *cobra.Command {
 			opts := verify.Options{
 				ManifestPath:     manifestPath,
 				ChainPath:        chainPath,
+				ChainTrials:      trials,
 				Input:            inputMap,
 				TargetURL:        targetURL,
 				PostgresDSN:      postgresDSN,
@@ -626,7 +638,8 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&concurrentActCmd, "concurrent-act", "", "Optional concurrent Agent B mutation command for CONCURRENT_AGENT_SURVIVAL (script mode)")
 	cmd.Flags().BoolVar(&torture, "torture", false, "Run extra nastier torture checks (LATE_UNDO_REPLAY, ODD_INPUTS_AND_CHAINS, MIDFLIGHT_PERMISSION_REVOKE)")
 	cmd.Flags().BoolVar(&torture, "nastier", false, "Alias for --torture")
-	cmd.Flags().Int64Var(&seed, "seed", 1, "Deterministic PRNG seed for ODD_INPUTS_AND_CHAINS")
+	cmd.Flags().Int64Var(&seed, "seed", 1, "Deterministic PRNG seed for ODD_INPUTS_AND_CHAINS, or of the first --trials trial")
+	cmd.Flags().IntVar(&trials, "trials", 0, "With --chain: run this many trials with a random step order and fault, seeded --seed, --seed+1, ...")
 	cmd.Flags().StringVar(&leftoversOut, "leftovers-out", "", "Optional path to write JSON Leftovers Report when residual state or side-effects remain")
 	cmd.Flags().StringVar(&sarifOut, "sarif-out", "", "Optional path to write SARIF 2.1.0 findings alongside stdout output")
 	cmd.Flags().StringVar(&junitOut, "junit-out", "", "Optional path to write JUnit XML report alongside stdout output")
@@ -657,7 +670,7 @@ func newVerifyCmd() *cobra.Command {
 		"suite", "manifest", "stamp", "input", "target-url", "postgres-dsn", "stripe-test-key-env",
 		"drift-hook", "guard-setup-hook", "compensation-rule", "mcp-url", "mcp-cmd", "mcp-env", "mcp-inherit-env",
 		"action-tool", "undo-tool", "probe-tool",
-		"probe", "act", "undo", "control-probe", "concurrent-act", "torture", "nastier", "seed",
+		"probe", "act", "undo", "control-probe", "concurrent-act", "torture", "nastier",
 		"ignore-fields", "settle-ms", "timeout", "fault-proxy-upstream",
 		"filter-phase", "skip-phase",
 	} {

@@ -1,6 +1,7 @@
 package ocs_test
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -558,6 +559,52 @@ func TestDriftWarning(t *testing.T) {
 			if got := ocs.DriftWarning(m); got != "" {
 				t.Fatal(got)
 			}
+		})
+	}
+}
+
+func TestValidateExtractTypes(t *testing.T) {
+	const manifest = `apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: demo.extract_types
+  version: 0.1.0
+spec:
+  reversibility: read_only
+  driver: http
+  inputSchema:
+    type: object
+  forward:
+    timeoutMs: 3000
+    method: GET
+    url: "https://api.example.com/r"
+    extract:
+      id: "$.id"
+    extractTypes:
+      %s
+`
+	tests := []struct {
+		name, types, code string
+	}{
+		{"declared key", "id: string", ""},
+		{"undeclared key", "name: string", ocs.CodeExtractTypesInvalid},
+		{"unknown type", "id: uuid", ocs.CodeSchemaValidation},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, errs := ocs.ValidateBytes("m.yaml", fmt.Appendf(nil, manifest, tc.types))
+			if tc.code == "" {
+				if len(errs) != 0 {
+					t.Fatalf("unexpected errors: %v", errs)
+				}
+				return
+			}
+			for _, e := range errs {
+				if e.Code == tc.code {
+					return
+				}
+			}
+			t.Fatalf("expected %s, got %v", tc.code, errs)
 		})
 	}
 }
