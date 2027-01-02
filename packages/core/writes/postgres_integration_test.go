@@ -9,9 +9,12 @@ import (
 )
 
 func TestPostgresTriggerJournalLifecycleAndEdgeCases(t *testing.T) {
-	dsn := os.Getenv("SAGAD_POSTGRES_DSN")
+	dsn := os.Getenv("SAGAD_TEST_POSTGRES_DSN")
 	if dsn == "" {
-		t.Skip("SAGAD_POSTGRES_DSN not set")
+		dsn = os.Getenv("SAGAD_POSTGRES_DSN")
+	}
+	if dsn == "" {
+		t.Skip("SAGAD_TEST_POSTGRES_DSN / SAGAD_POSTGRES_DSN not set")
 	}
 	ctx := context.Background()
 	pool, err := pgxpool.New(ctx, dsn)
