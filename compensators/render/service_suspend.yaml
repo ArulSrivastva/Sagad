@@ -1,0 +1,69 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: render.services.suspend
+  version: 0.1.0
+  description: Suspends an active Render service and resumes it on rollback.
+  owner: community-connectors
+spec:
+  driver: http
+  reversibility: reversible
+  credentialRef: secret://render/api_key
+  inputSchema:
+    type: object
+    required: [service_id]
+    additionalProperties: false
+    properties:
+      service_id:
+        type: string
+        pattern: "^[A-Za-z0-9_-]+$"
+        maxLength: 128
+  preflight:
+    timeoutMs: 5000
+    method: GET
+    url: "https://api.render.com/v1/services/{{ .input.service_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      suspended: "$.suspended"
+      suspender: "$.suspenders[0]"
+  # An already-suspended service could not be restored by issuing a resume.
+  undo_preflight:
+    timeoutMs: 5000
+    method: GET
+    url: "https://api.render.com/v1/services/{{ .input.service_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    expected_status: [200]
+    assertions:
+      - path: "$.suspended"
+        equals: not_suspended
+  # Render documents these operations as bodyless POSTs with empty 202 responses.
+  forward:
+    timeoutMs: 10000
+    method: POST
+    url: "https://api.render.com/v1/services/{{ .input.service_id }}/suspend"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    definiteRejectionStatuses: [400, 401, 403, 404, 406, 410]
+  compensate:
+    timeoutMs: 10000
+    method: POST
+    url: "https://api.render.com/v1/services/{{ .input.service_id }}/resume"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+  # Render documents no conditional-write header for resume. Check the
+  # service again before compensating and require the expected user suspension.
+  reversibilityGuard:
+    condition: "current.suspended == 'suspended'"
+    onViolation: route_dlq
+    reason: Render no longer reports the service as suspended.
+  driftCheck:
+    mode: strict_cas
+    expression: "current.suspender == 'user'"
+  audit:
+    redactFields: ["$.headers.Authorization"]
