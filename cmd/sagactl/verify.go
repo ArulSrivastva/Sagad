@@ -18,6 +18,7 @@ import (
 func newVerifyCmd() *cobra.Command {
 	var (
 		manifestPath     string
+		traceOut         string
 		suitePath        string
 		chainPath        string
 		trials           int
@@ -52,12 +53,15 @@ func newVerifyCmd() *cobra.Command {
 		asJSON           bool
 		asMarkdown       bool
 		asJUnit          bool
+		dryRun           bool
 		quiet            bool
 		verbose          bool
 		runs             int
 		repeatUndo       int
 		resetCmd         string
 		faultUpstream    string
+		recordPath       string
+		replayPath       string
 		resetAfter       bool
 		maxFailRate      float64
 		envFile          string
@@ -107,9 +111,14 @@ func newVerifyCmd() *cobra.Command {
 			} else if chainPath != "" && cmd.Flags().Changed("seed") {
 				return errors.New("--seed with --chain requires --trials")
 			}
-			if watchFiles != "" {
+			if watchFiles != "" && !dryRun {
 				return runVerifyWatch(cmd, watchFiles)
 			}
+			trace, err := openTrace(traceOut)
+			if err != nil {
+				return err
+			}
+			defer trace.close()
 			if err := verify.ValidateMultiRunOptions(runs, maxFailRate); err != nil {
 				return err
 			}
@@ -130,15 +139,31 @@ func newVerifyCmd() *cobra.Command {
 			if _, err := verify.NewPhaseFilter(filterPhases, skipPhases); err != nil {
 				return err
 			}
-			fileEnv, err := loadEnvFile(envFile)
-			if err != nil {
-				return err
+			var fileEnv []string
+			if !dryRun {
+				fileEnv, err = loadEnvFile(envFile)
+				if err != nil {
+					return err
+				}
 			}
 			if suitePath != "" && envFile != "" {
 				return errors.New("--env-file is not supported with --suite")
 			}
+			if recordPath != "" || replayPath != "" {
+				switch {
+				case recordPath != "" && replayPath != "":
+					return errors.New("--record and --replay are mutually exclusive")
+				case suitePath != "" || chainPath != "" || runs > 1:
+					return errors.New("--record/--replay cannot be combined with --suite, --chain or --runs")
+				case replayPath != "" && stamp:
+					return errors.New("--stamp needs a live target, not --replay")
+				}
+			}
 
 			if suitePath != "" {
+				if dryRun {
+					return runVerifyDryRun(cmd, verify.PlanOptions{SuitePath: suitePath, Options: verify.Options{FilterPhases: filterPhases, SkipPhases: skipPhases}}, asJSON, quiet)
+				}
 				sr, err := verify.RunSuiteWithOptions(cmd.Context(), suitePath, "", verify.SuiteRunOptions{
 					FilterPhases: filterPhases,
 					SkipPhases:   skipPhases,
@@ -177,6 +202,9 @@ func newVerifyCmd() *cobra.Command {
 				default:
 					_, _ = fmt.Fprint(cmd.OutOrStdout(), md)
 				}
+				if err := trace.suite(sr); err != nil {
+					return err
+				}
 				if !sr.AllPassed {
 					return &exitCodeError{
 						code: 2,
@@ -187,7 +215,7 @@ func newVerifyCmd() *cobra.Command {
 			}
 
 			inputMap := map[string]any{}
-			if inputPath != "" {
+			if inputPath != "" && !dryRun {
 				clean := filepath.Clean(inputPath)
 				root, err := os.OpenRoot(filepath.Dir(clean))
 				if err != nil {
@@ -265,6 +293,8 @@ func newVerifyCmd() *cobra.Command {
 				Seed:             seed,
 
 				FaultProxyUpstream: faultUpstream,
+				RecordCassette:     recordPath,
+				ReplayCassette:     replayPath,
 				FilterPhases:       filterPhases,
 				SkipPhases:         skipPhases,
 			}
@@ -282,6 +312,9 @@ func newVerifyCmd() *cobra.Command {
 				return errors.New("specify --probe/--act/--undo (script mode), --manifest <path.yaml>, --chain <path.yaml>, --mcp-url <url>, or --mcp-cmd <command>")
 			}
 
+			if dryRun {
+				return runVerifyDryRun(cmd, verify.PlanOptions{Options: opts, Runs: runs, ResetCmd: resetCmd, ResetAfter: resetAfter}, asJSON, quiet)
+			}
 			if runs > 1 {
 				mr, err := verify.RunMultiTrials(cmd.Context(), verify.MultiRunOptions{
 					Runs:        runs,
@@ -294,7 +327,7 @@ func newVerifyCmd() *cobra.Command {
 				}, func(ctx context.Context, runIndex, _ int, trialEnv []string) (verify.TrialSummary, error) {
 					runOpts := opts
 					runOpts.ExtraEnv = append(append([]string(nil), fileEnv...), trialEnv...)
-					r, rErr := verify.Run(ctx, runOpts)
+					r, rErr := trace.verify(ctx, runOpts)
 					if rErr != nil {
 						return verify.TrialSummary{RunIndex: runIndex, Status: "ERROR", ExitCode: 1, Diff: rErr.Error()}, rErr
 					}
@@ -385,7 +418,7 @@ func newVerifyCmd() *cobra.Command {
 				}, func(ctx context.Context, runIndex, _ int, trialEnv []string) (verify.TrialSummary, error) {
 					runOpts := opts
 					runOpts.ExtraEnv = append([]string(nil), trialEnv...)
-					r, rErr := verify.Run(ctx, runOpts)
+					r, rErr := trace.verify(ctx, runOpts)
 					if rErr != nil {
 						return verify.TrialSummary{RunIndex: runIndex, Status: "ERROR", ExitCode: 1, Diff: rErr.Error()}, rErr
 					}
@@ -459,7 +492,7 @@ func newVerifyCmd() *cobra.Command {
 				return nil
 			}
 
-			report, err := verify.Run(cmd.Context(), opts)
+			report, err := trace.verify(cmd.Context(), opts)
 			if err != nil {
 				return err
 			}
@@ -569,11 +602,14 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().IntVar(&settleMs, "settle-ms", 0, "Wait milliseconds before probing S1/S2 for eventually consistent APIs (script mode)")
 	cmd.Flags().DurationVar(&cmdTimeout, "timeout", 30*time.Second, "Per-command execution timeout (script mode)")
 	cmd.Flags().StringVar(&faultUpstream, "fault-proxy-upstream", "", "Upstream base URL to front with a fault proxy exported as SAGAD_FAULT_PROXY_URL (script mode)")
+	cmd.Flags().StringVar(&recordPath, "record", "", "Write the target's HTTP answers, with secrets scrubbed, to this cassette file (manifest or script mode)")
+	cmd.Flags().StringVar(&replayPath, "replay", "", "Verify offline against a cassette written by --record; any unmatched request fails the run")
 	cmd.Flags().StringVar(&envFile, "env-file", "", "Path to KEY=VALUE env file for script-mode subprocesses (blank lines and # comments ignored; variables already set in the environment take precedence; values are never printed)")
 	cmd.Flags().StringVar(&watchFiles, "watch-files", "", "Glob pattern to poll for changes; re-runs verification (debounced) when matching files change, until Ctrl+C")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON report")
 	cmd.Flags().BoolVar(&asMarkdown, "markdown", false, "Emit GitHub PR comment / step summary markdown report")
 	cmd.Flags().BoolVar(&asJUnit, "junit", false, "Emit JUnit XML report for CI test tabs")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Print the redacted execution plan without running hooks, probes, subprocesses, network, DB, or writes")
 	cmd.Flags().BoolVar(&quiet, "quiet", false, "Print only a summary and errors for text output")
 	cmd.Flags().BoolVar(&verbose, "verbose", false, "Emit redacted JSON diagnostic events to stderr")
 	cmd.Flags().IntVar(&runs, "runs", 1, "Number of repeated verification trials to execute (>= 1)")
@@ -595,6 +631,7 @@ func newVerifyCmd() *cobra.Command {
 	} {
 		cmd.MarkFlagsMutuallyExclusive("chain", single)
 	}
+	cmd.Flags().StringVar(&traceOut, "trace-out", "", "Write OpenTelemetry (OTLP/JSON lines) spans for each run to this file")
 	cmd.MarkFlagsMutuallyExclusive("stamp", "filter-phase")
 	cmd.MarkFlagsMutuallyExclusive("stamp", "skip-phase")
 	return cmd

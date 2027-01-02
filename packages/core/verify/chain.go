@@ -128,6 +128,12 @@ func runChainMode(ctx context.Context, opts Options) (*Report, error) {
 		return nil, err
 	}
 	defer c.close()
+	c.runner.OnRetry = opts.events.driverRetry
+	for _, st := range c.steps {
+		if st.proxy != nil {
+			st.proxy.events = opts.events
+		}
+	}
 	if opts.ChainTrials > 0 {
 		return c.runTrials(ctx, opts.ChainTrials, opts.Seed)
 	}
