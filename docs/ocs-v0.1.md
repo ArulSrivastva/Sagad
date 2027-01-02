@@ -50,7 +50,7 @@ In addition to Draft 2020-12 schema validation and `KnownFields(true)` strict YA
 1. `SQL_TEMPLATE_INTERPOLATION`: Rejects `{{` or `}}` in PostgreSQL `sql` strings; requires `$1, $2, ...` positional parameters.
 2. `DRIVER_OPERATION_MISMATCH`: Ensures `postgres` manifests set `sql` (never `method`/`url`) and `http` manifests set `method` and `url` (never `sql`).
 3. `HTTP_URL_SCHEME`: Restricts HTTP URLs to `https://` or `http://`.
-4. `TEMPLATE_SANDBOX_VIOLATION`: Parses `url`, `bodyTemplate`, `headers`, `shadow.resourceKey`, and `shadow.forwardValue` allowing only `urlquery`, `json`, and `printf`.
+4. `TEMPLATE_SANDBOX_VIOLATION`: Parses `url`, `bodyTemplate`, `headers`, `shadow.resourceKey`, and `shadow.forwardValue` allowing only `urlquery`, `json`, `printf`, and `ne`.
 5. `SECRET_REDACTION_REQUIRED`: Requires `$.headers.<HeaderName>` in `spec.audit.redactFields` whenever a header references `.secret.`.
 6. `READ_ONLY_MUTATION_FIELDS`: Rejects `compensate` or `recallWindow` on `read_only` manifests.
 7. `RETRY_BACKOFF_INVERSION`: Requires `maxBackoffMs >= baseBackoffMs`.

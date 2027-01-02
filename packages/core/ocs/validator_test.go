@@ -1,6 +1,7 @@
 package ocs_test
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -557,6 +558,45 @@ func TestDriftWarning(t *testing.T) {
 			m.Spec.Driver = ocs.DriverPostgres
 			if got := ocs.DriftWarning(m); got != "" {
 				t.Fatal(got)
+			}
+		})
+	}
+}
+
+func TestTemplateSandboxComparisonAllowlist(t *testing.T) {
+	const manifest = `apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: tmpl.compare
+  version: 0.1.0
+spec:
+  reversibility: read_only
+  driver: http
+  inputSchema: { type: object }
+  forward:
+    timeoutMs: 1000
+    method: POST
+    url: "https://example.com"
+    bodyTemplate: '%s'
+`
+	cases := []struct {
+		name, body string
+		allowed    bool
+	}{
+		{"ne", `{{ if ne .input.a "b" }}x{{ end }}`, true},
+		{"ne_inside_range", `{{ range $k, $v := .input.a }}{{ if ne $k "b" }}{{ json $v }}{{ end }}{{ end }}`, true},
+		{"call_nested_in_ne", `{{ if ne (call .input.a) "b" }}x{{ end }}`, false},
+		{"env_nested_in_ne", `{{ if ne (env "PATH") "b" }}x{{ end }}`, false},
+		{"index", `{{ index .input.a "b" }}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, errs := ocs.ValidateBytes(tc.name+".yaml", []byte(fmt.Sprintf(manifest, tc.body)))
+			if tc.allowed && len(errs) > 0 {
+				t.Fatalf("expected manifest to validate, got %v", errs)
+			}
+			if !tc.allowed && !hasCode(errs, ocs.CodeTemplateSandbox) {
+				t.Fatalf("expected %q, got %v", ocs.CodeTemplateSandbox, errs)
 			}
 		})
 	}
