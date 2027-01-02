@@ -56,6 +56,7 @@ func newVerifyCmd() *cobra.Command {
 		faultUpstream    string
 		resetAfter       bool
 		maxFailRate      float64
+		envFile          string
 	)
 
 	cmd := &cobra.Command{
@@ -64,6 +65,13 @@ func newVerifyCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := verify.ValidateMultiRunOptions(runs, maxFailRate); err != nil {
 				return err
+			}
+			fileEnv, err := loadEnvFile(envFile)
+			if err != nil {
+				return err
+			}
+			if suitePath != "" && envFile != "" {
+				return errors.New("--env-file is not supported with --suite")
 			}
 
 			if suitePath != "" {
@@ -129,6 +137,9 @@ func newVerifyCmd() *cobra.Command {
 			if modeCount > 1 {
 				return errors.New("script mode (--probe/--act/--undo), --manifest, and --mcp-url/--mcp-cmd are mutually exclusive")
 			}
+			if envFile != "" && !hasScript {
+				return errors.New("--env-file is only supported in script mode (--probe/--act/--undo) for verify")
+			}
 			if faultUpstream != "" && !hasScript {
 				return errors.New("--fault-proxy-upstream requires script mode (--probe/--act/--undo)")
 			}
@@ -167,6 +178,7 @@ func newVerifyCmd() *cobra.Command {
 				ControlProbeCmd:  controlProbeCmd,
 				ConcurrentActCmd: concurrentActCmd,
 				IgnoreFields:     ignoreFields,
+				ExtraEnv:         fileEnv,
 				SettleMs:         settleMs,
 				Timeout:          cmdTimeout,
 				Torture:          torture,
@@ -198,7 +210,7 @@ func newVerifyCmd() *cobra.Command {
 					WarnWriter:  cmd.ErrOrStderr(),
 				}, func(ctx context.Context, runIndex, _ int, trialEnv []string) (verify.TrialSummary, error) {
 					runOpts := opts
-					runOpts.ExtraEnv = append([]string(nil), trialEnv...)
+					runOpts.ExtraEnv = append(append([]string(nil), fileEnv...), trialEnv...)
 					r, rErr := verify.Run(ctx, runOpts)
 					if rErr != nil {
 						return verify.TrialSummary{RunIndex: runIndex, Status: "ERROR", ExitCode: 1, Diff: rErr.Error()}, rErr
@@ -462,6 +474,7 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().IntVar(&settleMs, "settle-ms", 0, "Wait milliseconds before probing S1/S2 for eventually consistent APIs (script mode)")
 	cmd.Flags().DurationVar(&cmdTimeout, "timeout", 30*time.Second, "Per-command execution timeout (script mode)")
 	cmd.Flags().StringVar(&faultUpstream, "fault-proxy-upstream", "", "Upstream base URL to front with a fault proxy exported as SAGAD_FAULT_PROXY_URL (script mode)")
+	cmd.Flags().StringVar(&envFile, "env-file", "", "Path to KEY=VALUE env file for script-mode subprocesses (blank lines and # comments ignored; variables already set in the environment take precedence; values are never printed)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON report")
 	cmd.Flags().BoolVar(&asMarkdown, "markdown", false, "Emit GitHub PR comment / step summary markdown report")
 	cmd.Flags().BoolVar(&asJUnit, "junit", false, "Emit JUnit XML report for CI test tabs")
