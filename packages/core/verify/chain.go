@@ -31,6 +31,10 @@ type ChainStep struct {
 	DriftHook string `yaml:"driftHook,omitempty" json:"drift_hook,omitempty"`
 	// IgnoreFields are JSON keys or dot-paths left out when two probes are compared.
 	IgnoreFields []string `yaml:"ignoreFields,omitempty" json:"ignore_fields,omitempty"`
+	// DependsOn names earlier steps that have to run before this one when trials
+	// reorder the chain. Left out, the step stays behind the one before it; an
+	// empty list lets it move anywhere.
+	DependsOn *[]string `yaml:"dependsOn,omitempty" json:"depends_on,omitempty"`
 }
 
 // LoadChain reads and strictly parses a ChainConfig YAML file.
@@ -62,6 +66,13 @@ func LoadChain(path string) (*ChainConfig, error) {
 		}
 		if first := seen[st.Name]; first > 0 {
 			return nil, fmt.Errorf("verify: chain steps %d and %d have the same name %q", first, i+1, st.Name)
+		}
+		if st.DependsOn != nil {
+			for _, dep := range *st.DependsOn {
+				if seen[dep] == 0 {
+					return nil, fmt.Errorf("verify: chain step %d (%s) dependsOn %q, which is not an earlier step", i+1, st.Name, dep)
+				}
+			}
 		}
 		seen[st.Name] = i + 1
 	}
@@ -122,6 +133,9 @@ func runChainMode(ctx context.Context, opts Options) (*Report, error) {
 		if st.proxy != nil {
 			st.proxy.events = opts.events
 		}
+	}
+	if opts.ChainTrials > 0 {
+		return c.runTrials(ctx, opts.ChainTrials, opts.Seed)
 	}
 	return c.run(ctx)
 }
