@@ -56,6 +56,21 @@ In addition to Draft 2020-12 schema validation and `KnownFields(true)` strict YA
 7. `RETRY_BACKOFF_INVERSION`: Requires `maxBackoffMs >= baseBackoffMs`.
 8. `DRIFT_CHECK_INCOMPLETE`: Requires `driftCheck.expression` for `http` or a `WHERE` clause in `compensate.sql` for `postgres` when `driftCheck.mode == "strict_cas"`. The expression compares `current.`, `preflight.`, `forward.`, and `input.` fields; use `input.` when the write returns no body.
 
+## Extract schema drift (`sagactl verify`)
+
+When verifying an `http` manifest, every path in `preflight.extract`, `forward.extract`, and `compensate.extract` is checked against the responses the target actually sends. A path that does not resolve adds a failing `EXTRACT_SCHEMA_DRIFT` row naming the step, key, and path. The row appears only on failure. A path that indexes an empty or `null` list is not reported.
+
+To also check types, declare `extractTypes` beside `extract`, using `string`, `number`, `boolean`, `object`, or `array`. A declared key must not be `null`.
+
+```yaml
+preflight:
+  extract:
+    story_id: "$.id"
+    prior_state_id: "$.workflow_state_id"
+  extractTypes:
+    prior_state_id: number
+```
+
 ## MCP driver transports (`driver: mcp`)
 
 Each MCP operation picks exactly one transport:

@@ -205,6 +205,17 @@ func runStaticLints(file string, m *Manifest) []ValidationError {
 		prefix := "spec." + item.name
 		op := item.op
 
+		for key := range op.ExtractTypes {
+			if _, ok := op.Extract[key]; !ok {
+				errs = append(errs, ValidationError{
+					File:    file,
+					Code:    CodeExtractTypesInvalid,
+					Field:   prefix + ".extractTypes." + key,
+					Message: "extractTypes names a key that extract does not declare",
+				})
+			}
+		}
+
 		switch m.Spec.Driver {
 		case DriverPostgres:
 			// Lint 2: DRIVER_OPERATION_MISMATCH

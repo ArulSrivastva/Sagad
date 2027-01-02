@@ -144,7 +144,11 @@
           "type": "array",
           "items": { "type": "integer", "minimum": 400, "maximum": 499 }
         },
-        "extract": { "type": "object", "additionalProperties": { "type": "string" } }
+        "extract": { "type": "object", "additionalProperties": { "type": "string" } },
+        "extractTypes": {
+          "type": "object",
+          "additionalProperties": { "enum": ["string", "number", "boolean", "object", "array"] }
+        }
       }
     },
     "LeftoverList": {

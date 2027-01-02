@@ -957,7 +957,7 @@ func formatExactRat(r *big.Rat, samples ...any) string {
 func (o Options) newCallKey() string {
 	var b [8]byte
 	if o.tape != nil {
-		binary.BigEndian.PutUint64(b[:], uint64(o.nextID()))
+		binary.BigEndian.PutUint64(b[:], uint64(o.nextID())) //nolint:gosec // monotonic positive counter
 	} else {
 		_, _ = rand.Read(b[:])
 	}

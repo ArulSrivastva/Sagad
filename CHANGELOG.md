@@ -6,11 +6,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 ## [Unreleased]
 
 ### Added
+- Postmark `postmark.emails.send` OCS connector (`delayed_recall`, 60s window) with strict wire-shape mock tests.
 - `sagactl report --notify-webhook <url>` sends a redacted failure summary with SSRF blocking, retries, and optional HMAC-SHA256 signing (`SAGAD_NOTIFY_WEBHOOK_SECRET`).
 - `sagactl init [--template http|postgres] [--dir <path>] [--force]` to scaffold starter probe, control probe, act, undo, and reset scripts.
 - `examples/staging-pairing-kit/` 15-minute live pairing templates (Postgres probe, canary control probe, HTTP JSON probe, idempotent fixture reset, and staging verify wrapper) with syntax validation tests.
 - `assets/demo.tape` and `assets/README.md` for regenerating the `sagactl demo` terminal GIF via Charm VHS.
 - Governance and front-door docs: `ROADMAP.md`, `CHANGELOG.md`, `CODE_OF_CONDUCT.md`, `.github/CODEOWNERS`, and `.github/ISSUE_TEMPLATE/broken_undo_target.yml`.
+- SendGrid `sendgrid.mail.send` OCS connector (`delayed_recall`, 60s window) with strict wire-shape mock tests.
 
 ## [0.3.2] - 2026-12-29
 
