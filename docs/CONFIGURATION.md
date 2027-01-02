@@ -291,6 +291,10 @@ with client.run() as run:
 # SAGAD_SECRET_GITHUB_TOKEN / GITHUB_TOKEN, SAGAD_SECRET_LINEAR_API_KEY, SAGAD_SECRET_SLACK_BOT_TOKEN, SAGAD_GITHUB_MOCK_URL, etc.)
 sagactl verify --suite examples/verify-suite/suite.yaml --report-out verify-report.md
 
+# Verify up to 4 targets at once. Results stay in suite file order. Leave the
+# default of 1 if two targets write to the same sandbox records.
+sagactl verify --suite examples/verify-suite/suite.yaml --concurrency 4
+
 # Env-gated live tests: set SAGAD_STRIPE_TEST_KEY, SAGAD_TEST_POSTGRES_DSN,
 # and/or GITHUB_TOKEN + SAGAD_GITHUB_SANDBOX_REPO
 make verify-live

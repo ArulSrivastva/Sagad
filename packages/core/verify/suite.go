@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
@@ -82,6 +83,8 @@ func LoadSuite(path string) (*SuiteConfig, error) {
 type SuiteRunOptions struct {
 	FilterPhases []PhaseName
 	SkipPhases   []PhaseName
+	// Concurrency is the number of targets in flight; zero means one.
+	Concurrency int
 }
 
 // RunSuite executes every entry in a SuiteConfig YAML file and returns the aggregated report.
@@ -89,12 +92,26 @@ func RunSuite(ctx context.Context, suitePath string, baseDir string) (*SuiteRepo
 	return RunSuiteWithOptions(ctx, suitePath, baseDir, SuiteRunOptions{})
 }
 
+// RunSuiteConcurrent is RunSuite with up to concurrency targets in flight.
+func RunSuiteConcurrent(ctx context.Context, suitePath string, baseDir string, concurrency int) (*SuiteReport, error) {
+	if concurrency < 1 {
+		return nil, fmt.Errorf("verify: concurrency must be >= 1, got %d", concurrency)
+	}
+	return RunSuiteWithOptions(ctx, suitePath, baseDir, SuiteRunOptions{Concurrency: concurrency})
+}
+
 // RunSuiteWithOptions executes every entry in a SuiteConfig YAML file with optional
 // phase filtering and returns the aggregated report.
+//
+// Entries are reported in suite file order whatever order they finish in. Each
+// target gets its own SQLite ledger, but targets that write to the same sandbox
+// records can still see each other. If ctx is cancelled, no further target is
+// started, the workers are waited for, and ctx.Err() is returned.
 func RunSuiteWithOptions(ctx context.Context, suitePath string, baseDir string, runOpts SuiteRunOptions) (*SuiteReport, error) {
 	if _, err := NewPhaseFilter(runOpts.FilterPhases, runOpts.SkipPhases); err != nil {
 		return nil, err
 	}
+	concurrency := max(runOpts.Concurrency, 1)
 	cfg, err := LoadSuite(suitePath)
 	if err != nil {
 		return nil, err
@@ -111,99 +128,131 @@ func RunSuiteWithOptions(ctx context.Context, suitePath string, baseDir string, 
 		sr.SuiteName = filepath.Base(suitePath)
 	}
 
-	for _, entry := range cfg.Targets {
-		input := entry.Input
-		if input == nil {
-			input = map[string]any{}
-		}
-		if entry.InputFile != "" {
-			inPath := resolveSuitePath(baseDir, entry.InputFile)
-			clean := filepath.Clean(inPath)
-			root, rErr := os.OpenRoot(filepath.Dir(clean))
-			if rErr == nil {
-				raw, readErr := root.ReadFile(filepath.Base(clean))
-				_ = root.Close()
-				if readErr == nil {
-					_ = json.Unmarshal(raw, &input)
+	entries := make([]SuiteEntryReport, len(cfg.Targets))
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for range min(concurrency, len(cfg.Targets)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				if ctx.Err() == nil {
+					entries[i] = runSuiteEntry(ctx, baseDir, cfg.Targets[i], runOpts)
 				}
 			}
+		}()
+	}
+dispatch:
+	for i := range cfg.Targets {
+		select {
+		case jobs <- i:
+		case <-ctx.Done():
+			break dispatch
 		}
-
-		targetURL := entry.TargetURL
-		if targetURL == "" && entry.TargetURLEnv != "" {
-			targetURL = os.Getenv(entry.TargetURLEnv)
-		}
-		pgDSN := ""
-		if entry.PostgresDSNEnv != "" {
-			pgDSN = os.Getenv(entry.PostgresDSNEnv)
-		}
-
-		opts := Options{
-			Input:            input,
-			TargetURL:        targetURL,
-			PostgresDSN:      pgDSN,
-			StripeTestKeyEnv: entry.StripeTestKeyEnv,
-			MCPURL:           entry.MCPURL,
-			ActionTool:       entry.ActionTool,
-			UndoTool:         entry.UndoTool,
-			ProbeTool:        entry.ProbeTool,
-			FilterPhases:     runOpts.FilterPhases,
-			SkipPhases:       runOpts.SkipPhases,
-		}
-		driver := entry.Driver
-		repro := ""
-		if entry.MCPURL != "" {
-			opts.Mode = ModeMCP
-			if driver == "" {
-				driver = string(ocs.DriverMCP)
-			}
-			repro = fmt.Sprintf("sagactl verify --mcp-url %s --action-tool %s --undo-tool %s", entry.MCPURL, entry.ActionTool, entry.UndoTool)
-		} else {
-			opts.Mode = ModeManifest
-			opts.ManifestPath = resolveSuitePath(baseDir, entry.Manifest)
-			if driver == "" {
-				if m, errs := ocs.ValidateFile(opts.ManifestPath); len(errs) == 0 && m != nil {
-					driver = string(m.Spec.Driver)
-				}
-			}
-			repro = fmt.Sprintf("sagactl verify --manifest %s", entry.Manifest)
-			if targetURL != "" {
-				repro += fmt.Sprintf(" --target-url %s", targetURL)
-			}
-		}
-
-		name := entry.Name
-		if name == "" {
-			name = entry.ActionTool
-			if name == "" {
-				name = entry.Manifest
-			}
-		}
-
-		er := SuiteEntryReport{
-			Name:         name,
-			Driver:       driver,
-			KnownCaveats: entry.KnownCaveats,
-			ReproCommand: repro,
-		}
-
-		report, runErr := Run(ctx, opts)
-		if runErr != nil {
-			er.Verdict = "ERROR"
-			er.Error = runErr.Error()
+	}
+	close(jobs)
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sr.Entries = entries
+	for _, e := range entries {
+		if e.Verdict != "PASS" {
 			sr.AllPassed = false
-		} else {
-			er.Report = report
-			if report.AllPassed {
-				er.Verdict = "PASS"
-			} else {
-				er.Verdict = "FAIL"
-				sr.AllPassed = false
-			}
 		}
-		sr.Entries = append(sr.Entries, er)
 	}
 	return sr, nil
+}
+
+func runSuiteEntry(ctx context.Context, baseDir string, entry SuiteEntry, runOpts SuiteRunOptions) SuiteEntryReport {
+	input := entry.Input
+	if input == nil {
+		input = map[string]any{}
+	}
+	if entry.InputFile != "" {
+		inPath := resolveSuitePath(baseDir, entry.InputFile)
+		clean := filepath.Clean(inPath)
+		root, rErr := os.OpenRoot(filepath.Dir(clean))
+		if rErr == nil {
+			raw, readErr := root.ReadFile(filepath.Base(clean))
+			_ = root.Close()
+			if readErr == nil {
+				_ = json.Unmarshal(raw, &input)
+			}
+		}
+	}
+
+	targetURL := entry.TargetURL
+	if targetURL == "" && entry.TargetURLEnv != "" {
+		targetURL = os.Getenv(entry.TargetURLEnv)
+	}
+	pgDSN := ""
+	if entry.PostgresDSNEnv != "" {
+		pgDSN = os.Getenv(entry.PostgresDSNEnv)
+	}
+
+	opts := Options{
+		Input:            input,
+		TargetURL:        targetURL,
+		PostgresDSN:      pgDSN,
+		StripeTestKeyEnv: entry.StripeTestKeyEnv,
+		MCPURL:           entry.MCPURL,
+		ActionTool:       entry.ActionTool,
+		UndoTool:         entry.UndoTool,
+		ProbeTool:        entry.ProbeTool,
+		FilterPhases:     runOpts.FilterPhases,
+		SkipPhases:       runOpts.SkipPhases,
+	}
+	driver := entry.Driver
+	repro := ""
+	if entry.MCPURL != "" {
+		opts.Mode = ModeMCP
+		if driver == "" {
+			driver = string(ocs.DriverMCP)
+		}
+		repro = fmt.Sprintf("sagactl verify --mcp-url %s --action-tool %s --undo-tool %s", entry.MCPURL, entry.ActionTool, entry.UndoTool)
+	} else {
+		opts.Mode = ModeManifest
+		opts.ManifestPath = resolveSuitePath(baseDir, entry.Manifest)
+		if driver == "" {
+			if m, errs := ocs.ValidateFile(opts.ManifestPath); len(errs) == 0 && m != nil {
+				driver = string(m.Spec.Driver)
+			}
+		}
+		repro = fmt.Sprintf("sagactl verify --manifest %s", entry.Manifest)
+		if targetURL != "" {
+			repro += fmt.Sprintf(" --target-url %s", targetURL)
+		}
+	}
+
+	name := entry.Name
+	if name == "" {
+		name = entry.ActionTool
+		if name == "" {
+			name = entry.Manifest
+		}
+	}
+
+	er := SuiteEntryReport{
+		Name:         name,
+		Driver:       driver,
+		KnownCaveats: entry.KnownCaveats,
+		ReproCommand: repro,
+	}
+
+	report, runErr := Run(ctx, opts)
+	if runErr != nil {
+		er.Verdict = "ERROR"
+		er.Error = runErr.Error()
+	} else {
+		er.Report = report
+		if report.AllPassed {
+			er.Verdict = "PASS"
+		} else {
+			er.Verdict = "FAIL"
+		}
+	}
+	return er
 }
 
 func resolveSuitePath(baseDir, p string) string {
