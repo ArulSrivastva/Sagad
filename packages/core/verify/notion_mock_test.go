@@ -82,6 +82,7 @@ func isValidNotionPageID(id string) bool {
 	return true
 }
 
+//nolint:unparam // helper takes initialArchived for clarity at call sites
 func newStrictNotionMock(t *testing.T, initialArchived, lyingUndo bool) (*httptest.Server, *notionMockState) {
 	t.Helper()
 	st := &notionMockState{

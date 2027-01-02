@@ -13,6 +13,7 @@ const (
 	VerdictChanged    Verdict = "CHANGED"
 	VerdictFail       Verdict = "FAIL"
 	VerdictUnverified Verdict = "UNVERIFIED"
+	VerdictNoRetry    Verdict = "NO_RETRY"
 )
 
 // JournalRow is a single committed row change (or TRUNCATE) recorded by triggers.

@@ -5,22 +5,29 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/ArulSrivastva/Sagad/packages/core/redact"
 )
 
-// BuildBaseline constructs a Baseline from normalized writes.
+// BuildBaseline constructs a Baseline from normalized writes with deterministic sorting.
 func BuildBaseline(name, catalogHash string, norm []NormalizedWrite, opts NormalizeOptions) Baseline {
 	summary := make(map[string]int)
 	for _, w := range norm {
 		summary[w.Table+" "+strings.ToLower(w.Op)]++
 	}
+	ignoreCols := slices.Clone(opts.IgnoreCols)
+	maskCols := slices.Clone(opts.MaskCols)
+	sort.Strings(ignoreCols)
+	sort.Strings(maskCols)
 	return Baseline{
-		Name:        name,
+		Name:        redact.Scrub(name),
 		CatalogHash: catalogHash,
-		IgnoreCols:  opts.IgnoreCols,
-		MaskCols:    opts.MaskCols,
+		IgnoreCols:  ignoreCols,
+		MaskCols:    maskCols,
 		Writes:      norm,
 		Summary:     summary,
 		RecordedAt:  time.Now().UTC().Format(time.RFC3339),

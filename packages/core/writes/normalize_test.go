@@ -188,3 +188,33 @@ func TestNormalizeNumericIDDoesNotCorruptAmountAndCompactsUpdates(t *testing.T) 
 		t.Fatalf("expected status paid->refunded in compact UPDATE diff, got old=%#v new=%#v", norm[2].OldRow, norm[2].NewRow)
 	}
 }
+
+func TestNormalizeNeverMasksPreSeededCustomerSwap(t *testing.T) {
+	baseRows := []JournalRow{
+		{
+			Seq:    1,
+			Table:  "public.refunds",
+			Op:     "INSERT",
+			PK:     map[string]any{"id": json.Number("501")},
+			NewRow: map[string]any{"id": json.Number("501"), "customer_id": json.Number("42"), "amount_cents": json.Number("1000")},
+		},
+	}
+	wrongCustomerRows := []JournalRow{
+		{
+			Seq:    1,
+			Table:  "public.refunds",
+			Op:     "INSERT",
+			PK:     map[string]any{"id": json.Number("502")},
+			NewRow: map[string]any{"id": json.Number("502"), "customer_id": json.Number("99"), "amount_cents": json.Number("1000")},
+		},
+	}
+	base := BuildBaseline("refund", "h1", Normalize(baseRows, NormalizeOptions{}), NormalizeOptions{})
+	seen := Normalize(wrongCustomerRows, NormalizeOptions{})
+	if seen[0].NewRow["customer_id"] != json.Number("99") {
+		t.Fatalf("pre-seeded customer_id must not be relabeled, got %#v", seen[0].NewRow["customer_id"])
+	}
+	res := Compare(base, seen, false, "")
+	if res.Verdict != VerdictChanged || res.ExitCode() != 2 {
+		t.Fatalf("expected CHANGED when pre-seeded customer_id changes 42->99, got %+v", res)
+	}
+}

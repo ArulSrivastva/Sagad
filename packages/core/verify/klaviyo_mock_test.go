@@ -223,6 +223,7 @@ func klaviyoManifestPath() string {
 	return filepath.Join("..", "..", "..", "compensators", "klaviyo", "list_profile_membership.yaml")
 }
 
+//nolint:unparam // returns store for symmetry with sibling connector test helpers
 func newKlaviyoTestRuntime(t *testing.T, targetURL, apiKey string) (*ocs.Manifest, *ledger.SQLiteStore, *runner.Runner, *gateway.Executor) {
 	t.Helper()
 	ctx := context.Background()

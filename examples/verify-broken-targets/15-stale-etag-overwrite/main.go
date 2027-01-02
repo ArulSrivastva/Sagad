@@ -36,7 +36,7 @@ func runScenario(enforceETag bool) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if enforceETag && r.Header.Get("If-Match") != currentETag {
 			w.WriteHeader(http.StatusPreconditionFailed)
-			fmt.Fprintln(w, "412 Precondition Failed")
+			_, _ = fmt.Fprintln(w, "412 Precondition Failed")
 			return
 		}
 
@@ -44,7 +44,7 @@ func runScenario(enforceETag bool) {
 		currentETag = `"v3"`
 
 		w.WriteHeader(http.StatusOK)
-		fmt.Fprintln(w, "200 OK")
+		_, _ = fmt.Fprintln(w, "200 OK")
 	})
 
 	req := httptest.NewRequest(http.MethodPut, "/resource", nil)

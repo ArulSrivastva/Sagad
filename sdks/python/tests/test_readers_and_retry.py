@@ -206,6 +206,22 @@ class TestReadersAndPairedRetryControls(unittest.TestCase):
 
         res = run_with_lost_response(charge, idempotency_key="lr-1")
         self.assertTrue(res.retried)
+        self.assertEqual(res.verdict, "COMPLETED")
         self.assertEqual(calls, ["lr-1", "lr-1"])
         self.assertEqual(res.first_result, 1)
         self.assertEqual(res.retry_result, 1)
+
+        # If retry raises without completing, must report NO_RETRY (never COMPLETED).
+        attempt = 0
+
+        def crash_on_retry(*, idempotency_key: str) -> int:
+            nonlocal attempt
+            attempt += 1
+            if attempt > 1:
+                raise RuntimeError("boom on retry")
+            return 1
+
+        no_retry = run_with_lost_response(crash_on_retry, idempotency_key="lr-2")
+        self.assertFalse(no_retry.retried)
+        self.assertEqual(no_retry.verdict, "NO_RETRY")
+        self.assertIn("boom on retry", no_retry.retry_error)

@@ -234,13 +234,38 @@ func newWritesCheckCmd() *cobra.Command {
 			if err := runWritesSubcmd(cmd.Context(), subArgs, "check", callKey); err != nil {
 				return fmt.Errorf("check command failed: %w", err)
 			}
-			if fault == "lost-response" {
-				// Simulate lost response after commit by retrying with the same call key.
-				if err := runWritesSubcmd(cmd.Context(), subArgs, "lost-response-retry", callKey); err != nil {
-					return fmt.Errorf("lost-response retry failed: %w", err)
+			switch fault {
+			case "":
+				// normal baseline check
+			case "duplicate-delivery":
+				// Re-deliver the same payload/idempotency key twice.
+				if err := runWritesSubcmd(cmd.Context(), subArgs, "duplicate-delivery", callKey); err != nil {
+					return fmt.Errorf("duplicate-delivery call failed: %w", err)
 				}
-			} else if fault != "" {
-				return fmt.Errorf("unsupported --fault %q (supported: lost-response)", fault)
+			case "lost-response":
+				// First call committed; simulate lost response by invoking retry.
+				// If the retry exits non-zero without completing, report explicit NO_RETRY (never PASS).
+				if err := runWritesSubcmd(cmd.Context(), subArgs, "lost-response-retry", callKey); err != nil {
+					res := writes.CheckResult{
+						Name:    name,
+						Verdict: writes.VerdictNoRetry,
+						Fault:   fault,
+						NoRetry: true,
+						Reason:  fmt.Sprintf("retry command failed without completing after lost response: %v", err),
+					}
+					switch strings.ToLower(strings.TrimSpace(format)) {
+					case "json":
+						jb, _ := res.FormatJSON()
+						_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(jb))
+					case "markdown", "md":
+						_, _ = fmt.Fprint(cmd.OutOrStdout(), res.FormatMarkdown())
+					default:
+						_, _ = fmt.Fprint(cmd.OutOrStdout(), res.FormatText())
+					}
+					return &exitCodeError{code: 2, err: fmt.Errorf("write diff NO_RETRY: %s", res.Reason)}
+				}
+			default:
+				return fmt.Errorf("unsupported --fault %q (supported: lost-response, duplicate-delivery)", fault)
 			}
 			rows, catChanged, _, err := writes.ReadJournal(cmd.Context(), pool, schemas)
 			if err != nil {
@@ -272,7 +297,7 @@ func newWritesCheckCmd() *cobra.Command {
 	cmd.Flags().StringVar(&schemasRaw, "schemas", "", "Optional comma-separated schemas to watch")
 	cmd.Flags().StringVar(&ignoreColsRaw, "ignore-cols", "", "Extra comma-separated columns to ignore")
 	cmd.Flags().StringVar(&maskColsRaw, "mask-cols", "", "Extra comma-separated columns to mask")
-	cmd.Flags().StringVar(&fault, "fault", "", "Optional fault to inject: lost-response")
+	cmd.Flags().StringVar(&fault, "fault", "", "Optional fault to inject: lost-response or duplicate-delivery")
 	cmd.Flags().StringVar(&format, "format", "text", "Output format: text, json, or markdown")
 	return cmd
 }

@@ -50,6 +50,10 @@ CREATE TABLE sagad_writes_it.events (
     PRIMARY KEY (id, bucket)
 ) PARTITION BY RANGE (bucket);
 CREATE TABLE sagad_writes_it.events_p1 PARTITION OF sagad_writes_it.events FOR VALUES FROM (0) TO (10);
+CREATE TABLE sagad_writes_it.audit_events (
+    event TEXT NOT NULL,
+    detail TEXT NOT NULL
+);
 `
 	if _, err := pool.Exec(ctx, setupSQL); err != nil {
 		t.Fatalf("setup schema: %v", err)
@@ -82,6 +86,10 @@ CREATE TABLE sagad_writes_it.events_p1 PARTITION OF sagad_writes_it.events FOR V
 	}
 	if _, err := pool.Exec(ctx, `TRUNCATE TABLE sagad_writes_it.events_p1`); err != nil {
 		t.Fatalf("truncate partition: %v", err)
+	}
+	// PK-less table insert must be captured cleanly with PK == nil.
+	if _, err := pool.Exec(ctx, `INSERT INTO sagad_writes_it.audit_events (event, detail) VALUES ('refund', 'ok')`); err != nil {
+		t.Fatalf("insert pk-less audit_events: %v", err)
 	}
 
 	// 2. Rolled-back write MUST NOT appear in journal.

@@ -75,6 +75,7 @@ func (s *vercelMockState) envExists(id string) bool {
 	return ok
 }
 
+//nolint:unparam // ok flag mirrors map lookup convention for callers
 func (s *vercelMockState) getEnv(id string) (vercelEnvRecord, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
