@@ -18,6 +18,7 @@ import (
 func newVerifyCmd() *cobra.Command {
 	var (
 		manifestPath     string
+		traceOut         string
 		suitePath        string
 		chainPath        string
 		reportOut        string
@@ -67,6 +68,11 @@ func newVerifyCmd() *cobra.Command {
 			if watchFiles != "" {
 				return runVerifyWatch(cmd, watchFiles)
 			}
+			trace, err := openTrace(traceOut)
+			if err != nil {
+				return err
+			}
+			defer trace.close()
 			if err := verify.ValidateMultiRunOptions(runs, maxFailRate); err != nil {
 				return err
 			}
@@ -98,6 +104,9 @@ func newVerifyCmd() *cobra.Command {
 					_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(b))
 				default:
 					_, _ = fmt.Fprint(cmd.OutOrStdout(), md)
+				}
+				if err := trace.suite(sr); err != nil {
+					return err
 				}
 				if !sr.AllPassed {
 					return &exitCodeError{
@@ -215,7 +224,7 @@ func newVerifyCmd() *cobra.Command {
 				}, func(ctx context.Context, runIndex, _ int, trialEnv []string) (verify.TrialSummary, error) {
 					runOpts := opts
 					runOpts.ExtraEnv = append(append([]string(nil), fileEnv...), trialEnv...)
-					r, rErr := verify.Run(ctx, runOpts)
+					r, rErr := trace.verify(ctx, runOpts)
 					if rErr != nil {
 						return verify.TrialSummary{RunIndex: runIndex, Status: "ERROR", ExitCode: 1, Diff: rErr.Error()}, rErr
 					}
@@ -301,7 +310,7 @@ func newVerifyCmd() *cobra.Command {
 				}, func(ctx context.Context, runIndex, _ int, trialEnv []string) (verify.TrialSummary, error) {
 					runOpts := opts
 					runOpts.ExtraEnv = append([]string(nil), trialEnv...)
-					r, rErr := verify.Run(ctx, runOpts)
+					r, rErr := trace.verify(ctx, runOpts)
 					if rErr != nil {
 						return verify.TrialSummary{RunIndex: runIndex, Status: "ERROR", ExitCode: 1, Diff: rErr.Error()}, rErr
 					}
@@ -375,7 +384,7 @@ func newVerifyCmd() *cobra.Command {
 				return nil
 			}
 
-			report, err := verify.Run(cmd.Context(), opts)
+			report, err := trace.verify(cmd.Context(), opts)
 			if err != nil {
 				return err
 			}
@@ -498,5 +507,6 @@ func newVerifyCmd() *cobra.Command {
 	} {
 		cmd.MarkFlagsMutuallyExclusive("chain", single)
 	}
+	cmd.Flags().StringVar(&traceOut, "trace-out", "", "Write OpenTelemetry (OTLP/JSON lines) spans for each run to this file")
 	return cmd
 }

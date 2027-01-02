@@ -29,6 +29,7 @@ import (
 // Options configures a `sagactl verify` run.
 type Options struct {
 	Mode             Mode
+	events           *eventLog // retries and injected faults, for traces
 	ManifestPath     string
 	Input            map[string]any
 	TargetURL        string
@@ -68,7 +69,14 @@ type Options struct {
 }
 
 // Run executes the deterministic fault matrix and returns a Report.
-func Run(ctx context.Context, opts Options) (*Report, error) {
+func Run(ctx context.Context, opts Options) (report *Report, err error) {
+	events, start := &eventLog{}, time.Now()
+	opts.events = events
+	defer func() {
+		if report != nil {
+			report.startedAt, report.endedAt, report.events = start, time.Now(), events.events
+		}
+	}()
 	if opts.Input == nil {
 		opts.Input = map[string]any{}
 	}
@@ -134,6 +142,7 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			return nil, fmt.Errorf("verify: start fault proxy: %w", err)
 		}
 		defer proxy.close()
+		proxy.events = opts.events
 		testManifest = cloneManifestWithTarget(m, proxy.url())
 	}
 
@@ -147,6 +156,7 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		secretMap[m.Spec.CredentialRef] = opts.PostgresDSN
 	}
 	r := runner.NewRunner(fallbackSecretProvider{overrides: secretMap})
+	r.OnRetry = opts.events.driverRetry
 	r.RegisterDriver(ocs.DriverHTTP, runner.NewHTTPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: true}))
 	mcpDriver := runner.NewMCPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: true})
 	defer func() { _ = mcpDriver.Close() }()
@@ -310,6 +320,7 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusFail, fmt.Sprintf("post-forward probe S1 failed: %v", err), s0, ""
 		}
 		// Replay exact same call with identical ClientCallKey through gateway.
+		opts.events.add("retry", "kind", "client_replay")
 		r2, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
 			RunID:         runID,
 			AgentID:       "verifier",
@@ -451,6 +462,7 @@ func runManifestMode(ctx context.Context, opts Options) (*Report, error) {
 		}); err != nil {
 			return StatusFail, fmt.Sprintf("forward failed: %v", err), "", ""
 		}
+		opts.events.add("fault_injection", "fault", "concurrent_drift")
 		if err := runDriftHook(ctx, opts.DriftHook); err != nil {
 			return StatusFail, fmt.Sprintf("drift hook failed: %v", err), "", ""
 		}
@@ -901,6 +913,8 @@ func runTimedPhase(name PhaseName, fn func() (PhaseStatus, string, string, strin
 	start := time.Now()
 	status, detail, before, after := fn()
 	return PhaseResult{
+		startedAt:  start,
+		endedAt:    time.Now(),
 		Phase:      name,
 		Status:     status,
 		DurationMs: time.Since(start).Milliseconds(),

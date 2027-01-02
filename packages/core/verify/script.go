@@ -77,6 +77,7 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 			return nil, err
 		}
 		defer p.close()
+		p.events = opts.events
 		proxy = p
 	}
 
@@ -245,6 +246,7 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 			return StatusSkip, "skipped because HAPPY_PATH_ROUNDTRIP did not establish baseline", "", ""
 		}
 		_, s0Val := ParseNormalizedState(lastS0, opts.IgnoreFields)
+		opts.events.add("retry", "kind", "undo_repeat")
 		if _, err := execCmd("undo_repeat", opts.UndoCmd, lastKey, lastActStdout); err != nil {
 			return StatusFail, fmt.Sprintf("repeated undo failed: %v", err), lastS0, ""
 		}
@@ -292,6 +294,7 @@ func runScriptMode(ctx context.Context, opts Options) (*Report, error) {
 		if err != nil {
 			return StatusFail, fmt.Sprintf("probe S1a after first act failed: %v", err), s0, ""
 		}
+		opts.events.add("retry", "kind", "client_replay")
 		if _, err := execCmd("dedup_act_2", opts.ActCmd, key, ""); err != nil {
 			return StatusFail, fmt.Sprintf("retry act with identical SAGAD_CALL_KEY failed: %v", err), s0, s1a
 		}

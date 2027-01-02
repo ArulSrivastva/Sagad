@@ -274,6 +274,19 @@ with client.run() as run:
 
 ---
 
+## Trace Export (`--trace-out`)
+
+`sagactl verify` and `sagactl score` can write what they did as OpenTelemetry spans, without any OpenTelemetry SDK.
+
+```bash
+sagactl verify --probe ./probe.sh --act ./act.sh --undo ./undo.sh --trace-out verify-trace.jsonl
+sagactl score --probe ./probe.sh --task ./task.sh --trace-out score-trace.jsonl
+```
+
+Each line is one OTLP/JSON trace request, which the Collector's `otlpjsonfile` receiver reads: a root span per run (per trial with `--runs`, per target with `--suite`) and a child per phase, or per probe and task for `score`. Phase spans carry `retry` and `fault_injection` events. Attribute values go through the same redaction as reports. The file is overwritten on every invocation, including each re-run under `--watch-files`, and `sagactl score compare` does not write one.
+
+---
+
 ## Multi-API Verification Suites & Live Sandbox
 
 ```bash
