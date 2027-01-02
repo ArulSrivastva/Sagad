@@ -1,0 +1,56 @@
+# Copy this example into your project's .gitlab-ci.yml.
+# Replace each ./ci/... script path below with your application-specific scripts.
+
+stages:
+  - test
+
+default:
+  image: golang:1.26
+
+.sagad_setup:
+  before_script:
+    - export PATH="$PATH:$(go env GOPATH)/bin"
+    - go install github.com/ArulSrivastva/Sagad/cmd/sagactl@v0.3.1
+    - mkdir -p reports
+
+sagad-verify:
+  stage: test
+  extends: .sagad_setup
+  script:
+    - |
+      sagactl verify \
+        --probe ./ci/probe.sh \
+        --act ./ci/act.sh \
+        --undo ./ci/undo.sh \
+        --leftovers-out reports/sagad-leftovers.json \
+        --junit-out reports/sagad-verify.xml
+  artifacts:
+    when: always
+    reports:
+      junit:
+        - reports/sagad-verify.xml
+    paths:
+      - reports/
+
+sagad-score:
+  stage: test
+  extends: .sagad_setup
+  script:
+    - |
+      sagactl score \
+        --probe ./ci/read_target.sh \
+        --control-probe ./ci/read_canary.sh \
+        --task ./ci/run_agent.sh \
+        --reset ./ci/reset_fixture.sh \
+        --runs 3 \
+        --ignore-fields updated_at \
+        --min-score 100 \
+        --junit reports/sagad-score.xml \
+        --report-out reports/sagad-score.json
+  artifacts:
+    when: always
+    reports:
+      junit:
+        - reports/sagad-score.xml
+    paths:
+      - reports/
