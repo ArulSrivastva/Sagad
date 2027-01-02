@@ -1,0 +1,59 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: sendgrid.mail.send
+  version: 0.1.0
+  description: Sends a plain text email via SendGrid after a 60s outbox recall window. Once dispatched it cannot be recalled.
+  owner: community-connectors
+spec:
+  # delayed_recall is enforced by the Sagad outbox: the request is held locally
+  # and cancelled on rollback. There is no compensate step because a delivered
+  # email cannot be unsent.
+  reversibility: delayed_recall
+  driver: http
+  recallWindow: 60s
+  credentialRef: secret://sendgrid/api_key
+  # The send endpoint has no idempotency key, so a retry could deliver the same
+  # email twice.
+  retryPolicy:
+    maxAttempts: 1
+  inputSchema:
+    type: object
+    required: ["from", "to", "subject", "text"]
+    additionalProperties: false
+    properties:
+      from:
+        type: string
+        minLength: 3
+      to:
+        type: string
+        minLength: 3
+      subject:
+        type: string
+        minLength: 1
+        maxLength: 200
+      text:
+        type: string
+        minLength: 1
+  # SendGrid answers 202 with an empty body, so there is no output to extract.
+  forward:
+    timeoutMs: 5000
+    method: POST
+    url: "https://api.sendgrid.com/v3/mail/send"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+    bodyTemplate: '{"personalizations":[{"to":[{"email":{{ json .input.to }}}]}],"from":{"email":{{ json .input.from }}},"subject":{{ json .input.subject }},"content":[{"type":"text/plain","value":{{ json .input.text }}}]}'
+  audit:
+    redactFields:
+      - "$.headers.Authorization"
+      - "$.input.from"
+      - "$.input.to"
+      - "$.input.subject"
+      - "$.input.text"
+    retentionClass: pii
+  shadow:
+    resourceKey: "sendgrid_email:{{ .input.subject }}"
+    field: "sent"
+    initialValue: false
+    forwardValue: true
