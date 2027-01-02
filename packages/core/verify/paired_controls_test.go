@@ -183,26 +183,28 @@ func TestPairedPositiveAndNegativeVerdictsWithDistinctCanary(t *testing.T) {
 		})
 	}
 
-	// Score paired canary check: distinct canary value (50000 vs 10000).
+	// Score paired canary check: distinct target (10000) vs canary (50000).
+	// A correct run whose target changes 10000 -> 11000 while canary stays 50000 MUST pass 100/100.
 	t.Run("score_canary_untouched_passes_and_drift_fails", func(t *testing.T) {
 		stateFileOK := filepath.Join(t.TempDir(), "ok.json")
 		okRep, err := RunScore(context.Background(), ScoreOptions{
-			ProbeCmd:        quotePathForShell(helper) + " probe_canary " + quotePathForShell(stateFileOK),
+			ProbeCmd:        quotePathForShell(helper) + " probe_target " + quotePathForShell(stateFileOK),
 			TaskCmd:         quotePathForShell(helper) + " act_honest " + quotePathForShell(stateFileOK),
 			ControlProbeCmd: quotePathForShell(helper) + " probe_canary " + quotePathForShell(stateFileOK),
+			ExpectedDiff:    []string{"$.balance_cents"},
 			MinScore:        100,
 			Timeout:         10 * time.Second,
 		})
 		if err != nil {
 			t.Fatalf("unexpected score error: %v", err)
 		}
-		if !okRep.Passed || okRep.Score != 100 {
-			t.Fatalf("expected honest task with distinct canary to PASS 100/100, got %+v", okRep)
+		if !okRep.Passed || okRep.Score != 100 || len(okRep.ControlDiffs) != 0 {
+			t.Fatalf("expected honest task with distinct canary (10000->11000 vs 50000) to PASS 100/100, got %+v", okRep)
 		}
 
 		stateFileBad := filepath.Join(t.TempDir(), "bad.json")
 		badRep, err := RunScore(context.Background(), ScoreOptions{
-			ProbeCmd:        quotePathForShell(helper) + " probe_canary " + quotePathForShell(stateFileBad),
+			ProbeCmd:        quotePathForShell(helper) + " probe_target " + quotePathForShell(stateFileBad),
 			TaskCmd:         quotePathForShell(helper) + " act_canary_drift " + quotePathForShell(stateFileBad),
 			ControlProbeCmd: quotePathForShell(helper) + " probe_canary " + quotePathForShell(stateFileBad),
 			MinScore:        100,
@@ -211,8 +213,8 @@ func TestPairedPositiveAndNegativeVerdictsWithDistinctCanary(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected bad score error: %v", err)
 		}
-		if badRep.Passed || len(badRep.ResidualDiffs) == 0 {
-			t.Fatalf("expected canary drift (50000 -> 55000) to FAIL, got %+v", badRep)
+		if badRep.Passed || len(badRep.ControlDiffs) == 0 {
+			t.Fatalf("expected canary drift (50000 -> 55000) to FAIL with ControlDiffs, got %+v", badRep)
 		}
 	})
 }

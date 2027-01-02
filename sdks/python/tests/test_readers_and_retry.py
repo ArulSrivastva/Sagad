@@ -10,6 +10,7 @@ from typing import Any
 
 from sagad.pytest_plugin import UndoVerificationError, UndoVerifier
 from sagad.readers import postgres_row, stripe_balance
+from sagad.writes import run_with_lost_response
 
 
 class _FakeCursor:
@@ -195,3 +196,16 @@ class TestReadersAndPairedRetryControls(unittest.TestCase):
                 idempotency_key="retry-noop-undo-1",
             )
         self.assertIn("state not restored after undo", str(undo_ctx.exception))
+
+    def test_run_with_lost_response_retries_same_key(self) -> None:
+        calls: list[str] = []
+
+        def charge(*, idempotency_key: str) -> int:
+            calls.append(idempotency_key)
+            return len(set(calls))
+
+        res = run_with_lost_response(charge, idempotency_key="lr-1")
+        self.assertTrue(res.retried)
+        self.assertEqual(calls, ["lr-1", "lr-1"])
+        self.assertEqual(res.first_result, 1)
+        self.assertEqual(res.retry_result, 1)
