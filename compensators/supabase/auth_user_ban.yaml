@@ -1,0 +1,78 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: supabase.auth.user_ban
+  version: 0.1.0
+  description: Bans or unbans a Supabase Auth user via the Admin API, restoring the prior ban_duration on rollback.
+  owner: community-connectors
+spec:
+  driver: http
+  reversibility: reversible
+  credentialRef: secret://supabase/service_role_key
+  retryPolicy:
+    maxAttempts: 3
+    baseBackoffMs: 250
+    maxBackoffMs: 2000
+    retryableStatusCodes: [408, 429, 500, 502, 503, 504]
+  inputSchema:
+    type: object
+    required: [project_ref, user_id, ban_duration]
+    additionalProperties: false
+    properties:
+      project_ref:
+        type: string
+        pattern: "^[a-z0-9]{10,40}$"
+      user_id:
+        type: string
+        pattern: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+      ban_duration:
+        type: string
+        minLength: 1
+        description: Go duration string (e.g. "24h", "876000h") or "none" to unban.
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://{{ .input.project_ref }}.supabase.co/auth/v1/admin/users/{{ .input.user_id }}"
+    headers:
+      apikey: "{{ .secret.value }}"
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      user_id: "$.id"
+      prior_ban_duration: "$.banned_until"
+      updated_at: "$.updated_at"
+  forward:
+    timeoutMs: 10000
+    method: PUT
+    url: "https://{{ .input.project_ref }}.supabase.co/auth/v1/admin/users/{{ .input.user_id }}"
+    headers:
+      apikey: "{{ .secret.value }}"
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+      Accept: "application/json"
+    bodyTemplate: '{"ban_duration":{{ json .input.ban_duration }}}'
+    extract:
+      user_id: "$.id"
+      banned_until: "$.banned_until"
+      updated_at: "$.updated_at"
+  compensate:
+    timeoutMs: 10000
+    method: PUT
+    url: "https://{{ .input.project_ref }}.supabase.co/auth/v1/admin/users/{{ .input.user_id }}"
+    headers:
+      apikey: "{{ .secret.value }}"
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+      Accept: "application/json"
+    bodyTemplate: '{"ban_duration":{{ if .preflight.prior_ban_duration }}{{ json .preflight.prior_ban_duration }}{{ else }}"none"{{ end }}}'
+    extract:
+      user_id: "$.id"
+      banned_until: "$.banned_until"
+      updated_at: "$.updated_at"
+  driftCheck:
+    mode: strict_cas
+    expression: "current.updated_at == forward.updated_at"
+  audit:
+    redactFields:
+      - "$.headers.apikey"
+      - "$.headers.Authorization"
