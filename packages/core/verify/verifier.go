@@ -173,7 +173,8 @@ func runManifestMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Repor
 		secretMap[m.Spec.CredentialRef] = opts.PostgresDSN
 	}
 	r := runner.NewRunner(fallbackSecretProvider{overrides: secretMap})
-	r.RegisterDriver(ocs.DriverHTTP, runner.NewHTTPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: true}))
+	drift := &extractDriftDriver{Driver: runner.NewHTTPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: true})}
+	r.RegisterDriver(ocs.DriverHTTP, drift)
 	mcpDriver := runner.NewMCPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: true})
 	defer func() { _ = mcpDriver.Close() }()
 	r.RegisterDriver(ocs.DriverMCP, mcpDriver)
@@ -694,6 +695,7 @@ func runManifestMode(ctx context.Context, opts Options, pf *PhaseFilter) (*Repor
 	if pf.Active() && len(report.Phases) == 0 {
 		return nil, fmt.Errorf("verify: phase filter selected no runnable phases for %s mode", ModeManifest)
 	}
+	drift.report(report)
 	report.finalize()
 	return report, nil
 }

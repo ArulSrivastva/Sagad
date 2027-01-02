@@ -39,6 +39,10 @@ const (
 	PhaseMidflightPermissionRevoke PhaseName = "MIDFLIGHT_PERMISSION_REVOKE"
 )
 
+// PhaseExtractSchemaDrift is a check on the responses seen by the other phases,
+// not a fault phase: it is reported only when it fails and cannot be filtered out.
+const PhaseExtractSchemaDrift PhaseName = "EXTRACT_SCHEMA_DRIFT"
+
 // PhaseStatus reports the outcome of a single verification phase.
 type PhaseStatus string
 
