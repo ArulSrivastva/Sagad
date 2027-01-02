@@ -1,0 +1,45 @@
+// Copy to your project's Jenkinsfile; use an agent with Go 1.26+
+// and a POSIX shell. Supply executable, application-specific scripts.
+// Configure any required credentials through Jenkins Credentials.
+pipeline {
+    agent any
+
+    stages {
+        stage('Install Sagad') {
+            steps {
+                sh '''
+                    mkdir -p reports
+                    rm -f reports/sagad-verify.xml reports/sagad-score.xml
+                    rm -f reports/sagad-leftovers.json reports/sagad-score.json
+                    export GOBIN="$WORKSPACE/.sagad-bin"
+                    go install github.com/ArulSrivastva/Sagad/cmd/sagactl@v0.3.1
+                '''
+            }
+        }
+
+        stage('Verify') {
+            steps {
+                // Retain a failing build result but still run scoring.
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    sh '''
+                        "$WORKSPACE/.sagad-bin/sagactl" verify --probe ./ci/probe.sh --act ./ci/act.sh --undo ./ci/undo.sh --leftovers-out reports/sagad-leftovers.json --junit > reports/sagad-verify.xml
+                    '''
+                }
+            }
+        }
+
+        stage('Score') {
+            steps {
+                sh '''
+                    "$WORKSPACE/.sagad-bin/sagactl" score --probe ./ci/read_target.sh --control-probe ./ci/read_canary.sh --task ./ci/run_agent.sh --ignore-fields updated_at --min-score 100 --junit reports/sagad-score.xml --report-out reports/sagad-score.json
+                '''
+            }
+        }
+    }
+
+    post {
+        always {
+            junit 'reports/*.xml'
+        }
+    }
+}
