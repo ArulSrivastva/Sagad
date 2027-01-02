@@ -71,6 +71,12 @@ Exit codes: `0` (pass), `2` (duplicate write, residual state, or canary drift + 
 
 ---
 
+### SARIF verification reports
+
+Add `--sarif-out reports/verify.sarif` to `sagactl verify` to write SARIF 2.1.0 alongside the selected stdout format. The file includes failed phases as errors and unverified phases as warnings. Passed and skipped phases produce no findings. Suite targets and repeated trials share one SARIF run, with a report index on each result. Output text is scrubbed through `packages/core/redact` before JSON encoding.
+
+The report flag preserves verification exit codes. Failure to write the report is a command error. Runtime findings have no fabricated source locations, so they do not provide inline source annotations. The output can be consumed by SARIF tooling. These locationless runtime findings are not displayed by GitHub Code Scanning; uploading this report with `upload-sarif` does not create alerts.
+
 ## Add to GitHub Actions
 
 ```yaml

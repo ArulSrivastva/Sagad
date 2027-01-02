@@ -44,6 +44,7 @@ func newVerifyCmd() *cobra.Command {
 		concurrentActCmd string
 		leftoversOut     string
 		junitOut         string
+		sarifOut         string
 		ignoreFieldsRaw  string
 		settleMs         int
 		cmdTimeout       time.Duration
@@ -74,7 +75,9 @@ func newVerifyCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "verify",
 		Short: "Run the deterministic 6-phase fault-injection contract verifier",
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) (returnErr error) {
+			var sarifReports []*verify.Report
+			sarifReady := false
 			hasScript := probeCmd != "" || actCmd != "" || undoCmd != ""
 			hasManifest := manifestPath != ""
 			hasMCP := mcpURL != "" || mcpCmd != ""
@@ -146,6 +149,13 @@ func newVerifyCmd() *cobra.Command {
 					return err
 				}
 			}
+			defer func() {
+				if sarifReady {
+					if err := writeVerifySARIF(sarifOut, sarifReports, fileEnv...); err != nil {
+						returnErr = err
+					}
+				}
+			}()
 			if suitePath != "" && envFile != "" {
 				return errors.New("--env-file is not supported with --suite")
 			}
@@ -183,6 +193,16 @@ func newVerifyCmd() *cobra.Command {
 							writeVerboseVerify(cmd.ErrOrStderr(), entry.Report)
 						}
 					}
+				}
+				if sarifOut != "" {
+					for _, entry := range sr.Entries {
+						if entry.Report != nil {
+							sarifReports = append(sarifReports, entry.Report)
+						} else if entry.Error != "" {
+							sarifReports = append(sarifReports, sarifExecutionError(entry.Name, entry.Error))
+						}
+					}
+					sarifReady = true
 				}
 				md := sr.FormatMarkdown()
 				if reportOut != "" {
@@ -328,6 +348,13 @@ func newVerifyCmd() *cobra.Command {
 					runOpts := opts
 					runOpts.ExtraEnv = append(append([]string(nil), fileEnv...), trialEnv...)
 					r, rErr := trace.verify(ctx, runOpts)
+					if sarifOut != "" {
+						if r != nil {
+							sarifReports = append(sarifReports, r)
+						} else if rErr != nil {
+							sarifReports = append(sarifReports, sarifExecutionError("verify", rErr.Error()))
+						}
+					}
 					if rErr != nil {
 						return verify.TrialSummary{RunIndex: runIndex, Status: "ERROR", ExitCode: 1, Diff: rErr.Error()}, rErr
 					}
@@ -353,7 +380,9 @@ func newVerifyCmd() *cobra.Command {
 						Diff:         firstDiff,
 					}, nil
 				})
+				sarifReady = true
 				if err != nil {
+					sarifReports = append(sarifReports, sarifExecutionError("verify", err.Error()))
 					return err
 				}
 				if verbose {
@@ -419,6 +448,13 @@ func newVerifyCmd() *cobra.Command {
 					runOpts := opts
 					runOpts.ExtraEnv = append([]string(nil), trialEnv...)
 					r, rErr := trace.verify(ctx, runOpts)
+					if sarifOut != "" {
+						if r != nil {
+							sarifReports = append(sarifReports, r)
+						} else if rErr != nil {
+							sarifReports = append(sarifReports, sarifExecutionError("verify", rErr.Error()))
+						}
+					}
 					if rErr != nil {
 						return verify.TrialSummary{RunIndex: runIndex, Status: "ERROR", ExitCode: 1, Diff: rErr.Error()}, rErr
 					}
@@ -444,7 +480,9 @@ func newVerifyCmd() *cobra.Command {
 						Diff:         firstDiff,
 					}, nil
 				})
+				sarifReady = true
 				if err != nil {
+					sarifReports = append(sarifReports, sarifExecutionError("verify", err.Error()))
 					return err
 				}
 				if reportOut != "" {
@@ -493,6 +531,14 @@ func newVerifyCmd() *cobra.Command {
 			}
 
 			report, err := trace.verify(cmd.Context(), opts)
+			if sarifOut != "" {
+				if report != nil {
+					sarifReports = append(sarifReports, report)
+				} else if err != nil {
+					sarifReports = append(sarifReports, sarifExecutionError("verify", err.Error()))
+				}
+				sarifReady = true
+			}
 			if err != nil {
 				return err
 			}
@@ -597,6 +643,7 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().Int64Var(&seed, "seed", 1, "Deterministic PRNG seed for ODD_INPUTS_AND_CHAINS, or of the first --trials trial")
 	cmd.Flags().IntVar(&trials, "trials", 0, "With --chain: run this many trials with a random step order and fault, seeded --seed, --seed+1, ...")
 	cmd.Flags().StringVar(&leftoversOut, "leftovers-out", "", "Optional path to write JSON Leftovers Report when residual state or side-effects remain")
+	cmd.Flags().StringVar(&sarifOut, "sarif-out", "", "Optional path to write SARIF 2.1.0 findings alongside stdout output")
 	cmd.Flags().StringVar(&junitOut, "junit-out", "", "Optional path to write JUnit XML report alongside stdout output")
 	cmd.Flags().StringVar(&ignoreFieldsRaw, "ignore-fields", "", "Comma-separated JSON keys or dot-paths to ignore during S0/S1/S2 comparison (script mode)")
 	cmd.Flags().IntVar(&settleMs, "settle-ms", 0, "Wait milliseconds before probing S1/S2 for eventually consistent APIs (script mode)")
