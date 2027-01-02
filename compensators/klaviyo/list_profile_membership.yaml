@@ -1,0 +1,59 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: klaviyo.lists.add_profile
+  version: 0.1.0
+  description: Adds a profile to a Klaviyo list and removes it on rollback.
+spec:
+  driver: http
+  reversibility: reversible
+  credentialRef: secret://klaviyo/api_key
+  inputSchema:
+    type: object
+    required: [list_id, profile_id]
+    additionalProperties: false
+    properties:
+      list_id:
+        type: string
+        minLength: 1
+        pattern: "^[A-Za-z0-9_-]+$"
+      profile_id:
+        type: string
+        minLength: 1
+        pattern: "^[A-Za-z0-9_-]+$"
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://a.klaviyo.com/api/lists/{{ .input.list_id }}/relationships/profiles"
+    headers:
+      Authorization: "Klaviyo-API-Key {{ .secret.value }}"
+      Accept: "application/vnd.api+json"
+      revision: "2026-10-15"
+    extract:
+      profiles: "$.data"
+  forward:
+    timeoutMs: 10000
+    method: POST
+    url: "https://a.klaviyo.com/api/lists/{{ .input.list_id }}/relationships/profiles"
+    headers:
+      Authorization: "Klaviyo-API-Key {{ .secret.value }}"
+      Accept: "application/vnd.api+json"
+      Content-Type: "application/vnd.api+json"
+      revision: "2026-10-15"
+    bodyTemplate: '{"data":[{"type":"profile","id":{{ json .input.profile_id }}}]}'
+  compensate:
+    timeoutMs: 10000
+    method: DELETE
+    url: "https://a.klaviyo.com/api/lists/{{ .input.list_id }}/relationships/profiles"
+    headers:
+      Authorization: "Klaviyo-API-Key {{ .secret.value }}"
+      Accept: "application/vnd.api+json"
+      Content-Type: "application/vnd.api+json"
+      revision: "2026-10-15"
+    bodyTemplate: '{"data":[{"type":"profile","id":{{ json .input.profile_id }}}]}'
+  driftCheck:
+    mode: strict_cas
+    expression: "current.profiles != preflight.profiles"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"
