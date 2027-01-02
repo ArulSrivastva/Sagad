@@ -55,6 +55,8 @@ func TestCompiledCLIAll10BrokenTargetsAndTortureModes(t *testing.T) {
 		{mode: "10-unicode-precision-corrupt", wantExitCode: 2, wantSubstring: "ODD_INPUTS_AND_CHAINS"},
 		{mode: "16-timezone-dst-drift", wantExitCode: 2, wantSubstring: "2026-11-01T05:30:00Z", withConcurrent: true},
 		{mode: "16-timezone-dst-drift-fixed", wantExitCode: 0, wantSubstring: "LATE_UNDO_REPLAY", withConcurrent: true},
+		{mode: "20-case-insensitive-key-drift", wantExitCode: 2, wantSubstring: "releaseqa", withConcurrent: true},
+		{mode: "20-case-insensitive-key-drift-fixed", wantExitCode: 0, wantSubstring: "LATE_UNDO_REPLAY", withConcurrent: true},
 	}
 
 	for _, tc := range cases {
@@ -172,13 +174,13 @@ func TestConcurrentHelperProcess(t *testing.T) {
 	callKey := os.Getenv("SAGAD_CALL_KEY")
 
 	type st struct {
-		Balance     int64             `json:"balance"`
-		Note        string            `json:"note"`
-		Tag         string            `json:"tag"`
-		SnapBalance int64             `json:"snap_balance"`
-		SnapTag     string            `json:"snap_tag"`
-		Applied     map[string]int64  `json:"applied"`
-		Undone      map[string]bool   `json:"undone"`
+		Balance     int64            `json:"balance"`
+		Note        string           `json:"note"`
+		Tag         string           `json:"tag"`
+		SnapBalance int64            `json:"snap_balance"`
+		SnapTag     string           `json:"snap_tag"`
+		Applied     map[string]int64 `json:"applied"`
+		Undone      map[string]bool  `json:"undone"`
 	}
 	load := func() st {
 		s := st{Balance: 1000, Note: "init", Tag: "alpha", Applied: map[string]int64{}, Undone: map[string]bool{}}

@@ -15,6 +15,7 @@ Self-contained, zero-dependency benchmark targets demonstrating the real-world u
 | `09-silent-auth-swallow/` | Undo swallows HTTP 401/403 and exits `0` leaving un-reverted state | `2` | `MIDFLIGHT_PERMISSION_REVOKE` |
 | `10-unicode-precision-corrupt/` | `float64` rounds `9007199254740993` -> `9007199254740992` & corrupts UTF-8 | `2` | `ODD_INPUTS_AND_CHAINS` |
 | `16-timezone-dst-drift/` | Undo restores a local time without its UTC offset, moving the instant 1 hour across a DST fall-back (`run.sh fixed` exits `0`) | `2` | `HAPPY_PATH_ROUNDTRIP` |
+| `20-case-insensitive-key-drift/` | Undo lowercases a mixed-case identifier (`run.sh fixed` exits `0`) | `2` | `HAPPY_PATH_ROUNDTRIP` |
 
 See [`CONTRIBUTING_TARGETS.md`](CONTRIBUTING_TARGETS.md) to contribute new real-world broken undo targets.
 
