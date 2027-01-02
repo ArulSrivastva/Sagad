@@ -12,11 +12,13 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/ArulSrivastva/Sagad/packages/core/audit"
 	"github.com/ArulSrivastva/Sagad/packages/core/gateway"
 	"github.com/ArulSrivastva/Sagad/packages/core/ledger"
+	"github.com/ArulSrivastva/Sagad/packages/core/mcpfuzz"
 	"github.com/ArulSrivastva/Sagad/packages/core/ocs"
 	"github.com/ArulSrivastva/Sagad/packages/core/policy"
 	"github.com/ArulSrivastva/Sagad/packages/core/registry"
@@ -80,7 +82,8 @@ func newRootCmd(stdout, stderr io.Writer) *cobra.Command {
 	root.AddCommand(newDLQCmd())
 	root.AddCommand(newWatchCmd())
 	root.AddCommand(newPRCommentCmd())
-	root.AddCommand(newScoreCmd()); root.AddCommand(newReportCmd())
+	root.AddCommand(newScoreCmd())
+	root.AddCommand(newReportCmd())
 	root.AddCommand(newToolCmd())
 	root.AddCommand(newInitCmd())
 	root.InitDefaultCompletionCmd()
@@ -283,15 +286,67 @@ func newPlanCmd() *cobra.Command {
 }
 
 func newFuzzCmd() *cobra.Command {
-	var tracePath, manifestsDir, seedPath, keyEnv, keyFile string
+	var tracePath, manifestsDir, seedFlag, keyEnv, keyFile string
 	var asJSON bool
+	var mcpURL, actionTool, probeTool, undoTool, probeArgsRaw, undoArgsRaw string
+	var maxCases int
+	var allowPrivate bool
 	cmd := &cobra.Command{
 		Use:   "fuzz",
-		Short: "Run deterministic adversarial blast-radius fuzz scenarios",
+		Short: "Run deterministic adversarial blast-radius or MCP tool contract fuzz",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 			if ctx == nil {
 				ctx = context.Background()
+			}
+			if mcpURL != "" {
+				if tracePath != "" || manifestsDir != "" {
+					return errors.New("--mcp-url cannot be combined with --trace or --manifests")
+				}
+				seed := int64(1)
+				if strings.TrimSpace(seedFlag) != "" {
+					parsed, err := strconv.ParseInt(strings.TrimSpace(seedFlag), 10, 64)
+					if err != nil {
+						return fmt.Errorf("invalid --seed value %q: must be an integer in --mcp-url mode", seedFlag)
+					}
+					seed = parsed
+				}
+				probeArgs, err := parseJSONObjectFlag("--probe-args", probeArgsRaw)
+				if err != nil {
+					return err
+				}
+				undoArgs, err := parseJSONObjectFlag("--undo-args", undoArgsRaw)
+				if err != nil {
+					return err
+				}
+				report, err := mcpfuzz.Run(ctx, mcpfuzz.Options{
+					MCPURL:       mcpURL,
+					Seed:         seed,
+					MaxCases:     maxCases,
+					ActionTool:   actionTool,
+					ProbeTool:    probeTool,
+					UndoTool:     undoTool,
+					ProbeArgs:    probeArgs,
+					UndoArgs:     undoArgs,
+					AllowPrivate: allowPrivate,
+				})
+				if err != nil {
+					return err
+				}
+				if asJSON {
+					enc := json.NewEncoder(cmd.OutOrStdout())
+					enc.SetIndent("", "  ")
+					_ = enc.Encode(report)
+				} else {
+					_, _ = fmt.Fprint(cmd.OutOrStdout(), report.FormatTable())
+				}
+				if !report.AllPassed {
+					return fmt.Errorf("MCP contract fuzz failed (%d/%d passed)", report.Passed, report.Total)
+				}
+				return nil
+			}
+			if tracePath == "" || manifestsDir == "" {
+				return errors.New("specify --mcp-url for MCP contract fuzzing, or both --trace and --manifests for simulation fuzzing")
 			}
 			manifests, err := sim.LoadManifestDir(manifestsDir)
 			if err != nil {
@@ -301,7 +356,7 @@ func newFuzzCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			seed, err := sim.LoadSeedFile(seedPath)
+			seed, err := sim.LoadSeedFile(seedFlag)
 			if err != nil {
 				return err
 			}
@@ -333,15 +388,32 @@ func newFuzzCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&tracePath, "trace", "", "Path to JSONL tool-call trace file")
-	cmd.Flags().StringVar(&manifestsDir, "manifests", "", "Directory containing validated OCS v0.1 manifests")
-	cmd.Flags().StringVar(&seedPath, "seed", "", "Optional JSON file seeding initial overlay state")
+	cmd.Flags().StringVar(&tracePath, "trace", "", "Path to JSONL tool-call trace file (simulation mode)")
+	cmd.Flags().StringVar(&manifestsDir, "manifests", "", "Directory containing validated OCS v0.1 manifests (simulation mode)")
+	cmd.Flags().StringVar(&seedFlag, "seed", "", "Deterministic integer seed (--mcp-url mode) or JSON seed file path (simulation mode)")
 	cmd.Flags().StringVar(&keyEnv, "signing-key-env", "SAGAD_AUDIT_KEY", "Environment variable containing the >=32-byte HMAC signing key")
 	cmd.Flags().StringVar(&keyFile, "signing-key-file", "", "File containing the >=32-byte HMAC signing key")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON scorecard")
-	_ = cmd.MarkFlagRequired("trace")
-	_ = cmd.MarkFlagRequired("manifests")
+	cmd.Flags().StringVar(&mcpURL, "mcp-url", "", "Upstream MCP Streamable HTTP endpoint to contract-fuzz")
+	cmd.Flags().IntVar(&maxCases, "max-cases", 50, "Maximum number of mutated calls (bounded, max 1000)")
+	cmd.Flags().StringVar(&actionTool, "action-tool", "", "Limit MCP fuzzing to one tool name from tools/list")
+	cmd.Flags().StringVar(&probeTool, "probe-tool", "", "Paired read-only probe tool (overrides tool _meta undo contract)")
+	cmd.Flags().StringVar(&undoTool, "undo-tool", "", "Paired rollback/undo tool (overrides tool _meta undo contract)")
+	cmd.Flags().StringVar(&probeArgsRaw, "probe-args", "", "JSON object of arguments for the probe tool")
+	cmd.Flags().StringVar(&undoArgsRaw, "undo-args", "", "JSON object of arguments for the undo tool (defaults to mutated arguments)")
+	cmd.Flags().BoolVar(&allowPrivate, "allow-private-network", false, "Allow loopback/private MCP targets (local tests only)")
 	return cmd
+}
+
+func parseJSONObjectFlag(name, raw string) (map[string]any, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, fmt.Errorf("invalid %s JSON object: %w", name, err)
+	}
+	return out, nil
 }
 
 func newAuditCmd() *cobra.Command {
