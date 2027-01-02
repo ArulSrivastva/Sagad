@@ -1,0 +1,94 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: sentry.issues.update_status
+  version: 0.1.0
+  description: Updates a Sentry issue status and restores the prior status on rollback, refusing prior states it cannot replay exactly.
+spec:
+  driver: http
+  reversibility: reversible
+  credentialRef: secret://sentry/auth_token
+  inputSchema:
+    type: object
+    required: [organization_id_or_slug, issue_id, status]
+    additionalProperties: false
+    properties:
+      organization_id_or_slug:
+        type: string
+        minLength: 1
+        pattern: "^[A-Za-z0-9_-]+$"
+      issue_id:
+        type: string
+        minLength: 1
+        pattern: "^[0-9]+$"
+      status:
+        type: string
+        enum: [resolved, unresolved, ignored, resolvedInNextRelease, muted]
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://sentry.io/api/0/organizations/{{ .input.organization_id_or_slug }}/issues/{{ .input.issue_id }}/"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      id: "$.id"
+      status: "$.status"
+      statusDetails: "$.statusDetails"
+  # Refuse a prior state this connector cannot replay exactly, before anything
+  # is written. A resolution pinned to a release, or an ignore with a duration,
+  # carries details in statusDetails that a status-only rollback would silently
+  # drop. Both assertions are evaluated by the pre-act probe, so an unrestorable
+  # issue is never modified.
+  undo_preflight:
+    driver: http
+    method: GET
+    timeoutMs: 10000
+    url: "https://sentry.io/api/0/organizations/{{ .input.organization_id_or_slug }}/issues/{{ .input.issue_id }}/"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    expected_status: [200]
+    assertions:
+      - path: "$.status"
+        allowed_values: [unresolved, resolved]
+      - path: "$.statusDetails"
+        equals: {}
+  forward:
+    timeoutMs: 10000
+    method: PUT
+    url: "https://sentry.io/api/0/organizations/{{ .input.organization_id_or_slug }}/issues/{{ .input.issue_id }}/"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+    # Two guards, both fail closed before the request is sent. The first
+    # refuses a snapshot that carries resolution details, which a status-only
+    # rollback could not replay; it also covers the approved-dispatch path,
+    # where the pre-act probe is not re-run. The second refuses an empty
+    # snapshot: urlquery rejects non-strings and the deliberately absent field
+    # makes template rendering fail.
+    bodyTemplate: '{{ if .preflight.statusDetails }}{{ urlquery .preflight.unrestorable_status }}{{ else }}{{ if urlquery .preflight.status }}{"status":{{ json .input.status }}}{{ else }}{{ urlquery .preflight.unrestorable_status }}{{ end }}{{ end }}'
+    extract:
+      id: "$.id"
+      status: "$.status"
+  # The probe above guarantees the prior state is "unresolved" or "resolved"
+  # with no resolution details, so replaying the status string restores it
+  # exactly. This is a compare-before-write, not an atomic compare-and-swap:
+  # Sentry documents no conditional-write header for this endpoint.
+  compensate:
+    timeoutMs: 10000
+    method: PUT
+    url: "https://sentry.io/api/0/organizations/{{ .input.organization_id_or_slug }}/issues/{{ .input.issue_id }}/"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+    bodyTemplate: '{{ if .preflight.statusDetails }}{{ urlquery .preflight.unrestorable_status }}{{ else }}{{ if urlquery .preflight.status }}{"status":{{ json .preflight.status }}}{{ else }}{{ urlquery .preflight.unrestorable_status }}{{ end }}{{ end }}'
+    extract:
+      id: "$.id"
+      status: "$.status"
+  driftCheck:
+    mode: strict_cas
+    expression: "current.status == forward.status"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"
