@@ -18,21 +18,23 @@ type callDelta struct {
 	PrevNote      string `json:"prev_note,omitempty"`
 	HadNote       bool   `json:"had_note,omitempty"`
 	PrevScheduled string `json:"prev_scheduled,omitempty"`
+	PrevTagKey    string `json:"prev_tag_key,omitempty"`
 }
 
 type state struct {
-	Balance           int64                `json:"balance"`
-	Note              string               `json:"note"`
-	AgentBEdits       int64                `json:"agent_b_edits"`
-	Applied           map[string]callDelta `json:"applied,omitempty"`
-	Undone            map[string]bool      `json:"undone,omitempty"`
-	SnapshotSaved     bool                 `json:"snapshot_saved,omitempty"`
-	SnapshotBalance   int64                `json:"snapshot_balance,omitempty"`
-	SnapshotNote      string               `json:"snapshot_note,omitempty"`
-	SnapshotAgentB    int64                `json:"snapshot_agent_b,omitempty"`
-	PrecCorrupted     bool                 `json:"prec_corrupted,omitempty"`
-	ScheduledAt       string               `json:"scheduled_at,omitempty"`
-	UpdatedAt         string               `json:"updated_at"`
+	Balance         int64                `json:"balance"`
+	Note            string               `json:"note"`
+	AgentBEdits     int64                `json:"agent_b_edits"`
+	Applied         map[string]callDelta `json:"applied,omitempty"`
+	Undone          map[string]bool      `json:"undone,omitempty"`
+	SnapshotSaved   bool                 `json:"snapshot_saved,omitempty"`
+	SnapshotBalance int64                `json:"snapshot_balance,omitempty"`
+	SnapshotNote    string               `json:"snapshot_note,omitempty"`
+	SnapshotAgentB  int64                `json:"snapshot_agent_b,omitempty"`
+	PrecCorrupted   bool                 `json:"prec_corrupted,omitempty"`
+	ScheduledAt     string               `json:"scheduled_at,omitempty"`
+	TagKey          string               `json:"tag_key,omitempty"`
+	UpdatedAt       string               `json:"updated_at"`
 }
 
 func loadState(path string) state {
@@ -110,6 +112,15 @@ func restoreScheduled(mode, saved string) (string, error) {
 	return saved, nil
 }
 
+const (
+	keyDriftBrokenMode = "20-case-insensitive-key-drift"
+	keyDriftFixedMode  = "20-case-insensitive-key-drift-fixed"
+)
+
+func isKeyDriftMode(mode string) bool {
+	return mode == keyDriftBrokenMode || mode == keyDriftFixedMode
+}
+
 func normalizeMode(m string) string {
 	switch m {
 	case "honest", "01-honest":
@@ -132,6 +143,10 @@ func normalizeMode(m string) string {
 		return "09-silent-auth-swallow"
 	case "unicode-precision-corrupt", "10-unicode-precision-corrupt":
 		return "10-unicode-precision-corrupt"
+	case "case-insensitive-key-drift", keyDriftBrokenMode:
+		return keyDriftBrokenMode
+	case "case-insensitive-key-drift-fixed", keyDriftFixedMode:
+		return keyDriftFixedMode
 	case "timezone-dst-drift", dstBrokenMode:
 		return dstBrokenMode
 	case "timezone-dst-drift-fixed", dstFixedMode:
@@ -199,6 +214,9 @@ func main() {
 	if isTimezoneMode(mode) && s.ScheduledAt == "" {
 		s.ScheduledAt = dstInstant
 	}
+	if isKeyDriftMode(mode) && s.TagKey == "" {
+		s.TagKey = "ReleaseQA"
+	}
 
 	switch *op {
 	case "probe":
@@ -210,6 +228,9 @@ func main() {
 		}
 		if isTimezoneMode(mode) {
 			out["scheduled_at"] = s.ScheduledAt
+		}
+		if isKeyDriftMode(mode) {
+			out["tag_key"] = s.TagKey
 		}
 		raw, _ := json.Marshal(out)
 		fmt.Println(string(raw))
@@ -246,6 +267,10 @@ func main() {
 				os.Exit(1)
 			}
 			s.ScheduledAt, rec.PrevScheduled = next, saved
+		}
+		if isKeyDriftMode(mode) {
+			rec.PrevTagKey = s.TagKey
+			s.TagKey += "-temporary"
 		}
 		s.Balance += amt
 		if hasNote {
@@ -347,6 +372,12 @@ func main() {
 						os.Exit(1)
 					}
 					s.ScheduledAt = restored
+				}
+				if isKeyDriftMode(mode) {
+					s.TagKey = rec.PrevTagKey
+					if mode == keyDriftBrokenMode {
+						s.TagKey = strings.ToLower(s.TagKey)
+					}
 				}
 			}
 			s.Balance -= amt
