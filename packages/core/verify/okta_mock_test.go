@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -166,14 +167,30 @@ func oktaManifestPath() string {
 	return filepath.Join("..", "..", "..", "compensators", "okta", "group_membership.yaml")
 }
 
+func oktaManifestWithTarget(t *testing.T, targetURL string) string {
+	t.Helper()
+	raw, err := os.ReadFile(oktaManifestPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const origin = "https://{{ .input.org_domain }}"
+	if !strings.Contains(string(raw), origin) {
+		t.Fatalf("manifest does not use %s", origin)
+	}
+	path := filepath.Join(t.TempDir(), "group_membership.yaml")
+	if err := os.WriteFile(path, []byte(strings.ReplaceAll(string(raw), origin, targetURL)), 0o600); err != nil { //nolint:gosec // Written to t.TempDir().
+		t.Fatal(err)
+	}
+	return path
+}
+
 func newOktaTestRuntime(t *testing.T, targetURL, apiToken string) (*ocs.Manifest, *runner.Runner, *gateway.Executor) {
 	t.Helper()
 	ctx := context.Background()
-	m, errs := ocs.ValidateFile(oktaManifestPath())
+	targetManifest, errs := ocs.ValidateFile(oktaManifestWithTarget(t, targetURL))
 	if len(errs) > 0 {
 		t.Fatalf("okta manifest validation failed: %v", errs)
 	}
-	targetManifest := cloneManifestWithTarget(m, targetURL)
 	store, err := ledger.NewSQLiteStore(ctx, filepath.Join(t.TempDir(), "okta_verify.db"))
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
@@ -185,6 +202,7 @@ func newOktaTestRuntime(t *testing.T, targetURL, apiToken string) (*ocs.Manifest
 	r := runner.NewRunner(runner.MapSecretProvider{
 		Values: map[string]string{targetManifest.Spec.CredentialRef: apiToken},
 	})
+	r.RegisterDriver(ocs.DriverHTTP, runner.NewHTTPDriver(runner.HTTPDriverConfig{AllowPrivateNetwork: true}))
 	rec, err := audit.NewChainRecorder([]byte(strings.Repeat("o", 32)))
 	if err != nil {
 		t.Fatalf("NewChainRecorder: %v", err)
@@ -403,7 +421,7 @@ func TestOktaManifestRollbackAndDriftCAS(t *testing.T) {
 		srv, st := newStrictOktaMock(t, []string{testOktaExistingID}, false)
 		defer srv.Close()
 		rep, err := Run(context.Background(), Options{
-			Mode: ModeManifest, ManifestPath: oktaManifestPath(), TargetURL: srv.URL, Input: input,
+			Mode: ModeManifest, ManifestPath: oktaManifestWithTarget(t, srv.URL), TargetURL: srv.URL, Input: input,
 		})
 		if err != nil {
 			t.Fatalf("verify.Run: %v", err)
@@ -428,7 +446,7 @@ func TestOktaManifestRollbackAndDriftCAS(t *testing.T) {
 		srv, _ := newStrictOktaMock(t, []string{testOktaExistingID}, true)
 		defer srv.Close()
 		rep, err := Run(context.Background(), Options{
-			Mode: ModeManifest, ManifestPath: oktaManifestPath(), TargetURL: srv.URL, Input: input,
+			Mode: ModeManifest, ManifestPath: oktaManifestWithTarget(t, srv.URL), TargetURL: srv.URL, Input: input,
 		})
 		if err != nil {
 			t.Fatalf("verify.Run: %v", err)
