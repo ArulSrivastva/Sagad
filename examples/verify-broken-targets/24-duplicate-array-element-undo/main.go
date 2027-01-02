@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 )
 
@@ -41,7 +42,7 @@ func run(mode, path, op string) error {
 		return fmt.Errorf("unknown mode %q", mode)
 	}
 	s := state{Ticket: ticket{Labels: []string{"urgent", "review"}}, Calls: make(map[string]insertion)}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(filepath.Clean(path)) //nolint:gosec // CLI fixture path argument
 	if err == nil {
 		if err := json.Unmarshal(data, &s); err != nil {
 			return err

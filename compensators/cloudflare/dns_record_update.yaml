@@ -1,0 +1,111 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: cloudflare.dns_records.update
+  version: 0.1.0
+  description: Updates a Cloudflare DNS record and restores its prior content, TTL, and proxied state on rollback.
+  owner: community-connectors
+spec:
+  reversibility: reversible
+  driver: http
+  credentialRef: secret://cloudflare/api_token
+  retryPolicy:
+    maxAttempts: 3
+    baseBackoffMs: 250
+    maxBackoffMs: 2000
+    retryableStatusCodes: [408, 429, 500, 502, 503, 504]
+  inputSchema:
+    type: object
+    required: [zone_id, record_id, content, ttl, proxied]
+    additionalProperties: false
+    properties:
+      zone_id:
+        type: string
+        pattern: "^[0-9a-fA-F]{32}$"
+      record_id:
+        type: string
+        pattern: "^[0-9a-fA-F]{32}$"
+      content:
+        type: string
+        minLength: 1
+      ttl:
+        type: integer
+        description: Time to live in seconds. Use 1 for automatic, or an integer between 60 and 86400.
+        oneOf:
+          - const: 1
+          - minimum: 60
+            maximum: 86400
+      proxied:
+        type: boolean
+  preflight:
+    timeoutMs: 5000
+    method: GET
+    url: "https://api.cloudflare.com/client/v4/zones/{{ .input.zone_id }}/dns_records/{{ .input.record_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      record_id: "$.result.id"
+      prior_content: "$.result.content"
+      prior_ttl: "$.result.ttl"
+      prior_proxied: "$.result.proxied"
+      modified_on: "$.result.modified_on"
+  # Reject a missing, null, or non-boolean proxied snapshot before sending the
+  # forward PATCH (Go's sandboxed text/template cannot distinguish false from null).
+  undo_preflight:
+    timeoutMs: 5000
+    method: GET
+    url: "https://api.cloudflare.com/client/v4/zones/{{ .input.zone_id }}/dns_records/{{ .input.record_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    expected_status: [200]
+    assertions:
+      - path: "$.result.proxied"
+        allowed_values: [true, false]
+  forward:
+    timeoutMs: 10000
+    method: PATCH
+    url: "https://api.cloudflare.com/client/v4/zones/{{ .input.zone_id }}/dns_records/{{ .input.record_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+      Accept: "application/json"
+    # Refuse to dispatch a DNS update without a restorable snapshot. urlquery
+    # rejects non-string values and treats empty strings as falsy; missingkey=error
+    # fails on any absent field (including prior_proxied, where false is valid).
+    bodyTemplate: '{{ if urlquery .preflight.prior_content }}{{ if urlquery .preflight.modified_on }}{{ if .preflight.prior_ttl }}{{ if printf "%t" .preflight.prior_proxied }}{"content":{{ json .input.content }},"ttl":{{ json .input.ttl }},"proxied":{{ json .input.proxied }}}{{ else }}{{ urlquery .preflight.unrestorable_proxied }}{{ end }}{{ else }}{{ urlquery .preflight.unrestorable_ttl }}{{ end }}{{ else }}{{ urlquery .preflight.unrestorable_modified_on }}{{ end }}{{ else }}{{ urlquery .preflight.unrestorable_content }}{{ end }}'
+    extract:
+      record_id: "$.result.id"
+      content: "$.result.content"
+      ttl: "$.result.ttl"
+      proxied: "$.result.proxied"
+      modified_on: "$.result.modified_on"
+  compensate:
+    timeoutMs: 10000
+    method: PATCH
+    url: "https://api.cloudflare.com/client/v4/zones/{{ .input.zone_id }}/dns_records/{{ .input.record_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Content-Type: "application/json"
+      Accept: "application/json"
+    bodyTemplate: '{"content":{{ json .preflight.prior_content }},"ttl":{{ json .preflight.prior_ttl }},"proxied":{{ json .preflight.prior_proxied }}}'
+    extract:
+      restored_content: "$.result.content"
+      restored_ttl: "$.result.ttl"
+      restored_proxied: "$.result.proxied"
+      restored_modified_on: "$.result.modified_on"
+  # Cloudflare updates result.modified_on on every mutation to the record, so
+  # comparing it catches concurrent edits to content, TTL, proxied, or any other
+  # field (including changes flipped back to the same visible values).
+  driftCheck:
+    mode: strict_cas
+    expression: "current.modified_on == forward.modified_on"
+  # Also refuse to run compensate if the stored prior_proxied snapshot is null.
+  reversibilityGuard:
+    condition: "preflight.prior_proxied != null"
+    onViolation: route_dlq
+    reason: "prior_proxied snapshot is null; refusing to overwrite DNS proxied state"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"

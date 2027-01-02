@@ -180,7 +180,7 @@ func TestRenderReportCSV(t *testing.T) {
 		{
 			name: "secret-scrubbed inputs across fields",
 			files: []struct{ name, content string }{
-				{
+				{ //nolint:gosec // synthetic test data verifying redaction
 					name:    "report-sk_test_12345678.json",
 					content: `{"tool_name":"api?api_key=synth-key-1","mode":"live","phases":[{"phase":"S1","status":"fail","effect_class":"LEFT_OVER","detail":"Bearer synth-bearer-token sk_test_9999abcd ghp_1234567890abcdef postgres://user:pass@host/db"},{"phase":"S2","status":"unverified","detail":"password=synth-pw-value"}]}`,
 				},

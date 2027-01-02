@@ -715,6 +715,11 @@ func TestChainReportFormats(t *testing.T) {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		t.Fatal(err)
 	}
+	// Span times are kept for --trace-out only and are not part of the JSON.
+	rep.startedAt, rep.endedAt, rep.events = time.Time{}, time.Time{}, nil
+	for i := range rep.Phases {
+		rep.Phases[i].startedAt, rep.Phases[i].endedAt = time.Time{}, time.Time{}
+	}
 	if !reflect.DeepEqual(&parsed, rep) || parsed.Passed != 3 || parsed.Failed != 2 || parsed.Skipped != 1 {
 		t.Fatalf("the JSON report differs:\n%s", raw)
 	}

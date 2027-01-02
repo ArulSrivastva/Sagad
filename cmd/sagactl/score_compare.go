@@ -76,7 +76,7 @@ func compareScores(out io.Writer, paths []string, format string) error {
 	}
 	rows := make([]scoreComparison, 0, len(paths))
 	for i, path := range paths {
-		data, err := os.ReadFile(path)
+		data, err := os.ReadFile(path) //nolint:gosec // user-supplied report file path on CLI
 		if err != nil {
 			return fmt.Errorf("cannot read score report %d", i+1)
 		}

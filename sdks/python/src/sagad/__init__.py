@@ -14,8 +14,19 @@ from .errors import (
     RunOwnerMismatchError,
     SagadError,
 )
+from .pytest_plugin import RetryVerificationResult, UndoVerificationError, UndoVerificationResult, UndoVerifier
+from .readers import postgres_row, stripe_balance
+from .writes import LostResponseResult, run_with_lost_response
 from .redact import MARKER, scrub_any, scrub_text
-from .undoable import AsyncUndoContext, LeftoversReport, SagaRollbackError, UndoContext, undoable
+from .undoable import (
+    AsyncUndoContext,
+    LeftoversReport,
+    RevertRetryPolicy,
+    SagaRollbackError,
+    UndoContext,
+    run_async_revert_with_retry,
+    undoable,
+)
 
 __version__ = "0.3.2"
 
@@ -39,9 +50,19 @@ __all__ = [
     "undoable",
     "UndoContext",
     "AsyncUndoContext",
+    "RevertRetryPolicy",
+    "run_async_revert_with_retry",
     "SagaRollbackError",
     "LeftoversReport",
     "MARKER",
     "scrub_text",
     "scrub_any",
+    "postgres_row",
+    "stripe_balance",
+    "LostResponseResult",
+    "run_with_lost_response",
+    "UndoVerifier",
+    "UndoVerificationError",
+    "UndoVerificationResult",
+    "RetryVerificationResult",
 ]

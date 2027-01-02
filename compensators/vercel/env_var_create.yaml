@@ -1,0 +1,79 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: vercel.projects.create_env_var
+  version: 0.1.0
+  description: Creates a Vercel project environment variable and deletes it on rollback.
+  owner: community-connectors
+spec:
+  driver: http
+  reversibility: reversible
+  credentialRef: secret://vercel/api_token
+  retryPolicy:
+    maxAttempts: 3
+    baseBackoffMs: 250
+    maxBackoffMs: 2000
+    retryableStatusCodes: [408, 429, 500, 502, 503, 504]
+  inputSchema:
+    type: object
+    required: [project_id, key, value, target, type]
+    additionalProperties: false
+    properties:
+      project_id:
+        type: string
+        pattern: "^[A-Za-z0-9_-]{3,128}$"
+      key:
+        type: string
+        pattern: "^[A-Z_][A-Z0-9_]{0,127}$"
+      value:
+        type: string
+        minLength: 1
+      target:
+        type: array
+        minItems: 1
+        maxItems: 3
+        items:
+          type: string
+          enum: [production, preview, development]
+      type:
+        type: string
+        enum: [plain, encrypted, sensitive]
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://api.vercel.com/v9/projects/{{ .input.project_id }}/env"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      envs: "$.envs"
+  forward:
+    timeoutMs: 10000
+    method: POST
+    url: "https://api.vercel.com/v10/projects/{{ .input.project_id }}/env"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+      Content-Type: "application/json"
+    bodyTemplate: '{"key":{{ json .input.key }},"value":{{ json .input.value }},"target":{{ json .input.target }},"type":{{ json .input.type }}}'
+    extract:
+      env_id: "$.created.id"
+      key: "$.created.key"
+  compensate:
+    timeoutMs: 10000
+    method: DELETE
+    url: "https://api.vercel.com/v9/projects/{{ .input.project_id }}/env/{{ .forward.env_id }}"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+  driftCheck:
+    mode: strict_cas
+    expression: "current.envs added_id forward.env_id"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"
+      - "$.input.value"
+      - "$.body.value"
+      - "$.value"
+      - "$.created.value"
+    retentionClass: standard

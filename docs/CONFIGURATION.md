@@ -101,6 +101,30 @@ sagactl watch report --db sagad-watch.db --since 7d --format text
 
 All telemetry in `watch_events` scrubs bearer tokens, API keys, and DSN credentials via `packages/core/redact` before writing to SQLite.
 
+### Preview a verification plan
+
+Use `sagactl verify --dry-run` to inspect the proposed steps before connecting to a target.
+
+```bash
+sagactl verify --dry-run --manifest compensators/stripe/customer_balance_credit.yaml
+sagactl verify --dry-run --probe ./read.sh --act ./write.sh --undo ./refund.sh --runs 3 --json
+sagactl verify --dry-run --chain examples/verify-chain/chain.yaml
+```
+
+The preview reads local manifest, suite or chain definitions. It lists operations and candidate fault phases for each target. Runtime conditions such as approval gates, missing drift hooks or responses from earlier steps can still cause phases to be skipped. A preview gives no pass or fail verdict.
+
+Commands, payloads and credentials are omitted. URLs and header values are masked. The preview bypasses watch mode, environment and input files, resets, hooks, probes, transports and ledger initialization. It writes only to standard output, even with report or stamp flags. Use `--json` for structured output or `--quiet` for a summary.
+
+### Repeat an undo in script mode
+
+Use `--repeat-undo N` on a disposable test target to check that retrying a compensation does not issue another refund. For example, this runs one initial undo and four retries in each of three independent trials:
+
+```bash
+sagactl verify --probe ./read.sh --act ./write.sh --undo ./refund.sh --repeat-undo 5 --runs 3 --reset ./reset.sh
+```
+
+The default is two calls (one retry). Set it to one to skip the retry phase. Other phases can still call undo. After the first successful undo, the verifier saves the normalized state S2. Each retry reuses the call key and action output, waits for `--settle-ms`, then probes the state again. The first error or difference fails the phase, even when the new balance would still satisfy `--compensation-rule`. Keep refund counters and other evidence of duplicate operations out of `--ignore-fields`.
+
 ### Verify Torture Mode, Leftovers Report & PR Comments
 
 Additional `sagactl verify` options for deeper fault hardening and CI triage:
@@ -274,6 +298,19 @@ with client.run() as run:
 
 ---
 
+## Trace Export (`--trace-out`)
+
+`sagactl verify` and `sagactl score` can write what they did as OpenTelemetry spans, without any OpenTelemetry SDK.
+
+```bash
+sagactl verify --probe ./probe.sh --act ./act.sh --undo ./undo.sh --trace-out verify-trace.jsonl
+sagactl score --probe ./probe.sh --task ./task.sh --trace-out score-trace.jsonl
+```
+
+Each line is one OTLP/JSON trace request, which the Collector's `otlpjsonfile` receiver reads: a root span per run (per trial with `--runs`, per target with `--suite`) and a child per phase, or per probe and task for `score`. Phase spans carry `retry` and `fault_injection` events. Attribute values go through the same redaction as reports. The file is overwritten on every invocation, including each re-run under `--watch-files`, and `sagactl score compare` does not write one.
+
+---
+
 ## Multi-API Verification Suites & Live Sandbox
 
 ```bash
@@ -281,10 +318,37 @@ with client.run() as run:
 # SAGAD_SECRET_GITHUB_TOKEN / GITHUB_TOKEN, SAGAD_SECRET_LINEAR_API_KEY, SAGAD_SECRET_SLACK_BOT_TOKEN, SAGAD_GITHUB_MOCK_URL, etc.)
 sagactl verify --suite examples/verify-suite/suite.yaml --report-out verify-report.md
 
+# Verify up to 4 targets at once. Results stay in suite file order. Leave the
+# default of 1 if two targets write to the same sandbox records.
+sagactl verify --suite examples/verify-suite/suite.yaml --concurrency 4
+
 # Env-gated live tests: set SAGAD_STRIPE_TEST_KEY, SAGAD_TEST_POSTGRES_DSN,
 # and/or GITHUB_TOKEN + SAGAD_GITHUB_SANDBOX_REPO
 make verify-live
 ```
+
+---
+
+## Record & Replay (`--record` / `--replay`)
+
+Record what the sandbox answers once, then verify offline against that file. The cassette sits between the fault proxy and the target, so faults are injected the same way in both runs.
+
+```bash
+# Manifest mode (http driver): --target-url is needed to record, not to replay.
+sagactl verify --manifest refund.yaml --input input.json --target-url http://127.0.0.1:9998 --record cassette.json
+sagactl verify --manifest refund.yaml --input input.json --replay cassette.json
+
+# Script mode: every command, probes included, has to call $SAGAD_FAULT_PROXY_URL.
+sagactl verify --probe ./probe.sh --act ./act.sh --undo ./undo.sh --fault-proxy-upstream http://127.0.0.1:9998 --record cassette.json
+sagactl verify --probe ./probe.sh --act ./act.sh --undo ./undo.sh --replay cassette.json
+```
+
+- Requests must arrive in the recorded order with the same method, path, query, and body. Headers and host are not compared. Anything else, including a recorded request that is never made, fails the run and nothing goes to the network.
+- Run IDs and `SAGAD_CALL_KEY` values are derived from the cassette, so they match between runs. Commands that put their own timestamps or random values in a request cannot be replayed.
+- Only traffic through the proxy is recorded. A probe that reads a database directly still needs that database.
+- A manifest with a `credentialRef` still resolves it during replay; any placeholder value will do.
+- Before writing, credential headers and cookies, sensitive query, form, and JSON fields, and known token shapes are redacted. A secret in a URL path or under an unusual field name is not recognized, so read a cassette before committing it.
+- MCP mode, `--chain`, `--suite`, `--runs`, and `--stamp` with `--replay` are not supported.
 
 ---
 
@@ -318,6 +382,20 @@ steps:
 - **`SKIP`:** The step has no `driftHook`, or the next step sends no write whose answer could get lost: it has no HTTP `targetUrl`, is held in the outbox, only reads, or waits for an approval. Only the last step may wait for an approval.
 - **`driftHook`:** Runs with `sh -c` (`cmd /C` on Windows) in the current directory. It has to make a change that the undo must refuse. For a Stripe balance credit that is a reversal of the same transaction, not an unrelated one. The last step needs no hook, there is no gap after it.
 - **Flags:** `--json`, `--markdown`, `--junit`, `--junit-out`, `--leftovers-out`, `--report-out`, and the exit codes work as for a single tool. Flags that describe a single tool are rejected, and so is a `targetUrlEnv` that is not set, because the chain would write to the URL in the manifest.
+
+### Randomized trials (`--trials N --seed S`)
+
+`sagactl verify --chain chain.yaml --trials 20 --seed 100` replaces the fixed rows with 20 trials seeded 100 to 119. Each seed picks one step order and one of the three faults in one gap, and gives one row such as `CHAIN_SEED_104_DRIFT_1_2`. The detail lists the order, and a failing row ends with the command flags that repeat it: `--trials 1 --seed 104`.
+
+Steps stay in file order unless they say otherwise with `dependsOn`, which lists earlier steps by name. `dependsOn: []` lets a step run anywhere:
+
+```yaml
+  - name: notify
+    manifest: ./notify.yaml
+    dependsOn: [order]                  # after order, in any position relative to credit
+```
+
+A step that waits for an approval stays last. A seed gives the same order and fault as long as the chain file is unchanged; whether the row fails again also depends on the targets being in the same state.
 
 [`examples/verify-chain/chain.yaml`](../examples/verify-chain/chain.yaml) runs PostgreSQL, Stripe, and a webhook against the quickstart mocks.
 

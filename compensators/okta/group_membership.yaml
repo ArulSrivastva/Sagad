@@ -1,0 +1,56 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: okta.groups.add_user
+  version: 0.1.0
+  description: Adds a user to an Okta group and removes the user on rollback.
+spec:
+  driver: http
+  reversibility: reversible
+  credentialRef: secret://okta/api_token
+  inputSchema:
+    type: object
+    required: [org_domain, group_id, user_id]
+    additionalProperties: false
+    properties:
+      org_domain:
+        type: string
+        minLength: 1
+        pattern: "^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$"
+      group_id:
+        type: string
+        minLength: 1
+        pattern: "^[A-Za-z0-9_-]+$"
+      user_id:
+        type: string
+        minLength: 1
+        pattern: "^[A-Za-z0-9_-]+$"
+  preflight:
+    timeoutMs: 10000
+    method: GET
+    url: "https://{{ .input.org_domain }}/api/v1/groups/{{ .input.group_id }}/users"
+    headers:
+      Authorization: "SSWS {{ .secret.value }}"
+      Accept: "application/json"
+    extract:
+      users: "$.users"
+  forward:
+    timeoutMs: 10000
+    method: PUT
+    url: "https://{{ .input.org_domain }}/api/v1/groups/{{ .input.group_id }}/users/{{ .input.user_id }}"
+    headers:
+      Authorization: "SSWS {{ .secret.value }}"
+      Accept: "application/json"
+  compensate:
+    timeoutMs: 10000
+    method: DELETE
+    url: "https://{{ .input.org_domain }}/api/v1/groups/{{ .input.group_id }}/users/{{ .input.user_id }}"
+    headers:
+      Authorization: "SSWS {{ .secret.value }}"
+      Accept: "application/json"
+  driftCheck:
+    mode: strict_cas
+    expression: "current.users != preflight.users"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"

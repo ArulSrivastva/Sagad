@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/ArulSrivastva/Sagad/packages/core/leftovers"
 	"github.com/ArulSrivastva/Sagad/packages/core/redact"
@@ -39,6 +40,10 @@ const (
 	PhaseMidflightPermissionRevoke PhaseName = "MIDFLIGHT_PERMISSION_REVOKE"
 )
 
+// PhaseExtractSchemaDrift is a check on the responses seen by the other phases,
+// not a fault phase: it is reported only when it fails and cannot be filtered out.
+const PhaseExtractSchemaDrift PhaseName = "EXTRACT_SCHEMA_DRIFT"
+
 // PhaseStatus reports the outcome of a single verification phase.
 type PhaseStatus string
 
@@ -68,10 +73,15 @@ type PhaseResult struct {
 	Detail      string      `json:"detail,omitempty"`
 	Before      string      `json:"before,omitempty"`
 	After       string      `json:"after,omitempty"`
+
+	startedAt, endedAt time.Time // for --trace-out
 }
 
 // Report is the complete output emitted by sagactl verify.
 type Report struct {
+	startedAt, endedAt time.Time
+	events             []TraceEvent
+
 	ToolName   string            `json:"tool_name"`
 	Mode       Mode              `json:"mode"`
 	Phases     []PhaseResult     `json:"phases"`

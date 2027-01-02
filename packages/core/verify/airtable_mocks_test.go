@@ -115,6 +115,7 @@ func (s *airtableMockState) getCount() int {
 	return s.getCalls
 }
 
+//nolint:unparam // helper accepts token explicitly for readability across test suites
 func newStrictAirtableMock(t *testing.T, token, baseID, tableID, recordID string, initialNotes any, other string) (*httptest.Server, *airtableMockState) {
 	t.Helper()
 	st := &airtableMockState{
@@ -370,6 +371,7 @@ func airtableManifestWithTarget(t *testing.T, targetURL string) *ocs.Manifest {
 	return &cp
 }
 
+//nolint:unparam // helper accepts token explicitly for readability across test suites
 func newAirtableTestRuntime(t *testing.T, targetURL, token string, policyAction policy.Action) (*ocs.Manifest, *ledger.SQLiteStore, *runner.Runner, *gateway.Executor, *gate.Service) {
 	t.Helper()
 	ctx := context.Background()
@@ -1483,7 +1485,7 @@ func TestAirtableVerifyRun(t *testing.T) {
 		t.Fatalf("read manifest: %v", err)
 	}
 	content := strings.ReplaceAll(string(raw), "https://api.airtable.com", srv.URL)
-	if err := os.WriteFile(tmpManifest, []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(tmpManifest, []byte(content), 0o600); err != nil { //nolint:gosec // temp file inside t.TempDir()
 		t.Fatalf("write temp manifest: %v", err)
 	}
 
