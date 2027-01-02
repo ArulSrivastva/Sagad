@@ -79,20 +79,39 @@ func LoadSuite(path string) (*SuiteConfig, error) {
 	return &cfg, nil
 }
 
+// SuiteRunOptions configures optional runtime overrides when running a suite.
+type SuiteRunOptions struct {
+	FilterPhases []PhaseName
+	SkipPhases   []PhaseName
+	// Concurrency is the number of targets in flight; zero means one.
+	Concurrency int
+}
+
 // RunSuite executes every entry in a SuiteConfig YAML file and returns the aggregated report.
 func RunSuite(ctx context.Context, suitePath string, baseDir string) (*SuiteReport, error) {
-	return RunSuiteConcurrent(ctx, suitePath, baseDir, 1)
+	return RunSuiteWithOptions(ctx, suitePath, baseDir, SuiteRunOptions{})
 }
 
 // RunSuiteConcurrent is RunSuite with up to concurrency targets in flight.
-// Entries are reported in suite file order whatever order they finish in. Each
-// target gets its own SQLite ledger, but targets that write to the same sandbox
-// records can still see each other. If ctx is cancelled, no further target is
-// started, the workers are waited for, and ctx.Err() is returned.
 func RunSuiteConcurrent(ctx context.Context, suitePath string, baseDir string, concurrency int) (*SuiteReport, error) {
 	if concurrency < 1 {
 		return nil, fmt.Errorf("verify: concurrency must be >= 1, got %d", concurrency)
 	}
+	return RunSuiteWithOptions(ctx, suitePath, baseDir, SuiteRunOptions{Concurrency: concurrency})
+}
+
+// RunSuiteWithOptions executes every entry in a SuiteConfig YAML file with optional
+// phase filtering and returns the aggregated report.
+//
+// Entries are reported in suite file order whatever order they finish in. Each
+// target gets its own SQLite ledger, but targets that write to the same sandbox
+// records can still see each other. If ctx is cancelled, no further target is
+// started, the workers are waited for, and ctx.Err() is returned.
+func RunSuiteWithOptions(ctx context.Context, suitePath string, baseDir string, runOpts SuiteRunOptions) (*SuiteReport, error) {
+	if _, err := NewPhaseFilter(runOpts.FilterPhases, runOpts.SkipPhases); err != nil {
+		return nil, err
+	}
+	concurrency := max(runOpts.Concurrency, 1)
 	cfg, err := LoadSuite(suitePath)
 	if err != nil {
 		return nil, err
@@ -118,7 +137,7 @@ func RunSuiteConcurrent(ctx context.Context, suitePath string, baseDir string, c
 			defer wg.Done()
 			for i := range jobs {
 				if ctx.Err() == nil {
-					entries[i] = runSuiteEntry(ctx, baseDir, cfg.Targets[i])
+					entries[i] = runSuiteEntry(ctx, baseDir, cfg.Targets[i], runOpts)
 				}
 			}
 		}()
@@ -145,7 +164,7 @@ dispatch:
 	return sr, nil
 }
 
-func runSuiteEntry(ctx context.Context, baseDir string, entry SuiteEntry) SuiteEntryReport {
+func runSuiteEntry(ctx context.Context, baseDir string, entry SuiteEntry, runOpts SuiteRunOptions) SuiteEntryReport {
 	input := entry.Input
 	if input == nil {
 		input = map[string]any{}
@@ -181,6 +200,8 @@ func runSuiteEntry(ctx context.Context, baseDir string, entry SuiteEntry) SuiteE
 		ActionTool:       entry.ActionTool,
 		UndoTool:         entry.UndoTool,
 		ProbeTool:        entry.ProbeTool,
+		FilterPhases:     runOpts.FilterPhases,
+		SkipPhases:       runOpts.SkipPhases,
 	}
 	driver := entry.Driver
 	repro := ""

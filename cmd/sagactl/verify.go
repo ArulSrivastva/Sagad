@@ -51,6 +51,8 @@ func newVerifyCmd() *cobra.Command {
 		asJSON           bool
 		asMarkdown       bool
 		asJUnit          bool
+		quiet            bool
+		verbose          bool
 		runs             int
 		resetCmd         string
 		faultUpstream    string
@@ -59,12 +61,17 @@ func newVerifyCmd() *cobra.Command {
 		envFile          string
 		concurrency      int
 		watchFiles       string
+		filterPhasesRaw  []string
+		skipPhasesRaw    []string
 	)
 
 	cmd := &cobra.Command{
 		Use:   "verify",
 		Short: "Run the deterministic 6-phase fault-injection contract verifier",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if quiet && verbose {
+				return errors.New("--quiet and --verbose cannot be used together")
+			}
 			if watchFiles != "" {
 				return runVerifyWatch(cmd, watchFiles)
 			}
@@ -77,6 +84,17 @@ func newVerifyCmd() *cobra.Command {
 			if concurrency > 1 && suitePath == "" {
 				return errors.New("--concurrency requires --suite")
 			}
+			filterPhases, err := verify.ParsePhaseFlags(filterPhasesRaw)
+			if err != nil {
+				return err
+			}
+			skipPhases, err := verify.ParsePhaseFlags(skipPhasesRaw)
+			if err != nil {
+				return err
+			}
+			if _, err := verify.NewPhaseFilter(filterPhases, skipPhases); err != nil {
+				return err
+			}
 			fileEnv, err := loadEnvFile(envFile)
 			if err != nil {
 				return err
@@ -86,9 +104,25 @@ func newVerifyCmd() *cobra.Command {
 			}
 
 			if suitePath != "" {
-				sr, err := verify.RunSuiteConcurrent(cmd.Context(), suitePath, "", concurrency)
+				sr, err := verify.RunSuiteWithOptions(cmd.Context(), suitePath, "", verify.SuiteRunOptions{
+					FilterPhases: filterPhases,
+					SkipPhases:   skipPhases,
+					Concurrency:  concurrency,
+				})
 				if err != nil {
 					return err
+				}
+				if verbose {
+					for _, entry := range sr.Entries {
+						writeVerboseLog(cmd.ErrOrStderr(), map[string]any{
+							"event": "suite_target", "name": entry.Name,
+							"driver": entry.Driver, "verdict": entry.Verdict,
+							"error": entry.Error,
+						})
+						if entry.Report != nil {
+							writeVerboseVerify(cmd.ErrOrStderr(), entry.Report)
+						}
+					}
 				}
 				md := sr.FormatMarkdown()
 				if reportOut != "" {
@@ -103,6 +137,8 @@ func newVerifyCmd() *cobra.Command {
 						return err
 					}
 					_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(b))
+				case quiet:
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "verify suite: %d targets, passed=%t\n", len(sr.Entries), sr.AllPassed)
 				default:
 					_, _ = fmt.Fprint(cmd.OutOrStdout(), md)
 				}
@@ -196,6 +232,8 @@ func newVerifyCmd() *cobra.Command {
 				Seed:             seed,
 
 				FaultProxyUpstream: faultUpstream,
+				FilterPhases:       filterPhases,
+				SkipPhases:         skipPhases,
 			}
 			switch {
 			case chainPath != "":
@@ -251,6 +289,9 @@ func newVerifyCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
+				if verbose {
+					writeVerboseMultiRun(cmd.ErrOrStderr(), mr)
+				}
 				if reportOut != "" {
 					if err := os.WriteFile(filepath.Clean(reportOut), []byte(mr.FormatMarkdown()), 0o600); err != nil {
 						return fmt.Errorf("write report-out %s: %w", reportOut, err)
@@ -284,6 +325,8 @@ func newVerifyCmd() *cobra.Command {
 					_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(b))
 				case asMarkdown:
 					_, _ = fmt.Fprint(cmd.OutOrStdout(), mr.FormatMarkdown())
+				case quiet:
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s: %d/%d verify runs passed\n", mr.Verdict, mr.PassedRuns, mr.TotalRuns)
 				default:
 					_, _ = fmt.Fprint(cmd.OutOrStdout(), mr.FormatText())
 				}
@@ -386,6 +429,9 @@ func newVerifyCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if verbose {
+				writeVerboseVerify(cmd.ErrOrStderr(), report)
+			}
 
 			if reportOut != "" {
 				if err := os.WriteFile(filepath.Clean(reportOut), []byte(report.FormatMarkdown()), 0o600); err != nil {
@@ -429,6 +475,8 @@ func newVerifyCmd() *cobra.Command {
 				_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(b))
 			case asMarkdown:
 				_, _ = fmt.Fprint(cmd.OutOrStdout(), report.FormatMarkdown())
+			case quiet:
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "verify: %d passed, %d failed, %d skipped, %d unverified\n", report.Passed, report.Failed, report.Skipped, report.Unverified)
 			default:
 				_, _ = fmt.Fprint(cmd.OutOrStdout(), report.FormatTable())
 			}
@@ -491,10 +539,14 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable JSON report")
 	cmd.Flags().BoolVar(&asMarkdown, "markdown", false, "Emit GitHub PR comment / step summary markdown report")
 	cmd.Flags().BoolVar(&asJUnit, "junit", false, "Emit JUnit XML report for CI test tabs")
+	cmd.Flags().BoolVar(&quiet, "quiet", false, "Print only a summary and errors for text output")
+	cmd.Flags().BoolVar(&verbose, "verbose", false, "Emit redacted JSON diagnostic events to stderr")
 	cmd.Flags().IntVar(&runs, "runs", 1, "Number of repeated verification trials to execute (>= 1)")
 	cmd.Flags().StringVar(&resetCmd, "reset", "", "Optional fixture reset command executed before each trial")
 	cmd.Flags().BoolVar(&resetAfter, "reset-after", false, "Run --reset once after the final trial completes")
 	cmd.Flags().Float64Var(&maxFailRate, "max-fail-rate", 0.0, "Maximum allowed fraction of failed runs (0.0 to 1.0)")
+	cmd.Flags().StringArrayVar(&filterPhasesRaw, "filter-phase", nil, "Run only the specified fault phase name(s) (repeatable or comma-separated, e.g. HAPPY_PATH_ROUNDTRIP,CLIENT_RETRY_DEDUP)")
+	cmd.Flags().StringArrayVar(&skipPhasesRaw, "skip-phase", nil, "Skip the specified fault phase name(s) (repeatable or comma-separated, e.g. CONCURRENT_DRIFT_CAS,GUARD_OR_GATE_BOUNDARY)")
 
 	// A chain file describes its steps completely, so a flag for a single tool would be ignored.
 	for _, single := range []string{
@@ -503,8 +555,11 @@ func newVerifyCmd() *cobra.Command {
 		"action-tool", "undo-tool", "probe-tool",
 		"probe", "act", "undo", "control-probe", "concurrent-act", "torture", "nastier", "seed",
 		"ignore-fields", "settle-ms", "timeout", "fault-proxy-upstream",
+		"filter-phase", "skip-phase",
 	} {
 		cmd.MarkFlagsMutuallyExclusive("chain", single)
 	}
+	cmd.MarkFlagsMutuallyExclusive("stamp", "filter-phase")
+	cmd.MarkFlagsMutuallyExclusive("stamp", "skip-phase")
 	return cmd
 }
