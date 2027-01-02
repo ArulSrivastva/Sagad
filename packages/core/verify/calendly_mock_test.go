@@ -40,6 +40,7 @@ type calendlyMockState struct {
 	methods   []string
 }
 
+//nolint:unparam // helper returns full snapshot tuple for test symmetry
 func (s *calendlyMockState) snapshot() (bool, string, []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
