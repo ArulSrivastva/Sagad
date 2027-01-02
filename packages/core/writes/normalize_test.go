@@ -130,4 +130,61 @@ func TestCompareEmptyCatalogLostResponseAndPersistence(t *testing.T) {
 	if _, err := Install(context.Background(), nil, InstallOptions{Disposable: false}); err == nil {
 		t.Fatal("expected error installing with nil pool / non-disposable")
 	}
+
+	// Production-looking DSN guard rejects unsafe names.
+	if err := checkSafeDisposableDSN("postgres://user:pass@db.prod.example.com/app"); err == nil {
+		t.Fatal("expected production-looking DSN to be rejected")
+	}
+	if err := checkSafeDisposableDSN("postgres://user:pass@127.0.0.1:5432/sagad_test"); err != nil {
+		t.Fatalf("expected disposable local DSN to pass, got %v", err)
+	}
+}
+
+func TestNormalizeNumericIDDoesNotCorruptAmountAndCompactsUpdates(t *testing.T) {
+	rows := []JournalRow{
+		{
+			Seq:    1,
+			Table:  "public.orders",
+			Op:     "INSERT",
+			PK:     map[string]any{"id": json.Number("100")},
+			NewRow: map[string]any{"id": json.Number("100"), "amount_cents": json.Number("100"), "status": "paid"},
+		},
+		{
+			Seq:    2,
+			Table:  "public.refunds",
+			Op:     "INSERT",
+			PK:     map[string]any{"id": json.Number("200")},
+			NewRow: map[string]any{"id": json.Number("200"), "order_id": json.Number("100"), "amount_cents": json.Number("100")},
+		},
+		{
+			Seq:    3,
+			Table:  "public.orders",
+			Op:     "UPDATE",
+			PK:     map[string]any{"id": json.Number("100")},
+			OldRow: map[string]any{"id": json.Number("100"), "amount_cents": json.Number("100"), "status": "paid", "unchanged_col": "keep"},
+			NewRow: map[string]any{"id": json.Number("100"), "amount_cents": json.Number("100"), "status": "refunded", "unchanged_col": "keep"},
+		},
+	}
+
+	norm := Normalize(rows, NormalizeOptions{})
+	if norm[0].PK["id"] != "orders#new1" {
+		t.Fatalf("expected PK orders#new1, got %v", norm[0].PK["id"])
+	}
+	// Critical regression: amount_cents=100 MUST stay 100, NOT become "orders#new1".
+	if norm[0].NewRow["amount_cents"] != json.Number("100") {
+		t.Fatalf("amount_cents corrupted by ID normalizer: %#v", norm[0].NewRow["amount_cents"])
+	}
+	if norm[1].NewRow["order_id"] != "orders#new1" {
+		t.Fatalf("expected FK order_id -> orders#new1, got %v", norm[1].NewRow["order_id"])
+	}
+	if norm[1].NewRow["amount_cents"] != json.Number("100") {
+		t.Fatalf("refund amount_cents corrupted by ID normalizer: %#v", norm[1].NewRow["amount_cents"])
+	}
+	// Compact UPDATE diff: unchanged_col MUST be omitted, only status kept.
+	if _, hasUnchanged := norm[2].NewRow["unchanged_col"]; hasUnchanged {
+		t.Fatalf("expected unchanged_col to be stripped from compact UPDATE diff: %#v", norm[2].NewRow)
+	}
+	if norm[2].OldRow["status"] != "paid" || norm[2].NewRow["status"] != "refunded" {
+		t.Fatalf("expected status paid->refunded in compact UPDATE diff, got old=%#v new=%#v", norm[2].OldRow, norm[2].NewRow)
+	}
 }

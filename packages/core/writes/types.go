@@ -83,6 +83,8 @@ func (r *CheckResult) ExitCode() int {
 type InstallOptions struct {
 	// Disposable MUST be true or Install refuses to modify the database.
 	Disposable bool
+	// AllowUnsafeHost bypasses the production-looking DSN guard when explicitly needed.
+	AllowUnsafeHost bool
 	// Schemas restricts capture to specific schemas (defaults to all non-system schemas).
 	Schemas []string
 }

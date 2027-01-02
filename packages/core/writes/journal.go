@@ -25,7 +25,7 @@ CREATE SCHEMA IF NOT EXISTS sagad_writes;
 
 CREATE TABLE IF NOT EXISTS sagad_writes.journal (
     seq         BIGSERIAL PRIMARY KEY,
-    txid        TEXT NOT NULL DEFAULT txid_current()::text,
+    txid        TEXT NOT NULL DEFAULT pg_current_xact_id()::text,
     table_name  TEXT NOT NULL,
     op          TEXT NOT NULL,
     pk_json     JSONB,
@@ -79,7 +79,7 @@ BEGIN
     END LOOP;
 
     INSERT INTO sagad_writes.journal (txid, table_name, op, pk_json, old_row, new_row)
-    VALUES (txid_current()::text, v_table, TG_OP, NULLIF(v_pk, '{}'::jsonb), v_old, v_new);
+    VALUES (pg_current_xact_id()::text, v_table, TG_OP, NULLIF(v_pk, '{}'::jsonb), v_old, v_new);
 
     IF TG_OP = 'DELETE' THEN
         RETURN OLD;
@@ -96,7 +96,7 @@ SET search_path = pg_catalog, public
 AS $$
 BEGIN
     INSERT INTO sagad_writes.journal (txid, table_name, op)
-    VALUES (txid_current()::text, TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME, 'TRUNCATE');
+    VALUES (pg_current_xact_id()::text, TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME, 'TRUNCATE');
     RETURN NULL;
 END;
 $$;
@@ -119,6 +119,11 @@ func Install(ctx context.Context, pool *pgxpool.Pool, opts InstallOptions) (stri
 	if !opts.Disposable {
 		return "", errors.New("writes: refusing to install triggers without explicit disposable=true flag")
 	}
+	if !opts.AllowUnsafeHost {
+		if err := checkSafeDisposableDSN(pool.Config().ConnString()); err != nil {
+			return "", err
+		}
+	}
 
 	if _, err := pool.Exec(ctx, schemaDDL); err != nil {
 		return "", fmt.Errorf("writes: create journal schema: %w", err)
@@ -131,25 +136,29 @@ func Install(ctx context.Context, pool *pgxpool.Pool, opts InstallOptions) (stri
 
 	for _, tbl := range tables {
 		fq := pgx.Identifier{tbl.schema, tbl.name}.Sanitize()
-		// Row triggers are attached to ordinary tables ('r'); partitioned parents
-		// ('p') propagate row triggers to partitions in Postgres 13+, while
-		// statement-level TRUNCATE triggers must be attached per table/partition.
-		rowTrigSQL := fmt.Sprintf(
-			"DROP TRIGGER IF EXISTS sagad_writes_row_trg ON %s; "+
-				"CREATE TRIGGER sagad_writes_row_trg AFTER INSERT OR UPDATE OR DELETE ON %s "+
-				"FOR EACH ROW EXECUTE FUNCTION sagad_writes.capture_row_change();",
-			fq, fq,
-		)
+		// Use zzz_ prefix so capture runs alphabetically AFTER application AFTER triggers.
+		// Separate UPDATE trigger filters out no-op updates (OLD IS NOT DISTINCT FROM NEW).
 		if tbl.relkind == "r" {
+			rowTrigSQL := fmt.Sprintf(
+				"DROP TRIGGER IF EXISTS sagad_writes_row_trg ON %s; "+
+					"DROP TRIGGER IF EXISTS zzz_sagad_capture_insdel ON %s; "+
+					"DROP TRIGGER IF EXISTS zzz_sagad_capture_upd ON %s; "+
+					"CREATE TRIGGER zzz_sagad_capture_insdel AFTER INSERT OR DELETE ON %s "+
+					"FOR EACH ROW EXECUTE FUNCTION sagad_writes.capture_row_change(); "+
+					"CREATE TRIGGER zzz_sagad_capture_upd AFTER UPDATE ON %s "+
+					"FOR EACH ROW WHEN (OLD IS DISTINCT FROM NEW) EXECUTE FUNCTION sagad_writes.capture_row_change();",
+				fq, fq, fq, fq, fq,
+			)
 			if _, err := pool.Exec(ctx, rowTrigSQL); err != nil {
 				return "", fmt.Errorf("writes: install row trigger on %s: %w", fq, err)
 			}
 		}
 		truncTrigSQL := fmt.Sprintf(
 			"DROP TRIGGER IF EXISTS sagad_writes_trunc_trg ON %s; "+
-				"CREATE TRIGGER sagad_writes_trunc_trg AFTER TRUNCATE ON %s "+
+				"DROP TRIGGER IF EXISTS zzz_sagad_capture_trunc ON %s; "+
+				"CREATE TRIGGER zzz_sagad_capture_trunc AFTER TRUNCATE ON %s "+
 				"FOR EACH STATEMENT EXECUTE FUNCTION sagad_writes.capture_truncate();",
-			fq, fq,
+			fq, fq, fq,
 		)
 		if _, err := pool.Exec(ctx, truncTrigSQL); err != nil {
 			return "", fmt.Errorf("writes: install truncate trigger on %s: %w", fq, err)
@@ -181,6 +190,9 @@ func Uninstall(ctx context.Context, pool *pgxpool.Pool, schemas []string) error 
 			fq := pgx.Identifier{tbl.schema, tbl.name}.Sanitize()
 			_, _ = pool.Exec(ctx, fmt.Sprintf("DROP TRIGGER IF EXISTS sagad_writes_row_trg ON %s;", fq))
 			_, _ = pool.Exec(ctx, fmt.Sprintf("DROP TRIGGER IF EXISTS sagad_writes_trunc_trg ON %s;", fq))
+			_, _ = pool.Exec(ctx, fmt.Sprintf("DROP TRIGGER IF EXISTS zzz_sagad_capture_insdel ON %s;", fq))
+			_, _ = pool.Exec(ctx, fmt.Sprintf("DROP TRIGGER IF EXISTS zzz_sagad_capture_upd ON %s;", fq))
+			_, _ = pool.Exec(ctx, fmt.Sprintf("DROP TRIGGER IF EXISTS zzz_sagad_capture_trunc ON %s;", fq))
 		}
 	}
 	if _, err := pool.Exec(ctx, "DROP SCHEMA IF EXISTS sagad_writes CASCADE;"); err != nil {
@@ -325,4 +337,14 @@ func unmarshalNumberMap(raw []byte, dst *map[string]any) error {
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.UseNumber()
 	return dec.Decode(dst)
+}
+
+func checkSafeDisposableDSN(dsn string) error {
+	lower := strings.ToLower(dsn)
+	for _, marker := range []string{"prod.", "-prod", "_prod", "/prod", "production"} {
+		if strings.Contains(lower, marker) {
+			return fmt.Errorf("writes: refusing to install triggers on production-looking DSN (matched %q)", marker)
+		}
+	}
+	return nil
 }
