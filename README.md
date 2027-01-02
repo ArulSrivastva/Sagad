@@ -114,7 +114,7 @@ flowchart LR
 
 | Command | Purpose | Modes / Key Flags | Multi-Run CI |
 | :--- | :--- | :--- | :--- |
-| **`sagactl verify`** | Red-teams write + undo/compensating-entry paths under retries, timeouts, concurrent edits, and auth failures | Script (`--probe`, `--act`, `--undo`), Manifest (`--manifest`), Suite (`--suite`), Chain (`--chain`, breaks a run over several systems [between every two steps](docs/CONFIGURATION.md#multi-step-chains---chain)), MCP (`--mcp-url`, `--action-tool`, `--undo-tool`, `--probe-tool`), `--torture`, `--compensation-rule` | `--runs`, `--reset`, `--reset-after`, `--max-fail-rate` |
+| **`sagactl verify`** | Red-teams write + undo/compensating-entry paths under retries, timeouts, concurrent edits, and auth failures | Script (`--probe`, `--act`, `--undo`), Manifest (`--manifest`), Suite (`--suite`), Chain (`--chain`, breaks a run over several systems [between every two steps](docs/CONFIGURATION.md#multi-step-chains---chain)), MCP (`--mcp-url`, `--action-tool`, `--undo-tool`, `--probe-tool`), Webhook ([`--webhook-url`](docs/CONFIGURATION.md#verify-webhook-receivers-sagactl-verify---webhook-url), `--probe`), `--torture`, `--compensation-rule` | `--runs`, `--reset`, `--reset-after`, `--max-fail-rate` |
 | **`sagactl score`** | Grades write-capable agent runs from `0` to `100` against expected state and untouched canary records | `--probe`, `--task`, `--control-probe`, `--expected-diff`, `--ignore-fields`, `--min-score`, `--junit`, `--report-out` | `--runs`, `--reset`, `--reset-after`, `--max-fail-rate` |
 
 ---

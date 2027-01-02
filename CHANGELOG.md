@@ -7,6 +7,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ### Added
 - `sagactl report --notify-webhook <url>` sends a redacted failure summary with SSRF blocking, retries, and optional HMAC-SHA256 signing (`SAGAD_NOTIFY_WEBHOOK_SECRET`).
+- `sagactl verify --webhook-url <url>` webhook mode: sends valid, tampered, expired, and duplicate HMAC-SHA256 signed deliveries to a receiver and checks with `--probe` that only the valid one changes state. `verify.NewWebhookHandler` is a receiver that passes it.
 - `sagactl init [--template http|postgres] [--dir <path>] [--force]` to scaffold starter probe, control probe, act, undo, and reset scripts.
 - `examples/staging-pairing-kit/` 15-minute live pairing templates (Postgres probe, canary control probe, HTTP JSON probe, idempotent fixture reset, and staging verify wrapper) with syntax validation tests.
 - `assets/demo.tape` and `assets/README.md` for regenerating the `sagactl demo` terminal GIF via Charm VHS.

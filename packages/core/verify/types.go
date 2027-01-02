@@ -20,6 +20,7 @@ const (
 	ModeMCP      Mode = "mcp"
 	ModeScript   Mode = "script"
 	ModeChain    Mode = "chain"
+	ModeWebhook  Mode = "webhook"
 )
 
 // PhaseName identifies one phase in the deterministic fault matrix.
@@ -37,6 +38,10 @@ const (
 	PhaseOddInputsAndChains        PhaseName = "ODD_INPUTS_AND_CHAINS"
 	PhaseConcurrentAgentSurvival   PhaseName = "CONCURRENT_AGENT_SURVIVAL"
 	PhaseMidflightPermissionRevoke PhaseName = "MIDFLIGHT_PERMISSION_REVOKE"
+	PhaseWebhookValid              PhaseName = "WEBHOOK_VALID_DELIVERY"
+	PhaseWebhookTampered           PhaseName = "WEBHOOK_TAMPERED_REJECTED"
+	PhaseWebhookExpired            PhaseName = "WEBHOOK_EXPIRED_REJECTED"
+	PhaseWebhookDuplicate          PhaseName = "WEBHOOK_DUPLICATE_IGNORED"
 )
 
 // PhaseStatus reports the outcome of a single verification phase.

@@ -70,6 +70,9 @@ type Options struct {
 	FilterPhases []PhaseName
 	// SkipPhases excludes the listed canonical fault phases from execution.
 	SkipPhases []PhaseName
+	// Webhook mode fields. The probe fields above and Input are used too.
+	WebhookURL       string
+	WebhookSecretEnv string
 }
 
 // Run executes the deterministic fault matrix and returns a Report.
@@ -85,6 +88,8 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 		switch {
 		case opts.ChainPath != "":
 			opts.Mode = ModeChain
+		case opts.WebhookURL != "":
+			opts.Mode = ModeWebhook
 		case opts.ProbeCmd != "" || opts.ActCmd != "" || opts.UndoCmd != "":
 			opts.Mode = ModeScript
 		case opts.MCPURL != "" || opts.MCPCmd != "":
@@ -105,6 +110,11 @@ func Run(ctx context.Context, opts Options) (*Report, error) {
 			return nil, errors.New("verify: --filter-phase and --skip-phase are not supported in chain mode")
 		}
 		return runChainMode(ctx, opts)
+	case ModeWebhook:
+		if pf.Active() {
+			return nil, errors.New("verify: --filter-phase and --skip-phase are not supported in webhook mode")
+		}
+		return runWebhookMode(ctx, opts)
 	default:
 		return nil, fmt.Errorf("verify: unsupported mode %q", opts.Mode)
 	}
