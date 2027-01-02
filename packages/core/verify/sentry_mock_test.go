@@ -152,6 +152,11 @@ func newSentryTestRuntime(t *testing.T, targetURL string) (
 	}
 
 	m = cloneManifestWithTarget(m, targetURL)
+	// cloneManifestWithTarget rewrites preflight, forward and compensate; the
+	// pre-act probe is not covered, so point it at the test server too.
+	if m.Spec.UndoPreflight != nil {
+		m.Spec.UndoPreflight.URL = targetURL + sentryPath
+	}
 
 	store, err := ledger.NewSQLiteStore(
 		ctx, filepath.Join(t.TempDir(), "sentry.db"),
@@ -260,37 +265,21 @@ func TestSentryIssueStatusWireContract(t *testing.T) {
 }
 
 func TestSentryIssueStatusActAndRollback(t *testing.T) {
-	// The prior status is varied on purpose: a compensation that hard-codes
-	// "unresolved" would pass a fixture that always starts there and would
-	// silently reopen an ignored or resolved issue.
+	// Only prior states this connector can replay exactly are accepted: a
+	// status-only rollback is exact for "unresolved" and a plain "resolved".
 	cases := []struct {
 		name        string
 		priorStatus string
-		priorDetail map[string]any
 		wantBody    string
 	}{
-		{
-			name:        "restores_unresolved",
-			priorStatus: "unresolved",
-			wantBody:    `{"status":"unresolved"}`,
-		},
-		{
-			name:        "restores_ignored_with_details",
-			priorStatus: "ignored",
-			priorDetail: map[string]any{"ignoreDuration": float64(60)},
-			wantBody:    `{"status":"ignored","statusDetails":{"ignoreDuration":60}}`,
-		},
-		{
-			name:        "restores_resolved",
-			priorStatus: "resolved",
-			wantBody:    `{"status":"resolved"}`,
-		},
+		{name: "restores_unresolved", priorStatus: "unresolved", wantBody: `{"status":"unresolved"}`},
+		{name: "restores_resolved", priorStatus: "resolved", wantBody: `{"status":"resolved"}`},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			server, state := newStrictSentryMock(t)
-			state.seed(tc.priorStatus, tc.priorDetail)
+			state.seed(tc.priorStatus, nil)
 			m, store, exec := newSentryTestRuntime(t, server.URL)
 
 			ctx := context.Background()
@@ -317,7 +306,8 @@ func TestSentryIssueStatusActAndRollback(t *testing.T) {
 			if status != "resolved" {
 				t.Fatalf("issue was not resolved: %q", status)
 			}
-			if !slices.Equal(calls, []string{"GET", "PUT"}) {
+			// preflight, pre-act undo probe, forward
+			if !slices.Equal(calls, []string{"GET", "GET", "PUT"}) {
 				t.Fatalf("unexpected forward calls: %v", calls)
 			}
 			if !slices.Equal(bodies, []string{`{"status":"resolved"}`}) {
@@ -336,18 +326,14 @@ func TestSentryIssueStatusActAndRollback(t *testing.T) {
 			if status != tc.priorStatus {
 				t.Fatalf("issue status restored to %q, want %q", status, tc.priorStatus)
 			}
-			if tc.priorDetail != nil {
-				if details == nil || details["ignoreDuration"] != tc.priorDetail["ignoreDuration"] {
-					t.Fatalf("statusDetails not restored: %#v", details)
-				}
-			} else if details != nil {
+			if details != nil && len(details) != 0 {
 				t.Fatalf("unexpected statusDetails after rollback: %#v", details)
 			}
-			if !slices.Equal(calls, []string{"GET", "PUT", "GET", "PUT"}) {
+			if !slices.Equal(calls, []string{"GET", "GET", "PUT", "GET", "PUT"}) {
 				t.Fatalf("unexpected rollback calls: %v", calls)
 			}
 			if !slices.Equal(bodies, []string{`{"status":"resolved"}`, tc.wantBody}) {
-				t.Fatalf("compensate did not send the preflight state: %v", bodies)
+				t.Fatalf("compensate did not replay the preflight status: %v", bodies)
 			}
 
 			var events []*ledger.AuditEvent
@@ -367,6 +353,148 @@ func TestSentryIssueStatusActAndRollback(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSentryIssueStatusRefusesUnrestorablePriorState(t *testing.T) {
+	// The pre-act probe must reject these before any write is attempted: a
+	// status-only rollback would drop the resolution details or could not be
+	// replayed at all.
+	cases := []struct {
+		name        string
+		priorStatus string
+		priorDetail map[string]any
+	}{
+		{
+			name:        "ignored_with_timed_window",
+			priorStatus: "ignored",
+			priorDetail: map[string]any{"ignoreDuration": float64(60)},
+		},
+		{
+			name:        "ignored_without_details",
+			priorStatus: "ignored",
+		},
+		{
+			name:        "muted",
+			priorStatus: "muted",
+		},
+		{
+			name:        "undocumented_status",
+			priorStatus: "closed",
+		},
+		{
+			name:        "resolved_in_next_release",
+			priorStatus: "resolvedInNextRelease",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server, state := newStrictSentryMock(t)
+			state.seed(tc.priorStatus, tc.priorDetail)
+			m, _, exec := newSentryTestRuntime(t, server.URL)
+
+			res, err := exec.ExecuteToolCall(
+				context.Background(), gateway.CallRequest{
+					RunID:    "sentry-refuse-" + tc.name,
+					AgentID:  "verifier",
+					ToolName: m.Metadata.Name,
+					Input: map[string]any{
+						"organization_id_or_slug": sentryOrg,
+						"issue_id":                sentryIssueID,
+						"status":                  "resolved",
+					},
+				},
+			)
+
+			status, _, calls, _ := state.snapshot()
+			for _, call := range calls {
+				if call == http.MethodPut {
+					t.Fatalf("refused prior state was written to: calls=%v", calls)
+				}
+			}
+			if status != tc.priorStatus {
+				t.Fatalf("issue was modified: status=%q want %q", status, tc.priorStatus)
+			}
+			if err == nil && res != nil && res.State == saga.StateCommitted {
+				t.Fatal("unrestorable prior state resulted in a committed step")
+			}
+		})
+	}
+}
+
+func TestSentryIssueStatusRefusesRollbackAfterDrift(t *testing.T) {
+	server, state := newStrictSentryMock(t)
+	m, _, exec := newSentryTestRuntime(t, server.URL)
+
+	ctx := context.Background()
+	runID := "sentry-drift"
+
+	if _, err := exec.ExecuteToolCall(ctx, gateway.CallRequest{
+		RunID:    runID,
+		AgentID:  "verifier",
+		ToolName: m.Metadata.Name,
+		Input: map[string]any{
+			"organization_id_or_slug": sentryOrg,
+			"issue_id":                sentryIssueID,
+			"status":                  "resolved",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Someone else reopens the issue between our write and the rollback.
+	state.seed("unresolved", nil)
+
+	rb, err := exec.RollbackRun(ctx, runID, "verifier", "test drift")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rb.Status == string(saga.RunCompensated) || rb.DlqCount == 0 {
+		t.Fatalf("rollback overwrote a concurrent change: %+v", rb)
+	}
+
+	status, _, calls, bodies := state.snapshot()
+	if status != "unresolved" {
+		t.Fatalf("concurrent change was overwritten: status=%q", status)
+	}
+	if !slices.Equal(bodies, []string{`{"status":"resolved"}`}) {
+		t.Fatalf("compensate wrote after drift was detected: %v", bodies)
+	}
+	if len(calls) < 3 || calls[len(calls)-1] == http.MethodPut {
+		t.Fatalf("unexpected calls after drift: %v", calls)
+	}
+}
+
+func TestSentryManifestPinsSentryEndpoints(t *testing.T) {
+	path := filepath.Join("..", "..", "..", "compensators",
+		"sentry", "issue_status_update.yaml")
+	m, errs := ocs.ValidateFile(path)
+	if len(errs) > 0 {
+		t.Fatalf("manifest validation failed: %v", errs)
+	}
+
+	const wantPrefix = "https://sentry.io/api/0/organizations/"
+	urls := map[string]string{
+		"preflight":      m.Spec.Preflight.URL,
+		"undo_preflight": m.Spec.UndoPreflight.URL,
+		"forward":        m.Spec.Forward.URL,
+		"compensate":     m.Spec.Compensate.URL,
+	}
+	for name, url := range urls {
+		if !strings.HasPrefix(url, wantPrefix) {
+			t.Fatalf("%s url = %q, want prefix %q", name, url, wantPrefix)
+		}
+		if !strings.HasSuffix(url, "/issues/{{ .input.issue_id }}/") {
+			t.Fatalf("%s url = %q, want the issue path", name, url)
+		}
+	}
+	if m.Spec.CredentialRef != "secret://sentry/auth_token" {
+		t.Fatalf("credentialRef = %q", m.Spec.CredentialRef)
+	}
+	if len(m.Spec.Audit.RedactFields) == 0 ||
+		m.Spec.Audit.RedactFields[0] != "$.headers.Authorization" {
+		t.Fatalf("Authorization is not redacted: %#v", m.Spec.Audit)
 	}
 }
 

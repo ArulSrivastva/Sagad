@@ -3,7 +3,7 @@ kind: Compensator
 metadata:
   name: sentry.issues.update_status
   version: 0.1.0
-  description: Updates a Sentry issue status and restores the prior status on rollback.
+  description: Updates a Sentry issue status and restores the prior status on rollback, refusing prior states it cannot replay exactly.
 spec:
   driver: http
   reversibility: reversible
@@ -34,7 +34,25 @@ spec:
     extract:
       id: "$.id"
       status: "$.status"
-      statusDetails: "$.statusDetails"
+  # Refuse a prior state this connector cannot replay exactly, before anything
+  # is written. A resolution pinned to a release, or an ignore with a duration,
+  # carries details in statusDetails that a status-only rollback would silently
+  # drop. Both assertions are evaluated by the pre-act probe, so an unrestorable
+  # issue is never modified.
+  undo_preflight:
+    driver: http
+    method: GET
+    timeoutMs: 10000
+    url: "https://sentry.io/api/0/organizations/{{ .input.organization_id_or_slug }}/issues/{{ .input.issue_id }}/"
+    headers:
+      Authorization: "Bearer {{ .secret.value }}"
+      Accept: "application/json"
+    expected_status: [200]
+    assertions:
+      - path: "$.status"
+        allowed_values: [unresolved, resolved]
+      - path: "$.statusDetails"
+        equals: {}
   forward:
     timeoutMs: 10000
     method: PUT
@@ -49,6 +67,10 @@ spec:
     extract:
       id: "$.id"
       status: "$.status"
+  # The probe above guarantees the prior state is "unresolved" or "resolved"
+  # with no resolution details, so replaying the status string restores it
+  # exactly. This is a compare-before-write, not an atomic compare-and-swap:
+  # Sentry documents no conditional-write header for this endpoint.
   compensate:
     timeoutMs: 10000
     method: PUT
@@ -56,15 +78,10 @@ spec:
     headers:
       Authorization: "Bearer {{ .secret.value }}"
       Content-Type: "application/json"
-    # Restore the status and, when Sentry returned one, the resolution
-    # details: a timed ignore or a release-pinned resolution carries meaning
-    # that the bare status string does not, so replaying only the status can
-    # roll back to a different behaviour than the one that was there.
-    bodyTemplate: '{{ if urlquery .preflight.status }}{"status":{{ json .preflight.status }}{{ if .preflight.statusDetails }},"statusDetails":{{ json .preflight.statusDetails }}{{ end }}}{{ else }}{{ urlquery .preflight.unrestorable_status }}{{ end }}'
+    bodyTemplate: '{{ if urlquery .preflight.status }}{"status":{{ json .preflight.status }}}{{ else }}{{ urlquery .preflight.unrestorable_status }}{{ end }}'
     extract:
       id: "$.id"
       status: "$.status"
-      statusDetails: "$.statusDetails"
   driftCheck:
     mode: strict_cas
     expression: "current.status == forward.status"
