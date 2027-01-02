@@ -18,7 +18,28 @@ func TestAddedIDCondition(t *testing.T) {
 		{"duplicate", []any{}, []any{item("a"), item("a")}, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := EvalConditionExpression("current.tags added_id forward.tag_id", map[string]any{"tags": tc.after}, map[string]any{"tags": tc.before}, map[string]any{"tag_id": "a"})
+			got, err := EvalConditionExpression("current.tags added_id forward.tag_id", map[string]any{"tags": tc.after}, map[string]any{"tags": tc.before}, map[string]any{"tag_id": "a"}, nil)
+			if got != tc.want || (err != nil) != tc.invalid {
+				t.Fatalf("got %t, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestInputOperandCondition(t *testing.T) {
+	const expr = "current.first_name == input.first_name"
+	for _, tc := range []struct {
+		name           string
+		current, input map[string]any
+		want, invalid  bool
+	}{
+		{"written value still there", map[string]any{"first_name": "Ada"}, map[string]any{"first_name": "Ada"}, true, false},
+		{"changed since", map[string]any{"first_name": "Eve"}, map[string]any{"first_name": "Ada"}, false, false},
+		{"gone from target", map[string]any{}, map[string]any{"first_name": "Ada"}, false, true},
+		{"not in input", map[string]any{"first_name": "Ada"}, nil, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := EvalConditionExpression(expr, tc.current, nil, nil, tc.input)
 			if got != tc.want || (err != nil) != tc.invalid {
 				t.Fatalf("got %t, %v", got, err)
 			}
