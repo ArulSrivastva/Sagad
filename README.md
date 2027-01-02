@@ -209,6 +209,18 @@ sagactl score \
   --report-out reports/sagad-score.json
 ```
 
+Compare two or more saved score reports, including reports created with `--runs`:
+
+```sh
+sagactl score compare model-a.json model-b.json
+sagactl score compare model-a.json model-b.json --format json
+```
+
+For multi-run reports, pass rate uses all trials, cleanliness averages scored
+trials, and latency averages all trials. Canary drift counts trials that
+reported control probe drift. For single-run reports it counts control
+differences. Output includes scrubbed report filenames and numeric summaries.
+
 ### Step 5 — Add to GitHub Actions CI
 
 Matches [`action.yml`](action.yml) inputs directly (all inputs are passed via `env:`):

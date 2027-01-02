@@ -215,6 +215,7 @@ func newScoreCmd() *cobra.Command {
 	cmd.Flags().StringVar(&envFile, "env-file", "", "Path to KEY=VALUE env file for probe/task subprocesses (blank lines and # comments ignored; variables already set in the environment take precedence; values are never printed)")
 	_ = cmd.MarkFlagRequired("probe")
 	_ = cmd.MarkFlagRequired("task")
+	cmd.AddCommand(newScoreCompareCmd())
 	return cmd
 }
 
