@@ -1,0 +1,89 @@
+apiVersion: ocs.sagad.io/v1alpha1
+kind: Compensator
+metadata:
+  name: mailgun.messages.send
+  version: 0.1.0
+  description: Sends an email via Mailgun after a 60s outbox recall window. Once dispatched it cannot be recalled.
+  owner: community-connectors
+spec:
+  # delayed_recall is enforced by the Sagad outbox: the request is held locally
+  # and cancelled on rollback. There is no compensate step because a queued
+  # Mailgun message cannot be unsent.
+  reversibility: delayed_recall
+  driver: http
+  recallWindow: 60s
+  # Mailgun uses HTTP Basic auth with the user name "api" and the API key as
+  # the password. Store the encoded pair: printf 'api:%s' "$MAILGUN_API_KEY" | base64
+  credentialRef: secret://mailgun/basic_auth
+  retryPolicy:
+    maxAttempts: 3
+    baseBackoffMs: 250
+    maxBackoffMs: 2000
+    # Mailgun has no request-level idempotency key, so a retried 5xx could
+    # queue the same email twice. Only retry statuses that mean the message
+    # was never accepted.
+    retryableStatusCodes: [408, 429]
+  inputSchema:
+    type: object
+    required: ["api_host", "domain", "from", "to", "subject", "text"]
+    additionalProperties: false
+    properties:
+      api_host:
+        type: string
+        description: Mailgun API region host (US or EU).
+        enum: ["api.mailgun.net", "api.eu.mailgun.net"]
+      domain:
+        type: string
+        description: Sending domain configured in Mailgun, e.g. mg.example.com.
+        minLength: 3
+        maxLength: 253
+        pattern: "^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$"
+      from:
+        type: string
+        minLength: 3
+        maxLength: 320
+      to:
+        type: array
+        minItems: 1
+        maxItems: 50
+        items:
+          type: string
+          minLength: 3
+          maxLength: 320
+      subject:
+        type: string
+        minLength: 1
+        maxLength: 200
+      text:
+        type: string
+        minLength: 1
+  forward:
+    timeoutMs: 10000
+    method: POST
+    url: "https://{{ .input.api_host }}/v3/{{ .input.domain }}/messages"
+    headers:
+      Authorization: "Basic {{ .secret.value }}"
+      Accept: "application/json"
+      Content-Type: "application/x-www-form-urlencoded"
+      User-Agent: "sagad"
+    # Form fields are URL-encoded. v:sagad_idempotency_key attaches the saga's
+    # forward key as a Mailgun custom variable so delivery events and webhooks
+    # can be traced back to the exact run and step.
+    bodyTemplate: "from={{ urlquery .input.from }}{{ range .input.to }}&to={{ urlquery . }}{{ end }}&subject={{ urlquery .input.subject }}&text={{ urlquery .input.text }}&v%3Asagad_idempotency_key={{ urlquery .tx.forward_idempotency_key }}"
+    definiteRejectionStatuses: [400, 401, 403, 404, 405, 413]
+    extract:
+      message_id: "$.id"
+  audit:
+    redactFields:
+      - "$.headers.Authorization"
+      - "$.input.from"
+      - "$.input.to"
+      - "$.input.subject"
+      - "$.input.text"
+      - "$.body"
+    retentionClass: pii
+  shadow:
+    resourceKey: "mailgun_message:{{ .input.domain }}"
+    field: "sent"
+    initialValue: false
+    forwardValue: true
