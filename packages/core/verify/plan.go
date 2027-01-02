@@ -146,6 +146,13 @@ func planTarget(o Options, pf *PhaseFilter) (PlanTarget, error) {
 		if o.ControlProbeCmd != "" {
 			t.Operations = append(t.Operations, "compare control probes C0 and C2")
 		}
+		if pf.ShouldRun(PhaseIdempotentUndoRepeat) {
+			calls := o.RepeatUndo
+			if calls == 0 {
+				calls = 2 // Same default as repeatUndo.
+			}
+			t.Operations = append(t.Operations, fmt.Sprintf("undo retries=%d", calls-1))
+		}
 		phases = append(phases, PhaseIdempotentUndoRepeat, PhaseClientRetryDedup)
 		if o.Torture {
 			phases = append(phases, PhaseLateUndoReplay, PhaseOddInputsAndChains)

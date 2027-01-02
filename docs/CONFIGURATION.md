@@ -115,6 +115,16 @@ The preview reads local manifest, suite or chain definitions. It lists operation
 
 Commands, payloads and credentials are omitted. URLs and header values are masked. The preview bypasses watch mode, environment and input files, resets, hooks, probes, transports and ledger initialization. It writes only to standard output, even with report or stamp flags. Use `--json` for structured output or `--quiet` for a summary.
 
+### Repeat an undo in script mode
+
+Use `--repeat-undo N` on a disposable test target to check that retrying a compensation does not issue another refund. For example, this runs one initial undo and four retries in each of three independent trials:
+
+```bash
+sagactl verify --probe ./read.sh --act ./write.sh --undo ./refund.sh --repeat-undo 5 --runs 3 --reset ./reset.sh
+```
+
+The default is two calls (one retry). Set it to one to skip the retry phase. Other phases can still call undo. After the first successful undo, the verifier saves the normalized state S2. Each retry reuses the call key and action output, waits for `--settle-ms`, then probes the state again. The first error or difference fails the phase, even when the new balance would still satisfy `--compensation-rule`. Keep refund counters and other evidence of duplicate operations out of `--ignore-fields`.
+
 ### Verify Torture Mode, Leftovers Report & PR Comments
 
 Additional `sagactl verify` options for deeper fault hardening and CI triage:

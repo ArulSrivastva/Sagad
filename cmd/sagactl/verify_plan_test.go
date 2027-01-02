@@ -98,6 +98,8 @@ func TestVerifyDryRunDefinitions(t *testing.T) {
 		{"manifest", []string{"--manifest", manifest, "--stamp", "--target-url", "https://example.invalid/private-value-161"}, []string{"forward", "compensate", "[redacted]", "MID_FORWARD_TIMEOUT_UNKNOWN"}},
 		{"suite", []string{"--suite", filepath.Join("..", "..", "examples", "verify-suite", "suite.yaml")}, []string{"suite", "forward"}},
 		{"chain", []string{"--chain", filepath.Join("..", "..", "examples", "verify-chain", "chain.yaml")}, []string{"CHAIN_CRASH_1_2", "CHAIN_TIMEOUT_2_3", "CHAIN_DRIFT_1_2"}},
+		{"default undo retry", []string{"--probe", "probe", "--act", "act", "--undo", "undo"}, []string{"undo retries=1", "IDEMPOTENT_UNDO_REPEAT"}},
+		{"repeated undo", []string{"--probe", "probe", "--act", "act", "--undo", "undo", "--repeat-undo", "5"}, []string{"undo retries=4"}},
 		{"filtered", []string{"--probe", "probe", "--act", "act", "--undo", "undo", "--filter-phase", "CLIENT_RETRY_DEDUP"}, []string{"CLIENT_RETRY_DEDUP"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

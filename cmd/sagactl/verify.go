@@ -55,6 +55,7 @@ func newVerifyCmd() *cobra.Command {
 		quiet            bool
 		verbose          bool
 		runs             int
+		repeatUndo       int
 		resetCmd         string
 		faultUpstream    string
 		resetAfter       bool
@@ -69,6 +70,29 @@ func newVerifyCmd() *cobra.Command {
 		Use:   "verify",
 		Short: "Run the deterministic 6-phase fault-injection contract verifier",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			hasScript := probeCmd != "" || actCmd != "" || undoCmd != ""
+			hasManifest := manifestPath != ""
+			hasMCP := mcpURL != "" || mcpCmd != ""
+			if repeatUndo < 1 {
+				return fmt.Errorf("--repeat-undo must be >= 1, got %d", repeatUndo)
+			}
+			if cmd.Flags().Changed("repeat-undo") {
+				if suitePath != "" {
+					return errors.New("--repeat-undo is not supported with --suite")
+				}
+				if chainPath != "" {
+					return errors.New("--repeat-undo is not supported with --chain")
+				}
+				if hasManifest {
+					return errors.New("--repeat-undo is not supported with --manifest")
+				}
+				if hasMCP {
+					return errors.New("--repeat-undo is not supported with --mcp-url/--mcp-cmd")
+				}
+				if !hasScript {
+					return errors.New("--repeat-undo is only supported in script mode (--probe/--act/--undo)")
+				}
+			}
 			if quiet && verbose {
 				return errors.New("--quiet and --verbose cannot be used together")
 			}
@@ -167,9 +191,6 @@ func newVerifyCmd() *cobra.Command {
 				}
 			}
 
-			hasScript := probeCmd != "" || actCmd != "" || undoCmd != ""
-			hasManifest := manifestPath != ""
-			hasMCP := mcpURL != "" || mcpCmd != ""
 			modeCount := 0
 			if hasScript {
 				modeCount++
@@ -239,6 +260,7 @@ func newVerifyCmd() *cobra.Command {
 				opts.Mode = verify.ModeChain
 			case hasScript:
 				opts.Mode = verify.ModeScript
+				opts.RepeatUndo = repeatUndo
 			case hasMCP:
 				opts.Mode = verify.ModeMCP
 			case hasManifest:
@@ -544,6 +566,7 @@ func newVerifyCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&quiet, "quiet", false, "Print only a summary and errors for text output")
 	cmd.Flags().BoolVar(&verbose, "verbose", false, "Emit redacted JSON diagnostic events to stderr")
 	cmd.Flags().IntVar(&runs, "runs", 1, "Number of repeated verification trials to execute (>= 1)")
+	cmd.Flags().IntVar(&repeatUndo, "repeat-undo", 2, "Total sequential undo calls during the happy-path and idempotent undo phase (>= 1; script mode only)")
 	cmd.Flags().StringVar(&resetCmd, "reset", "", "Optional fixture reset command executed before each trial")
 	cmd.Flags().BoolVar(&resetAfter, "reset-after", false, "Run --reset once after the final trial completes")
 	cmd.Flags().Float64Var(&maxFailRate, "max-fail-rate", 0.0, "Maximum allowed fraction of failed runs (0.0 to 1.0)")
