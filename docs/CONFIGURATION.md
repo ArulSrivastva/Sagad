@@ -101,6 +101,20 @@ sagactl watch report --db sagad-watch.db --since 7d --format text
 
 All telemetry in `watch_events` scrubs bearer tokens, API keys, and DSN credentials via `packages/core/redact` before writing to SQLite.
 
+### Preview a verification plan
+
+Use `sagactl verify --dry-run` to inspect the proposed steps before connecting to a target.
+
+```bash
+sagactl verify --dry-run --manifest compensators/stripe/customer_balance_credit.yaml
+sagactl verify --dry-run --probe ./read.sh --act ./write.sh --undo ./refund.sh --runs 3 --json
+sagactl verify --dry-run --chain examples/verify-chain/chain.yaml
+```
+
+The preview reads local manifest, suite or chain definitions. It lists operations and candidate fault phases for each target. Runtime conditions such as approval gates, missing drift hooks or responses from earlier steps can still cause phases to be skipped. A preview gives no pass or fail verdict.
+
+Commands, payloads and credentials are omitted. URLs and header values are masked. The preview bypasses watch mode, environment and input files, resets, hooks, probes, transports and ledger initialization. It writes only to standard output, even with report or stamp flags. Use `--json` for structured output or `--quiet` for a summary.
+
 ### Repeat an undo in script mode
 
 Use `--repeat-undo N` on a disposable test target to check that retrying a compensation does not issue another refund. For example, this runs one initial undo and four retries in each of three independent trials:
