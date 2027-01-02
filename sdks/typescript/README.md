@@ -43,6 +43,68 @@ await client.run("run_123", async () => {
 
 `run()` hands its run id to every `callTool` inside, also across `await` and with several runs at the same time. Without an id, `run(async ({ runId }) => ...)` makes one. If the function throws, the error passes through and nothing is rolled back: a rollback is up to an operator (`sagactl rollback <run_id>`).
 
+### Context Propagation With `run()`
+
+```ts
+await Promise.all([
+  client.run("run_order_101", async () => {
+    await client.callTool("inventory.reserve", { sku: "sku_42", qty: 1 });
+    await client.callTool("payment.capture", { order_id: "ord_101" });
+  }),
+  client.run(async ({ runId }) => {
+    console.log("Generated run id:", runId);
+    await client.callTool("audit.note", { message: "parallel run" });
+  }),
+]);
+```
+
+### Handling Typed Errors
+
+```ts
+import {
+  AwaitingGateError,
+  OutcomeUnknownError,
+  PolicyDeniedError,
+  SagadClient,
+} from "sagad";
+
+const client = new SagadClient("http://127.0.0.1:8080");
+
+try {
+  await client.callTool("stripe.refund.create", {
+    charge_id: "ch_4401",
+    amount_cents: 120000,
+  });
+} catch (error) {
+  if (error instanceof PolicyDeniedError) {
+    console.error(`Denied by rule ${error.ruleId}: ${error.reason}`);
+  } else if (error instanceof AwaitingGateError) {
+    console.log(
+      `Approval required for ${error.toolName} at step ${error.stepSeq} (expires ${error.expiresAt}): ${error.reason}`,
+    );
+  } else if (error instanceof OutcomeUnknownError) {
+    console.warn(
+      `Step ${error.stepSeq} ended in ${error.state}: ${error.detail}`,
+    );
+    // Re-check or resume later with the same pair:
+    // await client.callTool(name, args, { runId: error.runId, idempotencyKey: error.idempotencyKey });
+  } else {
+    throw error;
+  }
+}
+```
+
+### Custom CA Certificates (`node:https`)
+
+For an `https://` gateway signed by an internal or self-signed CA, pass `caCert` (or set `SAGAD_CA_CERT`) so `node:https` verifies the server against that PEM file only:
+
+```ts
+const tlsClient = new SagadClient("https://gateway.internal:8443", {
+  agentToken: process.env.SAGAD_AGENT_TOKEN,
+  caCert: "/etc/ssl/certs/sagad-ca.pem",
+});
+```
+
 ## Options
 
 | Option | Default | Meaning |

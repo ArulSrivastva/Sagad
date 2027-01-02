@@ -30,12 +30,17 @@ func newScoreCmd() *cobra.Command {
 		resetCmd        string
 		resetAfter      bool
 		maxFailRate     float64
+		envFile         string
 	)
 	cmd := &cobra.Command{
 		Use:   "score",
 		Short: "Score an AI agent task from 0-100 on sandbox cleanliness",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := verify.ValidateMultiRunOptions(runs, maxFailRate); err != nil {
+				return err
+			}
+			fileEnv, err := loadEnvFile(envFile)
+			if err != nil {
 				return err
 			}
 			var ignoreFields []string
@@ -67,7 +72,7 @@ func newScoreCmd() *cobra.Command {
 						ExpectedDiff:    expectedDiff,
 						MinScore:        minScore,
 						Timeout:         timeout,
-						ExtraEnv:        append([]string(nil), trialEnv...),
+						ExtraEnv:        append(append([]string(nil), fileEnv...), trialEnv...),
 					})
 					if rErr != nil {
 						return verify.TrialSummary{RunIndex: runIndex, Status: "ERROR", ExitCode: 1, Diff: rErr.Error()}, rErr
@@ -148,6 +153,7 @@ func newScoreCmd() *cobra.Command {
 				ExpectedDiff:    expectedDiff,
 				MinScore:        minScore,
 				Timeout:         timeout,
+				ExtraEnv:        fileEnv,
 			})
 			if err != nil {
 				return err
@@ -206,8 +212,10 @@ func newScoreCmd() *cobra.Command {
 	cmd.Flags().StringVar(&resetCmd, "reset", "", "Optional fixture reset command executed before each trial")
 	cmd.Flags().BoolVar(&resetAfter, "reset-after", false, "Run --reset once after the final trial completes")
 	cmd.Flags().Float64Var(&maxFailRate, "max-fail-rate", 0.0, "Maximum allowed fraction of failed runs (0.0 to 1.0)")
+	cmd.Flags().StringVar(&envFile, "env-file", "", "Path to KEY=VALUE env file for probe/task subprocesses (blank lines and # comments ignored; variables already set in the environment take precedence; values are never printed)")
 	_ = cmd.MarkFlagRequired("probe")
 	_ = cmd.MarkFlagRequired("task")
+	cmd.AddCommand(newScoreCompareCmd())
 	return cmd
 }
 

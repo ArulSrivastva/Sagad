@@ -1,0 +1,52 @@
+# Sagad verify and score on Azure Pipelines.
+# Copy to azure-pipelines.yml and replace the script paths with your own.
+# Secrets (staging credentials) belong in Azure DevOps secret variables or
+# variable groups, never in this file.
+trigger:
+  - master
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - task: GoTool@0
+    displayName: Install Go 1.26
+    inputs:
+      version: "1.26"
+
+  - script: |
+      set -eu
+      go install github.com/ArulSrivastva/Sagad/cmd/sagactl@v0.3.1
+      export PATH="$PATH:$(go env GOPATH)/bin"
+      mkdir -p "$(Build.ArtifactStagingDirectory)/reports"
+      sagactl verify \
+        --probe ./probe.sh \
+        --act ./act.sh \
+        --undo ./undo.sh \
+        --ignore-fields updated_at \
+        --leftovers-out "$(Build.ArtifactStagingDirectory)/reports/leftovers.json" \
+        --junit > "$(Build.ArtifactStagingDirectory)/reports/sagad-verify.xml"
+      sagactl score \
+        --probe ./read_target.sh \
+        --control-probe ./read_canary.sh \
+        --task ./run_agent.sh \
+        --ignore-fields updated_at \
+        --min-score 100 \
+        --junit "$(Build.ArtifactStagingDirectory)/reports/sagad-score.xml" \
+        --report-out "$(Build.ArtifactStagingDirectory)/reports/sagad-score.json"
+    displayName: Run sagactl verify and score
+
+  - task: PublishTestResults@2
+    displayName: Publish Sagad JUnit results
+    condition: succeededOrFailed()
+    inputs:
+      testResultsFormat: JUnit
+      testResultsFiles: "$(Build.ArtifactStagingDirectory)/reports/sagad-*.xml"
+      failTaskOnFailedTests: true
+
+  - task: PublishPipelineArtifact@1
+    displayName: Upload Sagad reports
+    condition: succeededOrFailed()
+    inputs:
+      targetPath: "$(Build.ArtifactStagingDirectory)/reports"
+      artifact: sagad-reports

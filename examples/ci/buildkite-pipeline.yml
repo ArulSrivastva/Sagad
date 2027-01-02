@@ -1,0 +1,29 @@
+# Sagad verify and score on Buildkite.
+# Copy to .buildkite/pipeline.yml and replace the script paths with your own.
+# Secrets (staging credentials) belong in Buildkite environment hooks or secret
+# storage, never in this file.
+steps:
+  - label: ":shield: Sagad verify and score"
+    command:
+      - go install github.com/ArulSrivastva/Sagad/cmd/sagactl@v0.3.1
+      - export PATH="$PATH:$(go env GOPATH)/bin"
+      - mkdir -p reports
+      - |
+        sagactl verify \
+          --probe ./probe.sh \
+          --act ./act.sh \
+          --undo ./undo.sh \
+          --ignore-fields updated_at \
+          --leftovers-out reports/leftovers.json \
+          --junit > reports/sagad-verify.xml
+      - |
+        sagactl score \
+          --probe ./read_target.sh \
+          --control-probe ./read_canary.sh \
+          --task ./run_agent.sh \
+          --ignore-fields updated_at \
+          --min-score 100 \
+          --junit reports/sagad-score.xml \
+          --report-out reports/sagad-score.json
+    artifact_paths:
+      - reports/**/*
