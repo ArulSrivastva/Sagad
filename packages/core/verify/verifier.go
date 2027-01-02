@@ -59,6 +59,7 @@ type Options struct {
 	IgnoreFields     []string
 	SettleMs         int
 	Timeout          time.Duration
+	RepeatUndo       int // Total script undo calls, including the first. Zero defaults to two.
 	Torture          bool
 	Seed             int64
 	// FaultProxyUpstream, when set, starts a local fault proxy in script mode
