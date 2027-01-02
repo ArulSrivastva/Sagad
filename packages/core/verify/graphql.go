@@ -180,7 +180,7 @@ func VerifyGraphQLPair(ctx context.Context, cfg GraphQLVerifyConfig) (*Report, e
 		if err != nil {
 			return nil, fmt.Errorf("execute graphql request: %w", err)
 		}
-		defer httpResp.Body.Close()
+		defer func() { _ = httpResp.Body.Close() }()
 
 		respBody, err := io.ReadAll(io.LimitReader(httpResp.Body, maxSubprocessOutputBytes))
 		if err != nil {

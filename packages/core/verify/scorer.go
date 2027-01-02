@@ -84,6 +84,19 @@ func RunScore(ctx context.Context, opts ScoreOptions) (*ScoreReport, error) {
 	}
 	s0Canon, s0Val := ParseNormalizedState(s0RawOut, opts.IgnoreFields)
 
+	var (
+		ctrlBeforeCanon string
+		ctrlBeforeVal   any
+		hasControl      = strings.TrimSpace(opts.ControlProbeCmd) != ""
+	)
+	if hasControl {
+		ctrlBeforeOut, cErr := run("BASELINE_CONTROL_PROBE", opts.ControlProbeCmd)
+		if cErr != nil {
+			return nil, fmt.Errorf("score: baseline control probe failed: %w", cErr)
+		}
+		ctrlBeforeCanon, ctrlBeforeVal = ParseNormalizedState(ctrlBeforeOut, opts.IgnoreFields)
+	}
+
 	start := time.Now()
 	_, taskErr := run("TASK", opts.TaskCmd)
 	elapsedMs := time.Since(start).Milliseconds()
@@ -101,13 +114,13 @@ func RunScore(ctx context.Context, opts ScoreOptions) (*ScoreReport, error) {
 	residualDiffs := filterPermittedDiffs(rawDiffs, opts.ExpectedDiff)
 
 	var ctrlDiffs []leftovers.ResidualItem
-	if strings.TrimSpace(opts.ControlProbeCmd) != "" {
+	if hasControl {
 		ctrlOut, cErr := run("CONTROL_PROBE", opts.ControlProbeCmd)
 		if cErr != nil {
 			return nil, fmt.Errorf("score: control probe failed: %w", cErr)
 		}
-		ctrlCanon, ctrlVal := ParseNormalizedState(ctrlOut, opts.IgnoreFields)
-		rawCtrl, _ := ComputeStateDiffs(ctrlVal, sEndVal, ctrlCanon, sEndCanon)
+		ctrlAfterCanon, ctrlAfterVal := ParseNormalizedState(ctrlOut, opts.IgnoreFields)
+		rawCtrl, _ := ComputeStateDiffs(ctrlBeforeVal, ctrlAfterVal, ctrlBeforeCanon, ctrlAfterCanon)
 		ctrlDiffs = filterPermittedDiffs(rawCtrl, opts.ExpectedDiff)
 	}
 

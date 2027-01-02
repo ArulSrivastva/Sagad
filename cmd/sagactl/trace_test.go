@@ -23,7 +23,7 @@ func TestScoreTraceOut(t *testing.T) {
 			if code := run(args, &out, &errOut); code != 0 {
 				t.Fatalf("code=%d stderr=%q", code, errOut.String())
 			}
-			raw, err := os.ReadFile(path)
+			raw, err := os.ReadFile(path) //nolint:gosec // temp file inside t.TempDir()
 			if err != nil {
 				t.Fatal(err)
 			}

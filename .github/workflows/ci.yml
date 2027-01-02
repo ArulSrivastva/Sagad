@@ -134,7 +134,9 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Run sagactl verify harness tests
-        run: go test -race -count=1 -v ./packages/core/verify/...
+        run: |
+          test -n "$SAGAD_TEST_POSTGRES_DSN" || { echo "SAGAD_TEST_POSTGRES_DSN is unset"; exit 1; }
+          go test -race -count=1 -v ./packages/core/verify/... ./packages/core/writes/...
       - name: Smoke test sagactl verify CLI on irreversible manifest
         env:
           STRIPE_TEST_KEY: "dummy_test_key"

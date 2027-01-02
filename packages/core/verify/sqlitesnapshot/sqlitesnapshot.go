@@ -129,6 +129,7 @@ func (s *Snapshotter) captureTable(ctx context.Context, tx *sql.Tx, snap *Snapsh
 		q := quoteIdent(c)
 		selects[i] = "CASE WHEN " + q + " IS NULL THEN NULL ELSE quote(" + q + ") END"
 	}
+	//nolint:gosec // identifiers are quoted by quoteIdent and qualified
 	rows, err := tx.QueryContext(ctx, "SELECT "+strings.Join(selects, ", ")+" FROM "+qualified(name, schema))
 	if err != nil {
 		return err
